@@ -183,6 +183,7 @@ mod tests {
             invocation_id: Some(ToolInvocationId::new()),
             workspace: PathBuf::from("/knuth-test-workspace"),
             cancel,
+            session_dir: PathBuf::from("/knuth-test-workspace/.knuth/sessions/test"),
         }
     }
 

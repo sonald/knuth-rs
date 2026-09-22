@@ -15,6 +15,7 @@ pub struct HookContext {
     pub invocation_id: Option<ToolInvocationId>,
     pub workspace: PathBuf,
     pub cancel: CancellationToken,
+    pub session_dir: PathBuf,
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -113,6 +114,15 @@ pub struct ToolResultView {
 pub struct AfterToolUseResult {
     pub modified: Option<ToolResult>,
     pub additional_content: Option<UserContent>, // append as user message
+}
+
+impl AfterToolUseResult {
+    pub fn pass_through() -> Self {
+        Self {
+            modified: None,
+            additional_content: None,
+        }
+    }
 }
 
 #[async_trait]

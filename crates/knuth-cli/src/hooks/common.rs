@@ -2,7 +2,6 @@ use std::collections::HashMap;
 
 use ai::UserContent;
 use async_trait::async_trait;
-/// default hooks for the knuth cli
 use knuth_agent::{
     ToolInput,
     hooks::{AfterToolUseHook, AfterToolUseResult, HookContext, HookError, ToolResultView},
@@ -56,7 +55,6 @@ impl AfterToolUseHook for ToolCountHook {
         })
     }
 }
-
 
 impl ToolCountHook {
     pub fn new(threshold: usize) -> Self {
@@ -149,6 +147,7 @@ mod tests {
             invocation_id: None,
             workspace: PathBuf::from("."),
             cancel: CancellationToken::new(),
+            session_dir: PathBuf::from("/tmp/knuth-test"),
         }
     }
 

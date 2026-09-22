@@ -36,6 +36,7 @@ pub struct AgentConfig {
     pub policy_context: PolicyContext,
     pub hooks: Arc<HookRegistry>,
     pub workspace: PathBuf,
+    pub session_dir: PathBuf,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -348,6 +349,7 @@ impl AgentActor {
             invocation_id,
             workspace: self.config.workspace.clone(),
             cancel,
+            session_dir: self.config.session_dir.clone(),
         }
     }
 
@@ -1133,8 +1135,15 @@ pub struct AgentSession {
 
 impl AgentSession {
     pub async fn build(name: String, description: String, config: AgentConfig) -> Self {
-        let id = SessionId::new();
+        Self::build_with_id(SessionId::new(), name, description, config).await
+    }
 
+    pub async fn build_with_id(
+        id: SessionId,
+        name: String,
+        description: String,
+        config: AgentConfig,
+    ) -> Self {
         let actor = AgentActor::new(id, config);
         let runtime = spawn_actor(actor, 100).await;
 
@@ -1581,6 +1590,7 @@ mod tests {
             policy_context: PolicyContext {},
             hooks: Arc::new(hooks),
             workspace: PathBuf::from("/knuth-test-workspace"),
+            session_dir: PathBuf::from("/knuth-test-workspace/.knuth/sessions/test"),
         }
     }
 

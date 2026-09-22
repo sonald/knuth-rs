@@ -24,9 +24,10 @@ mod output;
 mod policy;
 mod skill;
 
-use hooks::ToolCountHook;
+use hooks::{OffloadConfig, OutputOffloadHook, RepeatedToolCallWarning, ToolCountHook};
 
-use config::UserSettings;
+use config::{UserSettings, default_config_dir};
+use knuth_core::ids::SessionId;
 use output::{OutputStyle, format_tool_finished, format_tool_running};
 use policy::DefaultPolicyEngine;
 use skill::{SkillSet, SkillTool};
@@ -36,8 +37,6 @@ use crossterm::style::Stylize;
 use serde_json::Value;
 use tracing::{debug, info};
 use tracing_subscriber::EnvFilter;
-
-use crate::hooks::RepeatedToolCallWarning;
 
 #[derive(Debug, Parser)]
 #[command(name = "knuth")]
@@ -130,15 +129,25 @@ fn build_environment() -> String {
         .unwrap_or_else(|_| "<unknown>".into());
 
     let os = os_info::get();
+    let current_date = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    let current_dir = std::env::current_dir().unwrap_or_else(|_| "<unknown>".into()).display().to_string();
 
     format!(
         "\n## Environment
 - You are running on the following OS: {}, take care of the commands you run, some flags might not be available on your system.
 - current login user: {user}
 - Shell: {shell}
+- Today's Date: {current_date}
+- current directory: {current_dir}
 ",
         format!("{} {}", os.os_type(), os.version())
     )
+}
+
+fn build_user_guidance() -> Option<String> {
+    let agents_file = config::default_agents_file()?;
+    let agents_md = std::fs::read_to_string(&agents_file).ok()?;
+    Some(format!("## User Guidance (from {})\n{agents_md}\n", agents_file.display()))
 }
 
 fn build_system_prompt() -> String {
@@ -147,9 +156,9 @@ fn build_system_prompt() -> String {
     system_prompt.push_str(&build_environment());
     debug!("system prompt:\n{}", system_prompt);
 
-    let agents_md = std::fs::read_to_string("~/.agents/AGENTS.md").unwrap();
-    let user_guidance = format!("## User Guidance (from ~/.agents/AGENTS.md)\n{agents_md}\n");
-    system_prompt.push_str(&user_guidance);
+    if let Some(user_guidance) = build_user_guidance() {
+        system_prompt.push_str(&user_guidance);
+    }
 
     system_prompt
 }
@@ -167,13 +176,23 @@ async fn build_session(user_settings: &UserSettings) -> Result<(AgentSession, Ag
         policy_engine.register(Arc::new(skill_tool));
     }
 
+    let session_id = SessionId::new();
+    let session_dir = default_config_dir()?.join("sessions").join(session_id.to_string());
+    tokio::fs::create_dir_all(&session_dir).await?;
+
+    let offload_config: OffloadConfig = user_settings.hook_config("output_offload");
+
     let mut hooks = HookRegistry::new();
     hooks.register(Hook::AfterToolUse(Arc::new(ToolCountHook::new(20))));
     hooks.register(Hook::AfterToolUse(Arc::new(RepeatedToolCallWarning::new(
         3,
     ))));
+    hooks.register(Hook::AfterToolUse(Arc::new(OutputOffloadHook::new(
+        offload_config,
+    ))));
 
-    let mut session = AgentSession::build(
+    let mut session = AgentSession::build_with_id(
+        session_id,
         "test".to_string(),
         "test".to_string(),
         AgentConfig {
@@ -183,6 +202,7 @@ async fn build_session(user_settings: &UserSettings) -> Result<(AgentSession, Ag
             policy_context: PolicyContext {},
             hooks: Arc::new(hooks),
             workspace,
+            session_dir,
         },
     )
     .await;

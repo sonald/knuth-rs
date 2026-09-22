@@ -22,14 +22,27 @@ const HISTORY_FILE_NAME: &str = "history.txt";
 const AUTH_FILE_NAME: &str = "auth.json";
 const CODEX_ACCOUNT_EXTRA: &str = "chatgpt_account_id";
 
+pub fn default_agents_file() -> Option<PathBuf> {
+    env_value("HOME").map(|home| PathBuf::from(home).join(".agents/AGENTS.md"))
+}
+
 pub struct UserSettings {
     pub model: Model,
     pub options: StreamOptions,
     pub policy_mode: PolicyMode,
     pub output_style: OutputStyle,
+    pub hooks: Option<serde_json::Value>,
 }
 
 impl UserSettings {
+    pub fn hook_config<T: serde::de::DeserializeOwned + Default>(&self, key: &str) -> T {
+        self.hooks
+            .as_ref()
+            .and_then(|h| h.get(key))
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default()
+    }
+
     pub async fn load(
         model_override: Option<&str>,
         config_override: Option<&Path>,
@@ -54,11 +67,13 @@ impl UserSettings {
             .map_err(|e| anyhow!("KNUTH_OUTPUT_STYLE: {e}"))?
             .or(config.output_style)
             .unwrap_or_default();
+        let hooks = config.hooks.clone();
         Ok(Self {
             model,
             options,
             policy_mode,
             output_style,
+            hooks,
         })
     }
 
@@ -87,6 +102,7 @@ struct FileConfig {
     policy_mode: Option<PolicyMode>,
     output_style: Option<OutputStyle>,
     options: Option<FileOptions>,
+    hooks: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -131,7 +147,7 @@ fn default_config_file() -> Result<PathBuf> {
     default_config_dir().map(|dir| dir.join(CONFIG_FILE_NAME))
 }
 
-fn default_config_dir() -> Result<PathBuf> {
+pub fn default_config_dir() -> Result<PathBuf> {
     platform_config_base()
         .map(|base| base.join(CONFIG_DIR_NAME))
         .ok_or_else(|| anyhow!("could not determine user config directory"))
