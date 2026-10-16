@@ -19,8 +19,9 @@ use serde_json::{Value, json};
 
 use crate::api_registry::ApiProvider;
 use crate::providers::openai_responses::{
-    consume_responses_sse, convert_messages, push_error, serialize_tools,
+    consume_responses_sse, convert_messages, push_error, serialize_tools, translate_simple_options,
 };
+use crate::providers::simple_options::resolve_reasoning_effort;
 use crate::types::*;
 use crate::utils::abort::{self as abort_utils, AbortErrorOrReqwest};
 use crate::utils::event_stream::{AssistantMessageEventSender, AssistantMessageEventStream};
@@ -58,22 +59,14 @@ impl ApiProvider for OpenAICodexResponsesProvider {
         context: &Context,
         options: Option<&SimpleStreamOptions>,
     ) -> AssistantMessageEventStream {
-        let translated = options
-            .map(|o| {
-                let mut base = o.base.clone();
-                if let Some(level) = o.reasoning {
-                    let effort = match level {
-                        ThinkingLevel::Minimal => "minimal",
-                        ThinkingLevel::Low => "low",
-                        ThinkingLevel::Medium => "medium",
-                        ThinkingLevel::High | ThinkingLevel::Xhigh => "high",
-                    };
-                    base.provider_extras
-                        .insert("reasoning_effort".to_string(), json!(effort));
-                }
-                base
-            })
-            .unwrap_or_default();
+        let translated = match translate_simple_options(model, options) {
+            Ok(options) => options,
+            Err(error) => {
+                let (stream, mut sender) = AssistantMessageEventStream::new();
+                push_error(&mut sender, model, error);
+                return stream;
+            }
+        };
         self.stream(model, context, Some(&translated))
     }
 }
@@ -124,7 +117,13 @@ async fn run(
         .map(|s| s.to_string())
         .or_else(|| std::env::var("CODEX_ACCOUNT_ID").ok());
 
-    let body = build_request_body(&model, &context, &options);
+    let body = match build_request_body(&model, &context, &options) {
+        Ok(body) => body,
+        Err(error) => {
+            push_error(&mut sender, &model, format!("build request body: {error}"));
+            return;
+        }
+    };
     let client = match crate::utils::node_http_proxy::build_client(options.timeout_ms) {
         Ok(c) => c,
         Err(e) => {
@@ -196,7 +195,11 @@ async fn run(
     consume_responses_sse(resp, &model, &mut sender, options.abort.as_ref()).await;
 }
 
-fn build_request_body(model: &Model, context: &Context, options: &StreamOptions) -> Value {
+fn build_request_body(
+    model: &Model,
+    context: &Context,
+    options: &StreamOptions,
+) -> Result<Value, String> {
     // Codex omits the system message and uses `instructions` instead.
     let messages = convert_codex_messages(&context.messages);
     let mut body = json!({
@@ -221,9 +224,12 @@ fn build_request_body(model: &Model, context: &Context, options: &StreamOptions)
         }
     }
     if let Some(effort) = options.provider_extras.get("reasoning_effort") {
-        body["reasoning"] = json!({ "effort": effort, "summary": "auto" });
+        let effort = effort.as_str().ok_or("reasoning_effort must be a string")?;
+        if let Some(effort) = resolve_reasoning_effort(model, effort)? {
+            body["reasoning"] = json!({ "effort": effort, "summary": "auto" });
+        }
     }
-    body
+    Ok(body)
 }
 
 fn convert_codex_messages(messages: &[Message]) -> Vec<Value> {
@@ -304,7 +310,7 @@ mod tests {
             })],
             tools: None,
         };
-        let body = build_request_body(&m, &ctx, &Default::default());
+        let body = build_request_body(&m, &ctx, &Default::default()).unwrap();
         assert_eq!(body["instructions"], "be a coder");
         assert_eq!(body["store"], false);
         assert_eq!(body["tool_choice"], "auto");

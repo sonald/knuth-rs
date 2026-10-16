@@ -16,10 +16,10 @@ behavior and the explicit remaining limitations.
 | Core types (`types.rs`) | implemented |
 | Event stream (`utils/event_stream.rs`) | implemented + tested |
 | Registry + entry points (`api_registry.rs` / `stream.rs`) | implemented |
-| Anthropic | working — SSE, text/thinking/tool_use, cache_control, budget thinking, compat |
-| OpenAI Responses | working — text/refusal/reasoning/function_call, output-item replay, cache key + 24h retention |
+| Anthropic | working — SSE, text/thinking/tool_use, cache_control, budget/adaptive thinking, model-aware effort, compat |
+| OpenAI Responses | working — text/refusal/reasoning/function_call, model-aware effort, output-item replay, cache key + 24h retention |
 | OpenAI Completions | working — catch-all; parallel tool_calls, reasoning_content, `[DONE]` |
-| OpenAI Codex | working (HTTP/SSE path) — instructions body, codex headers; WebSocket transport TODO |
+| OpenAI Codex | working (HTTP/SSE path) — instructions body, codex headers, model-aware effort; WebSocket transport TODO |
 | Azure OpenAI Responses | working — reuses Responses consumer; deployment-name + api-key header |
 | Google Gemini | working — text/thought parts, functionCall, thinking budget |
 | Google Vertex | working — access token or service-account ADC via `GOOGLE_APPLICATION_CREDENTIALS`; reuses Gemini consumer |
@@ -44,8 +44,10 @@ envelopes. It is not a provider registered by `register_builtins`; the built-in 
 path is the Converse Stream implementation in `providers::amazon_bedrock`.
 
 Mock-SSE end-to-end tests (`tests/anthropic_sse_e2e.rs`) prove the shared HTTP→SSE→event pipeline
-against a local server (no API key). `scripts/regen_models.sh` regenerates the model catalog from
-the TS source of truth.
+against a local server (no API key). Catalog entries describe upstream metadata, not verified
+live API availability. OpenAI/Codex reasoning maps and Anthropic adaptive thinking/effort are
+covered by request-capture tests. Tiered pricing, input limits and mid-conversation effort
+updates remain unimplemented; see the [catalog update record](MODEL_CATALOG.md).
 
 ### Tests
 
@@ -83,8 +85,66 @@ src/
 ```
 
 Each Rust file has the same name as its TS counterpart (snake_case instead of kebab-case).
-`scripts/regen_models.sh` reads the TypeScript model catalog from the `TS_PATH` environment
-variable.
+
+## Updating the model catalog
+
+`models.upstream.json` pins an upstream Git commit, its pi.dev catalog revision (SHA256), and
+the model IDs to refresh. The script updates only that selection, preserving all other entries
+in `src/models.generated.json`. This is a scoped refresh, not a full catalog or provider sync.
+
+```bash
+bash crates/ai/scripts/regen_models.sh
+# Offline: use the exact downloaded catalog; its checksum is still required to match.
+CATALOG_PATH=/path/to/pinned-catalog.json bash crates/ai/scripts/regen_models.sh
+node --test crates/ai/scripts/regen_models.test.mjs
+```
+
+Run these commands from the repository root. Generation requires Bash, Node.js 18+ and curl
+(curl is not needed with `CATALOG_PATH`). Downloads, checksums and selected model fields are
+validated before an atomic replacement of the existing file. `TS_PATH` is no longer accepted:
+current upstream TypeScript catalogs depend on separately hydrated model data.
+
+For a future refresh, review a specific upstream commit's `nix/model-catalog.json`, update
+the commit/revision and selected IDs together, rerun the script, inspect the semantic diff,
+and run `cargo test -p ai --features all-providers --test models_catalog`. Prices and capabilities
+must be reviewed separately from the Rust provider implementation. The provenance, current
+selection and deferred behavior are recorded in [MODEL_CATALOG.md](MODEL_CATALOG.md).
+
+## Thinking levels
+
+For Responses/Codex/Azure, Simple reasoning selects a supported universal level before
+the request builder applies `thinking_level_map` once. It selects the next supported higher
+level, then a lower level; missing `xhigh`/`max` entries are unsupported for Simple selection.
+Native `StreamOptions.provider_extras["reasoning_effort"]` does not clamp: absent mappings
+preserve the requested level, including `xhigh/max` on custom endpoints. An explicit null
+mapping returns a local error. Explicit `none`/`off` uses the model's `off` mapping; a model
+that forbids disabling reasoning returns an error before sending HTTP. Unknown effort
+strings and non-string values also return errors. Omitted effort preserves the server default.
+
+Anthropic models with `compat.forceAdaptiveThinking` use adaptive thinking, including when
+the caller supplies the old enabled/budget shape. `reasoning_effort` becomes
+`output_config.effort`; omitted effort preserves the API default. Explicit adaptive options
+are preserved, and temperature is omitted for active thinking or `supportsTemperature: false`.
+Simple reasoning overrides base effort for adaptive models. Legacy budget models ignore
+`reasoning_effort` as before, and non-reasoning models send no thinking fields. Simple automatic
+budgets fit within the model/user output ceiling and leave 1024 tokens for the answer; an
+impossible budget returns a local error. Explicit budgets must be at least 1024 and below
+`max_tokens`, and are not silently changed. Explicit disabled thinking conflicts with Simple reasoning.
+Models with `off: null` reject disabled thinking; Haiku 5.5 permits disabled thinking only
+through `high` effort. Existing budget-thinking models keep their budget path.
+
+Example Knuth YAML (credentials configured separately):
+
+```yaml
+model: anthropic/claude-haiku-5-5
+options:
+  max_tokens: 4096
+  reasoning_effort: high
+```
+
+The request contains `thinking: {type: adaptive}` and `output_config: {effort: high}`.
+For `openai/gpt-6-astra` or `openai-codex/gpt-6-astra`, the same option becomes
+`reasoning.effort`, including `max` when requested.
 
 ## Build
 

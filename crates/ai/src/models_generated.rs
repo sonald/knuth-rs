@@ -1,12 +1,8 @@
-//! Static model catalog. 1:1 port of `packages/ai/src/models.generated.ts`.
+//! Static chat-model catalog, with scoped updates from the pinned pi.dev catalog.
 //!
-//! **Do not edit by hand.** Source of truth is the TS file; we extract it to
-//! `models.generated.json` (via `node --experimental-strip-types`) and `include_str!` the JSON
-//! payload here so updates flow in by rerunning the extraction.
-//!
-//! Per Q4:A we picked `build.rs` codegen — but a runtime-parse-on-first-use approach is
-//! cheaper to maintain (no build script to bitrot) and the parse cost for ~500 models is
-//! sub-millisecond. We can swap in build.rs later if startup latency ever matters.
+//! Run `scripts/regen_models.sh` to refresh the selection in `models.upstream.json`.
+//! Other entries retain the original imported catalog; this is not a full upstream sync.
+//! The JSON is embedded at compile time and parsed on first use.
 
 use std::collections::HashMap;
 
@@ -88,6 +84,7 @@ fn convert(r: RawModel) -> Model {
                     "medium" => ModelThinkingLevel::Medium,
                     "high" => ModelThinkingLevel::High,
                     "xhigh" => ModelThinkingLevel::Xhigh,
+                    "max" => ModelThinkingLevel::Max,
                     _ => return None,
                 };
                 Some((key, v))

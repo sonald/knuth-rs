@@ -16,7 +16,7 @@ use serde_json::json;
 
 use crate::api_registry::ApiProvider;
 use crate::providers::openai_responses::{
-    build_request_body, consume_responses_sse, push_error, resolve_compat,
+    build_request_body, consume_responses_sse, push_error, resolve_compat, translate_simple_options,
 };
 use crate::types::*;
 use crate::utils::abort::{self as abort_utils, AbortErrorOrReqwest};
@@ -53,23 +53,14 @@ impl ApiProvider for AzureOpenAIResponsesProvider {
         context: &Context,
         options: Option<&SimpleStreamOptions>,
     ) -> AssistantMessageEventStream {
-        let translated = options
-            .map(|o| {
-                let mut base = o.base.clone();
-                if let Some(level) = o.reasoning {
-                    let effort = match level {
-                        ThinkingLevel::Minimal => "minimal",
-                        ThinkingLevel::Low => "low",
-                        ThinkingLevel::Medium => "medium",
-                        ThinkingLevel::High => "high",
-                        ThinkingLevel::Xhigh => "xhigh",
-                    };
-                    base.provider_extras
-                        .insert("reasoning_effort".to_string(), json!(effort));
-                }
-                base
-            })
-            .unwrap_or_default();
+        let translated = match translate_simple_options(model, options) {
+            Ok(options) => options,
+            Err(error) => {
+                let (stream, mut sender) = AssistantMessageEventStream::new();
+                push_error(&mut sender, model, error);
+                return stream;
+            }
+        };
         self.stream(model, context, Some(&translated))
     }
 }

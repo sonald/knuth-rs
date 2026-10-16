@@ -43,3 +43,29 @@ fn unknown_model_returns_none() {
     let p = Provider::from("anthropic");
     assert!(get_model(&p, "does-not-exist-xyz").is_none());
 }
+
+#[test]
+fn pinned_models_resolve() {
+    let pin: serde_json::Value =
+        serde_json::from_str(include_str!("../models.upstream.json")).unwrap();
+    for (provider, ids) in pin["models"].as_object().unwrap() {
+        for id in ids.as_array().unwrap() {
+            let id = id.as_str().unwrap();
+            let model = get_model(&Provider::from(provider.as_str()), id).unwrap_or_else(|| {
+                panic!("pinned model missing from Rust catalog: {provider}/{id}")
+            });
+            assert_eq!(model.id, id);
+            assert_eq!(model.provider, Provider::from(provider.as_str()));
+        }
+    }
+}
+
+#[test]
+fn max_reasoning_and_unsupported_levels_survive_catalog_loading() {
+    let level: ai::ThinkingLevel = serde_json::from_str("\"max\"").unwrap();
+    assert_eq!(serde_json::to_value(level).unwrap(), "max");
+    let model = get_model(&Provider::from("openai"), "gpt-6-astra").unwrap();
+    let levels = serde_json::to_value(model.thinking_level_map.unwrap()).unwrap();
+    assert_eq!(levels["max"], "max");
+    assert_eq!(levels.get("off"), Some(&serde_json::Value::Null));
+}

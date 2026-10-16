@@ -23,6 +23,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::api_registry::ApiProvider;
 use crate::models::calculate_usage_cost;
+use crate::providers::simple_options::{clamp_reasoning_effort, resolve_reasoning_effort};
 use crate::types::*;
 use crate::utils::abort::{self as abort_utils, AbortErrorOrReqwest, AbortableNext};
 use crate::utils::event_stream::{AssistantMessageEventSender, AssistantMessageEventStream};
@@ -98,32 +99,43 @@ impl ApiProvider for OpenAIResponsesProvider {
         context: &Context,
         options: Option<&SimpleStreamOptions>,
     ) -> AssistantMessageEventStream {
-        let translated = options
-            .map(|o| {
-                let mut base = o.base.clone();
-                if let Some(level) = o.reasoning {
-                    if let Some(mapped) = map_reasoning_effort(level) {
-                        base.provider_extras
-                            .insert("reasoning_effort".to_string(), json!(mapped));
-                    }
-                }
-                base
-            })
-            .unwrap_or_default();
+        let translated = match translate_simple_options(model, options) {
+            Ok(options) => options,
+            Err(error) => {
+                let (stream, mut sender) = AssistantMessageEventStream::new();
+                push_error(&mut sender, model, error);
+                return stream;
+            }
+        };
         self.stream(model, context, Some(&translated))
     }
 }
 
-fn map_reasoning_effort(level: ThinkingLevel) -> Option<&'static str> {
-    Some(match level {
-        ThinkingLevel::Minimal => "minimal",
-        ThinkingLevel::Low => "low",
-        ThinkingLevel::Medium => "medium",
-        ThinkingLevel::High => "high",
-        // OpenAI Responses API does not natively accept "xhigh" — providers map via
-        // `thinkingLevelMap` to whatever the concrete model accepts.
-        ThinkingLevel::Xhigh => "xhigh",
-    })
+pub(crate) fn translate_simple_options(
+    model: &Model,
+    options: Option<&SimpleStreamOptions>,
+) -> Result<StreamOptions, String> {
+    let mut base = options.map(|o| o.base.clone()).unwrap_or_default();
+    if let Some(level) = options.and_then(|o| o.reasoning) {
+        let requested = match level {
+            ThinkingLevel::Minimal => "minimal",
+            ThinkingLevel::Low => "low",
+            ThinkingLevel::Medium => "medium",
+            ThinkingLevel::High => "high",
+            ThinkingLevel::Xhigh => "xhigh",
+            ThinkingLevel::Max => "max",
+        };
+        match clamp_reasoning_effort(model, requested)? {
+            Some(effort) => {
+                base.provider_extras
+                    .insert("reasoning_effort".into(), json!(effort));
+            }
+            None => {
+                base.provider_extras.remove("reasoning_effort");
+            }
+        }
+    }
+    Ok(base)
 }
 
 // ────────────────────────────────────────────────────────────────────────────────────────────
@@ -1037,27 +1049,9 @@ pub(crate) fn build_request_body(
         body["tools"] = json!(serialize_tools(tools));
     }
 
-    if model.reasoning {
-        if let Some(effort) = options
-            .provider_extras
-            .get("reasoning_effort")
-            .and_then(|v| v.as_str())
-        {
-            let mapped = model
-                .thinking_level_map
-                .as_ref()
-                .and_then(|m| {
-                    let lvl = match effort {
-                        "minimal" => ModelThinkingLevel::Minimal,
-                        "low" => ModelThinkingLevel::Low,
-                        "medium" => ModelThinkingLevel::Medium,
-                        "high" => ModelThinkingLevel::High,
-                        "xhigh" => ModelThinkingLevel::Xhigh,
-                        _ => ModelThinkingLevel::Medium,
-                    };
-                    m.get(&lvl).cloned().flatten()
-                })
-                .unwrap_or_else(|| effort.to_string());
+    if let Some(effort) = options.provider_extras.get("reasoning_effort") {
+        let effort = effort.as_str().ok_or("reasoning_effort must be a string")?;
+        if let Some(mapped) = resolve_reasoning_effort(model, effort)? {
             body["reasoning"] = json!({
                 "effort": mapped,
                 "summary": options

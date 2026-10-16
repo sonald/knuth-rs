@@ -7,12 +7,12 @@
 //! - SSE → AssistantMessageEvent translation (text / thinking / tool_use)
 //! - `cache_control` markers on system, last user content, and last tool def
 //! - Long-cache retention TTL (`ttl: "1h"`) via `cache_retention: long`
+//! - Adaptive thinking and effort from model metadata / provider extras
 //! - Budget-based thinking from `provider_extras.thinking` or `SimpleStreamOptions.reasoning`
 //! - Compat overrides (Fireworks etc. disable eager-stream + cache_control on tools)
 //! - Tool name preservation (no Claude-Code "stealth" rename — that lives in the harness)
 //!
 //! TODO:
-//! - Adaptive thinking (Opus 4.6+/Sonnet 4.6) with `effort` knob
 //! - Interleaved-thinking beta toggle
 //! - OAuth bearer-token auth path
 //! - `redacted_thinking` content blocks
@@ -50,6 +50,8 @@ struct Compat {
     send_session_affinity_headers: bool,
     supports_cache_control_on_tools: bool,
     allow_empty_signature: bool,
+    force_adaptive_thinking: bool,
+    supports_temperature: bool,
     #[allow(dead_code)]
     supports_eager_tool_input_streaming: bool,
 }
@@ -77,6 +79,8 @@ fn resolve_compat(model: &Model) -> Compat {
         ),
         supports_cache_control_on_tools: read_bool("supportsCacheControlOnTools", !is_fireworks),
         allow_empty_signature: read_bool("allowEmptySignature", false),
+        force_adaptive_thinking: read_bool("forceAdaptiveThinking", false),
+        supports_temperature: read_bool("supportsTemperature", true),
         supports_eager_tool_input_streaming: read_bool(
             "supportsEagerToolInputStreaming",
             !is_fireworks,
@@ -94,7 +98,7 @@ pub struct AnthropicOptions {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct AnthropicThinking {
-    /// Per Anthropic API: `"enabled"` or `"disabled"`.
+    /// Per Anthropic API: `"enabled"`, `"adaptive"`, or `"disabled"`.
     #[serde(rename = "type")]
     pub kind: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -132,23 +136,45 @@ impl ApiProvider for AnthropicProvider {
         context: &Context,
         options: Option<&SimpleStreamOptions>,
     ) -> AssistantMessageEventStream {
-        let translated = options
-            .map(|o| {
-                let mut base = o.base.clone();
-                if let Some(level) = o.reasoning {
-                    let budget = o
+        let mut translated = options.map(|o| o.base.clone()).unwrap_or_default();
+        if let Some(options) = options {
+            if let Some(level) = options.reasoning.filter(|_| model.reasoning) {
+                let thinking = translated.provider_extras.get("thinking");
+                if thinking.and_then(|t| t["type"].as_str()) == Some("disabled") {
+                    let (stream, mut sender) = AssistantMessageEventStream::new();
+                    push_error(
+                        &mut sender,
+                        model,
+                        "reasoning conflicts with disabled thinking".into(),
+                    );
+                    return stream;
+                }
+                if resolve_compat(model).force_adaptive_thinking
+                    || thinking.and_then(|t| t["type"].as_str()) == Some("adaptive")
+                {
+                    // The explicit simple level wins over the base effort; map it once below.
+                    translated
+                        .provider_extras
+                        .insert("reasoning_effort".into(), json!(level));
+                } else if thinking.is_none() {
+                    let max_tokens = translated
+                        .max_tokens
+                        .unwrap_or(model.max_tokens)
+                        .min(model.max_tokens);
+                    translated.max_tokens = Some(max_tokens);
+                    let budget = options
                         .thinking_budgets
                         .as_ref()
                         .and_then(|b| budget_for(b, level))
-                        .unwrap_or(default_budget_for(level));
-                    base.provider_extras.insert(
-                        "thinking".to_string(),
+                        .unwrap_or(default_budget_for(level))
+                        .min(max_tokens.saturating_sub(1024));
+                    translated.provider_extras.insert(
+                        "thinking".into(),
                         json!({ "type": "enabled", "budget_tokens": budget }),
                     );
                 }
-                base
-            })
-            .unwrap_or_default();
+            }
+        }
         self.stream(model, context, Some(&translated))
     }
 }
@@ -158,7 +184,7 @@ fn budget_for(b: &ThinkingBudgets, level: ThinkingLevel) -> Option<u32> {
         ThinkingLevel::Minimal => b.minimal,
         ThinkingLevel::Low => b.low,
         ThinkingLevel::Medium => b.medium,
-        ThinkingLevel::High | ThinkingLevel::Xhigh => b.high,
+        ThinkingLevel::High | ThinkingLevel::Xhigh | ThinkingLevel::Max => b.high,
     }
 }
 
@@ -168,7 +194,7 @@ fn default_budget_for(level: ThinkingLevel) -> u32 {
         ThinkingLevel::Low => 4096,
         ThinkingLevel::Medium => 8192,
         ThinkingLevel::High => 16_384,
-        ThinkingLevel::Xhigh => 32_768,
+        ThinkingLevel::Xhigh | ThinkingLevel::Max => 32_768,
     }
 }
 
@@ -657,25 +683,96 @@ fn build_request_body(
         body["system"] = json!([sys_block]);
     }
 
-    let thinking_enabled = options
+    let mut thinking = options
         .provider_extras
         .get("thinking")
-        .and_then(|v| v.get("type"))
-        .and_then(|v| v.as_str())
-        == Some("enabled");
-
+        .filter(|_| model.reasoning)
+        .cloned();
+    if let Some(value) = &thinking {
+        let kind = value
+            .get("type")
+            .and_then(Value::as_str)
+            .ok_or("thinking must be an object with a type")?;
+        match kind {
+            "enabled" => {
+                if value
+                    .get("budget_tokens")
+                    .and_then(Value::as_u64)
+                    .filter(|budget| {
+                        *budget >= 1024
+                            && (compat.force_adaptive_thinking
+                                || *budget
+                                    < u64::from(options.max_tokens.unwrap_or(model.max_tokens)))
+                    })
+                    .is_none()
+                {
+                    return Err(
+                        "enabled thinking requires 1024 <= budget_tokens < max_tokens".into(),
+                    );
+                }
+            }
+            "adaptive" | "disabled" => {
+                if value.get("budget_tokens").is_some() {
+                    return Err(format!("{kind} thinking does not support budget_tokens"));
+                }
+            }
+            _ => return Err(format!("Invalid thinking type: {kind}")),
+        }
+    }
+    let adaptive = compat.force_adaptive_thinking
+        || thinking.as_ref().and_then(|t| t["type"].as_str()) == Some("adaptive");
+    let effort = options
+        .provider_extras
+        .get("reasoning_effort")
+        .filter(|_| adaptive && model.reasoning)
+        .map(|value| {
+            let level = value.as_str().ok_or("reasoning_effort must be a string")?;
+            super::simple_options::clamp_reasoning_effort(model, level)?
+                .map(|selected| super::simple_options::resolve_reasoning_effort(model, selected))
+                .transpose()
+                .map(Option::flatten)
+        })
+        .transpose()?
+        .flatten();
+    // Anthropic has no minimal effort; the shared resolver preserves that generic default.
+    let effort = effort
+        .as_deref()
+        .map(|level| if level == "minimal" { "low" } else { level });
+    let disabled = thinking.as_ref().and_then(|t| t["type"].as_str()) == Some("disabled");
+    if disabled || matches!(effort, Some("none" | "off")) {
+        super::simple_options::resolve_reasoning_effort(model, "off")?;
+        if matches!(effort, Some("xhigh" | "max")) {
+            return Err("disabled thinking does not support xhigh or max effort".into());
+        }
+        if !disabled && thinking.is_some() {
+            return Err("off effort conflicts with enabled thinking".into());
+        }
+        thinking = Some(json!({ "type": "disabled" }));
+    } else if compat.force_adaptive_thinking && model.reasoning {
+        let value = thinking.get_or_insert_with(|| json!({ "type": "adaptive" }));
+        value["type"] = json!("adaptive");
+        value.as_object_mut().unwrap().remove("budget_tokens");
+    }
+    if let Some(level) = effort.filter(|level| !matches!(*level, "none" | "off")) {
+        if !matches!(level, "low" | "medium" | "high" | "xhigh" | "max") {
+            return Err(format!("Invalid Anthropic effort mapping: {level}"));
+        }
+        body["output_config"] = json!({ "effort": level });
+    }
+    let thinking_enabled = thinking
+        .as_ref()
+        .and_then(|value| value["type"].as_str())
+        .is_some_and(|kind| kind != "disabled");
     if let Some(t) = options.temperature {
-        // Anthropic rejects temperature when extended thinking is enabled.
-        if !thinking_enabled {
+        if !thinking_enabled && compat.supports_temperature {
             body["temperature"] = json!(t);
         }
     }
-
     if let Some(tools) = &context.tools {
         body["tools"] = json!(serialize_tools(tools, cache_control.as_ref(), compat));
     }
-    if let Some(thinking) = options.provider_extras.get("thinking") {
-        body["thinking"] = thinking.clone();
+    if let Some(thinking) = thinking {
+        body["thinking"] = thinking;
     }
     if let Some(meta) = &options.metadata {
         if let Some(user_id) = meta.get("user_id") {
@@ -1106,7 +1203,8 @@ mod tests {
 
     #[test]
     fn temperature_dropped_when_thinking_enabled() {
-        let m = mk_model();
+        let mut m = mk_model();
+        m.reasoning = true;
         let ctx = Context {
             system_prompt: None,
             messages: vec![Message::User(UserMessage {
@@ -1118,6 +1216,7 @@ mod tests {
         };
         let mut opts = StreamOptions {
             temperature: Some(0.7),
+            max_tokens: Some(8192),
             ..Default::default()
         };
         opts.provider_extras.insert(

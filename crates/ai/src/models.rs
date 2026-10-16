@@ -1,9 +1,5 @@
-//! Model registry. 1:1 stub of `packages/ai/src/models.ts`.
-//!
-//! TS exposes `getModel(provider, id)`, `listModels()`, custom-model registration, and
-//! OpenAI-compat overrides. Here we provide just the surface; the data comes from
-//! `models_generated.rs` (which is currently empty — populate via `build.rs` once we port
-//! `scripts/generate-models.ts`).
+//! Model registry backed by the embedded catalog in `models_generated.rs`, with
+//! custom-model registration and OpenAI-compat overrides.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};

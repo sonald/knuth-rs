@@ -98,13 +98,13 @@ fn translate_simple_options(
                 ThinkingLevel::Minimal => budgets.minimal,
                 ThinkingLevel::Low => budgets.low,
                 ThinkingLevel::Medium => budgets.medium,
-                ThinkingLevel::High | ThinkingLevel::Xhigh => budgets.high,
+                ThinkingLevel::High | ThinkingLevel::Xhigh | ThinkingLevel::Max => budgets.high,
             });
         let default_budget = match level {
             ThinkingLevel::Minimal => 1024,
             ThinkingLevel::Low => 2048,
             ThinkingLevel::Medium => 8192,
-            ThinkingLevel::High | ThinkingLevel::Xhigh => 16384,
+            ThinkingLevel::High | ThinkingLevel::Xhigh | ThinkingLevel::Max => 16384,
         };
         let max_tokens = translated.max_tokens.unwrap_or(model.max_tokens);
         if max_tokens <= MIN_THINKING_BUDGET {
@@ -128,7 +128,7 @@ fn translate_simple_options(
         let effort = match level {
             ThinkingLevel::Minimal | ThinkingLevel::Low => "low",
             ThinkingLevel::Medium => "medium",
-            ThinkingLevel::High | ThinkingLevel::Xhigh => "high",
+            ThinkingLevel::High | ThinkingLevel::Xhigh | ThinkingLevel::Max => "high",
         };
         if effort == "high" {
             translated.max_tokens = None;
@@ -188,6 +188,7 @@ fn reasoning_effort(model: &Model, level: ThinkingLevel) -> String {
         ThinkingLevel::Medium => ModelThinkingLevel::Medium,
         ThinkingLevel::High => ModelThinkingLevel::High,
         ThinkingLevel::Xhigh => ModelThinkingLevel::Xhigh,
+        ThinkingLevel::Max => ModelThinkingLevel::Max,
     };
     if let Some(mapped) = model
         .thinking_level_map
@@ -200,7 +201,7 @@ fn reasoning_effort(model: &Model, level: ThinkingLevel) -> String {
     match level {
         ThinkingLevel::Minimal | ThinkingLevel::Low => "low",
         ThinkingLevel::Medium => "medium",
-        ThinkingLevel::High | ThinkingLevel::Xhigh => "high",
+        ThinkingLevel::High | ThinkingLevel::Xhigh | ThinkingLevel::Max => "high",
     }
     .into()
 }
