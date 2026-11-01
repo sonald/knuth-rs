@@ -216,7 +216,8 @@ impl AgentToolRegistry {
     }
 
     pub fn schemas(&self) -> Vec<Tool> {
-        let mut schemas =self.tools
+        let mut schemas = self
+            .tools
             .values()
             .map(|tool| tool.schema().clone())
             .collect::<Vec<_>>();

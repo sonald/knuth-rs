@@ -96,7 +96,12 @@ impl SkillSet {
     fn catalog(&self) -> String {
         self.skills
             .values()
-            .map(|skill| format!("<skill><name>{}</name><description>{}</description></skill>\n", skill.name, skill.description))
+            .map(|skill| {
+                format!(
+                    "<skill><name>{}</name><description>{}</description></skill>\n",
+                    skill.name, skill.description
+                )
+            })
             .collect::<Vec<_>>()
             .join("\n")
     }

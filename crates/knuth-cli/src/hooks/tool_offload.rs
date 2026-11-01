@@ -55,7 +55,7 @@ impl Default for OffloadConfig {
     fn default() -> Self {
         Self {
             algorithm: OffloadAlgorithm::default(),
-            max_bytes: 30_000,
+            max_bytes: 4_000,
             strategy: TruncationStrategy::default(),
             head_lines: 100,
             tail_lines: 50,
@@ -244,9 +244,7 @@ fn char_level_truncate(content: &str, max_bytes: usize, saved_path: Option<&str>
     let saved_note = saved_path
         .map(|p| format!(" Full output saved to: {p}"))
         .unwrap_or_default();
-    format!(
-        "{head}\n... [truncated: {omitted} bytes removed from middle.{saved_note}] ...\n{tail}"
-    )
+    format!("{head}\n... [truncated: {omitted} bytes removed from middle.{saved_note}] ...\n{tail}")
 }
 
 #[cfg(test)]
@@ -432,7 +430,7 @@ mod tests {
         // 49 < 51 so no overlap yet. Need half > content.len() - half.
         // max_bytes=102 > content.len()=100, so half=51, head_end=51, tail_start=ceil(100-51)=49
         // 51 >= 49 → overlap!
-        let config = OffloadConfig {
+        let _ = OffloadConfig {
             max_bytes: 102,
             strategy: TruncationStrategy::HeadTail,
             head_lines: 5,

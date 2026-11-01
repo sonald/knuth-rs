@@ -130,7 +130,10 @@ fn build_environment() -> String {
 
     let os = os_info::get();
     let current_date = chrono::Utc::now().format("%Y-%m-%d").to_string();
-    let current_dir = std::env::current_dir().unwrap_or_else(|_| "<unknown>".into()).display().to_string();
+    let current_dir = std::env::current_dir()
+        .unwrap_or_else(|_| "<unknown>".into())
+        .display()
+        .to_string();
 
     format!(
         "\n## Environment
@@ -147,7 +150,10 @@ fn build_environment() -> String {
 fn build_user_guidance() -> Option<String> {
     let agents_file = config::default_agents_file()?;
     let agents_md = std::fs::read_to_string(&agents_file).ok()?;
-    Some(format!("## User Guidance (from {})\n{agents_md}\n", agents_file.display()))
+    Some(format!(
+        "## User Guidance (from {})\n{agents_md}\n",
+        agents_file.display()
+    ))
 }
 
 fn build_system_prompt() -> String {
@@ -163,7 +169,6 @@ fn build_system_prompt() -> String {
     system_prompt
 }
 
-
 async fn build_session(user_settings: &UserSettings) -> Result<(AgentSession, AgentSubscription)> {
     let workspace = std::env::current_dir().context("failed to determine current directory")?;
 
@@ -177,7 +182,9 @@ async fn build_session(user_settings: &UserSettings) -> Result<(AgentSession, Ag
     }
 
     let session_id = SessionId::new();
-    let session_dir = default_config_dir()?.join("sessions").join(session_id.to_string());
+    let session_dir = default_config_dir()?
+        .join("sessions")
+        .join(session_id.to_string());
     tokio::fs::create_dir_all(&session_dir).await?;
 
     let offload_config: OffloadConfig = user_settings.hook_config("output_offload");

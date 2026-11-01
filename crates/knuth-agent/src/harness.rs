@@ -16,7 +16,8 @@ use crate::{
     tools::policy::{PolicyContext, PolicyEngineTrait},
 };
 use ai::{
-    AssistantMessage, ContentBlock, ImageContent, Message, Model, StreamOptions, ToolCall, UserContent, UserContentBlock, UserMessage, UserRole,
+    AssistantMessage, ContentBlock, ImageContent, Message, Model, StreamOptions, ToolCall,
+    UserContent, UserContentBlock, UserMessage, UserRole,
 };
 use knuth_core::{
     AgentEvent, AgentSubscription, EventStoreError, InMemoryEventStore, LiveEvent,
@@ -754,18 +755,18 @@ impl AgentActor {
     }
 
     fn build_message_from_hints(&self, hints: Vec<UserContent>) -> UserContent {
-        let v: Vec<UserContentBlock> = hints.into_iter().flat_map(|h| match h {
-            UserContent::Text(text) => vec![UserContentBlock::text(text)],
-            UserContent::Blocks(blocks) => blocks,
-        })
-        .map(|b| {
-            match b {
-                UserContentBlock::Text(text) => UserContentBlock::text(format!{
-                    r"<system-reminder>{}</system-reminder>", text.text}),
+        let v: Vec<UserContentBlock> = hints
+            .into_iter()
+            .flat_map(|h| match h {
+                UserContent::Text(text) => vec![UserContentBlock::text(text)],
+                UserContent::Blocks(blocks) => blocks,
+            })
+            .map(|b| match b {
+                UserContentBlock::Text(text) => UserContentBlock::text(format! {
+                r"<system-reminder>{}</system-reminder>", text.text}),
                 _ => unreachable!("unexpected hint type"),
-            }
-        })
-        .collect();
+            })
+            .collect();
         UserContent::Blocks(v)
     }
 
@@ -822,11 +823,13 @@ impl AgentActor {
             self.end_turn(key.turn_id, ctx).await
         } else {
             let message = self.build_message_from_hints(hints);
-            self.log.commit(AgentEvent::UserMessageCommitted {
-                message_id: MessageId::new(),
-                content: message,
-                intent: UserMessageIntent::Normal,
-            }).await?;
+            self.log
+                .commit(AgentEvent::UserMessageCommitted {
+                    message_id: MessageId::new(),
+                    content: message,
+                    intent: UserMessageIntent::Normal,
+                })
+                .await?;
 
             self.continue_step(key.turn_id, ctx).await
         }
