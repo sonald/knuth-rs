@@ -135,3 +135,9 @@ cargo test -p ai --features all-providers --test models_catalog
 | 新 `compat` 标志 | 作为 JSON 保留，不能据此宣称 grammar tools、tool search、会话中调整 effort 等行为已实现 |
 
 请求构造已通过本地模拟 HTTP/SSE 验证；真实端点、认证、账号权限和完整会话仍需单独验收。目录中的其余能力标记不能据此视为已实现。
+
+## 2026-10-29：OpenAI 模型刷新
+
+固定上游提交更新为 [babe30a7](https://github.com/earendil-works/pi/commit/babe30a7e6c185346c85859da30b58183e5964f0)，目录 revision 为 `sha256-7fe1b41feaf43a7aad4bc832e6b306c7ced56e6d41bbc724b74e91eeacff6edf`。新增 `openai` 和 `openai-codex` 的 `gpt-6-luna`、`gpt-6-sol`、`gpt-6.1-sol`，其余目录条目不变。
+
+[OpenAI 官方模型目录](https://developers.openai.com/api/docs/models)也列出 `gpt-6.1-terra`，但此固定上游目录没有对应聊天模型，暂未加入。官方列出的旗舰模型上下文窗口为 1.05M；上游目录的上下文额度更保守（直接 API 为 272000，Codex 的 6.1 Sol 为 500000），本次沿用上游值。目录记录不代表账号拥有访问权限或真实请求已验证，分档费用仍不参与 Rust 的费用计算。
