@@ -18,19 +18,17 @@ use knuth_agent::{hooks::Hook, policy::PolicyContext};
 use knuth_core::{AgentEvent, AgentSubscription, LiveEvent, SessionEvent};
 
 mod config;
-mod hooks;
 mod output;
-mod policy;
-mod skill;
 mod tui;
 
-use hooks::{OffloadConfig, OutputOffloadHook, RepeatedToolCallWarning, ToolCountHook};
+use knuth_kit::hooks::{OffloadConfig, OutputOffloadHook, RepeatedToolCallWarning, ToolCountHook};
 
-use config::{UserSettings, default_config_dir};
+use config::UserSettings;
 use knuth_core::ids::SessionId;
+use knuth_kit::config::{build_user_guidance, default_config_dir};
+use knuth_kit::policy::DefaultPolicyEngine;
+use knuth_kit::skill::{SkillSet, SkillTool};
 use output::{OutputStyle, format_tool_finished, format_tool_running};
-use policy::DefaultPolicyEngine;
-use skill::{SkillSet, SkillTool};
 
 use clap::{Parser, Subcommand};
 use crossterm::style::Stylize;
@@ -147,15 +145,6 @@ fn build_environment() -> String {
     )
 }
 
-fn build_user_guidance() -> Option<String> {
-    let agents_file = config::default_agents_file()?;
-    let agents_md = std::fs::read_to_string(&agents_file).ok()?;
-    Some(format!(
-        "## User Guidance (from {})\n{agents_md}\n",
-        agents_file.display()
-    ))
-}
-
 fn build_system_prompt() -> String {
     let mut system_prompt = String::new();
     system_prompt.push_str(include_str!("../data/system.md"));
@@ -176,7 +165,7 @@ async fn build_session(user_settings: &UserSettings) -> Result<(AgentSession, Ag
     info!("loaded {} skills", skills.len());
 
     let mut policy_engine =
-        DefaultPolicyEngine::with_default_tools(user_settings.policy_mode.clone());
+        DefaultPolicyEngine::with_default_tools(user_settings.base.policy_mode.clone());
     if let Some(skill_tool) = SkillTool::new(skills) {
         policy_engine.register(Arc::new(skill_tool));
     }
@@ -187,7 +176,7 @@ async fn build_session(user_settings: &UserSettings) -> Result<(AgentSession, Ag
         .join(session_id.to_string());
     tokio::fs::create_dir_all(&session_dir).await?;
 
-    let offload_config: OffloadConfig = user_settings.hook_config("output_offload");
+    let offload_config: OffloadConfig = user_settings.base.hook_config("output_offload");
 
     let mut hooks = HookRegistry::new();
     hooks.register(Hook::AfterToolUse(Arc::new(ToolCountHook::new(20))));
@@ -203,8 +192,8 @@ async fn build_session(user_settings: &UserSettings) -> Result<(AgentSession, Ag
         "test".to_string(),
         "test".to_string(),
         AgentConfig {
-            model: user_settings.model.clone(),
-            options: user_settings.options.clone(),
+            model: user_settings.base.model.clone(),
+            options: user_settings.base.options.clone(),
             policy_engine: Arc::new(policy_engine),
             policy_context: PolicyContext {},
             hooks: Arc::new(hooks),
@@ -446,8 +435,8 @@ async fn chat_loop(user_settings: UserSettings) -> Result<()> {
 }
 
 fn print_effective_config(settings: &UserSettings) {
-    let model = &settings.model;
-    let options = &settings.options;
+    let model = &settings.base.model;
+    let options = &settings.base.options;
 
     eprintln!("{}", "Effective config".bold());
     eprintln!("  model: {}", model.id);
@@ -455,7 +444,7 @@ fn print_effective_config(settings: &UserSettings) {
     eprintln!("  provider: {}", model.provider.0);
     eprintln!("  api: {}", model.api.0);
     eprintln!("  base_url: {}", empty_dash(&model.base_url));
-    eprintln!("  policy_mode: {}", settings.policy_mode.as_str());
+    eprintln!("  policy_mode: {}", settings.base.policy_mode.as_str());
     eprintln!("  output_style: {}", settings.output_style.as_str());
     eprintln!("  context_window: {}", model.context_window);
     eprintln!("  model_max_tokens: {}", model.max_tokens);

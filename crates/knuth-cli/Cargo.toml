@@ -7,23 +7,14 @@ authors.workspace = true
 
 [dependencies]
 anyhow = { workspace = true }
-async-trait = { workspace = true }
 chrono = { workspace = true }
-ai = { path = "../ai", features = [
-    "openai-completions",
-    "openai-responses",
-    "openai-codex-responses",
-    "anthropic",
-] }
 knuth-core = { path = "../knuth-core" }
 knuth-agent = { path = "../knuth-agent" }
+knuth-kit = { path = "../knuth-kit" }
 serde = { workspace = true }
 serde_json = { workspace = true }
-serde_yaml = "0.9"
 tokio = { workspace = true }
-tokio-util = { workspace = true }
 tracing = { workspace = true }
-uuid = { workspace = true }
 futures = { workspace = true }
 indicatif = "0.18.6"
 dotenvy = "0.15.7"
@@ -32,6 +23,9 @@ crossterm = { version = "0.29", features = ["event-stream"] }
 unicode-width = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 os_info = "3.15.0"
+
+[dev-dependencies]
+uuid = { workspace = true }
 
 [lints]
 workspace = true

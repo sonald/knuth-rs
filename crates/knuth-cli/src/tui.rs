@@ -1076,7 +1076,7 @@ pub async fn run(
     let history_file = crate::config::default_history_file().ok();
     let mut app = App {
         style: settings.output_style,
-        model: settings.model.id.clone(),
+        model: settings.base.model.id.clone(),
         composer: Composer {
             history: history_file.as_ref().map(load_history).unwrap_or_default(),
             ..Composer::default()

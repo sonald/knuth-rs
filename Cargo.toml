@@ -5,6 +5,7 @@ members = [
     "crates/knuth-cli",
     "crates/knuth-core",
     "crates/knuth-agent",
+    "crates/knuth-kit",
 ]
 
 [workspace.package]
