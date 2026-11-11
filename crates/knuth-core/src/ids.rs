@@ -31,6 +31,12 @@ macro_rules! define_id {
             }
         }
 
+        impl Default for $name {
+            fn default() -> Self {
+                Self::new()
+            }
+        }
+
         impl std::fmt::Display for $name {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 write!(f, "{}", self.0)
@@ -55,6 +61,12 @@ define_id!(HookId);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Generation(u64);
 
+impl Default for Generation {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Generation {
     pub fn new() -> Self {
         Self(0)
@@ -69,10 +81,6 @@ impl Generation {
 pub struct ToolId(String);
 
 impl ToolId {
-    pub fn is_valid(&self) -> bool {
-        !self.0.is_empty() && self.0.contains('.')
-    }
-
     pub fn as_str(&self) -> &str {
         &self.0
     }

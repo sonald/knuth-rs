@@ -39,7 +39,7 @@ impl Actor for MyActor {
             ActorMessage::GetUniqueId { reply } => {
                 let id = self.counter;
                 self.counter += 1;
-                if let Err(_) = reply.send(id) {
+                if reply.send(id).is_err() {
                     return ControlFlow::Break(());
                 }
             }

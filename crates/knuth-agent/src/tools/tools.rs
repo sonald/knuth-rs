@@ -68,10 +68,9 @@ fn value_type_name(value: &serde_json::Value) -> &'static str {
 
 fn summarize_value(value: &serde_json::Value) -> String {
     let rendered = value.to_string();
-    if rendered.len() > 80 {
-        format!("{}...", &rendered[..80])
-    } else {
-        rendered
+    match rendered.char_indices().nth(80) {
+        Some((idx, _)) => format!("{}...", &rendered[..idx]),
+        None => rendered,
     }
 }
 
@@ -143,26 +142,6 @@ pub fn required_string_allow_empty<'a>(
         None => Err(missing_argument_error(input, name, "a string")),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn missing_argument_error_suggests_case_insensitive_prefix() {
-        let mut input = ToolInput::new();
-        input.insert(
-            "CMD".to_string(),
-            serde_json::Value::String("ls".to_string()),
-        );
-        let error = missing_argument_error(&input, "command", "a non-empty string");
-        let message = error.to_string();
-        assert!(
-            message.contains("did you mean \"CMD\""),
-            "message={message}"
-        );
-    }
-}
 #[async_trait]
 pub trait AgentTool: Send + Sync {
     fn schema(&self) -> &Tool;
@@ -186,6 +165,12 @@ impl std::fmt::Debug for AgentToolRegistry {
             "AgentToolRegistry {{ tools: {:?} }}",
             self.tools.keys().collect::<Vec<&ToolId>>()
         )
+    }
+}
+
+impl Default for AgentToolRegistry {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -224,5 +209,33 @@ impl AgentToolRegistry {
 
         schemas.sort_unstable_by(|a, b| a.name.cmp(&b.name));
         schemas
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn summarize_value_truncates_on_char_boundary() {
+        // 100 个三字节字符：第 80 字节落在字符中间，按字节切会 panic。
+        let value = serde_json::Value::String("中".repeat(100));
+        let summary = summarize_value(&value);
+        assert!(summary.ends_with("..."));
+    }
+
+    #[test]
+    fn missing_argument_error_suggests_case_insensitive_prefix() {
+        let mut input = ToolInput::new();
+        input.insert(
+            "CMD".to_string(),
+            serde_json::Value::String("ls".to_string()),
+        );
+        let error = missing_argument_error(&input, "command", "a non-empty string");
+        let message = error.to_string();
+        assert!(
+            message.contains("did you mean \"CMD\""),
+            "message={message}"
+        );
     }
 }

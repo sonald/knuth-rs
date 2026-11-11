@@ -125,7 +125,7 @@ struct FileThinking {
 fn load_file_config(path_override: Option<PathBuf>) -> Result<(FileConfig, PathBuf)> {
     let explicit = path_override.is_some();
     let path = match path_override {
-        Some(path) => PathBuf::from(path),
+        Some(path) => path,
         None => default_config_file()?,
     };
 
@@ -174,9 +174,9 @@ where
 
     #[cfg(target_os = "macos")]
     {
-        return env_var("HOME")
+        env_var("HOME")
             .map(PathBuf::from)
-            .map(|home| home.join("Library").join("Application Support"));
+            .map(|home| home.join("Library").join("Application Support"))
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -293,16 +293,15 @@ where
         options.api_key = Some(credentials.access_token);
     }
 
-    if needs_account {
-        if let Some(account_id) = auth
+    if needs_account
+        && let Some(account_id) = auth
             .get("account_id")
             .and_then(Value::as_str)
             .and_then(nonempty_str)
-        {
-            options
-                .provider_extras
-                .insert(CODEX_ACCOUNT_EXTRA.to_string(), json!(account_id));
-        }
+    {
+        options
+            .provider_extras
+            .insert(CODEX_ACCOUNT_EXTRA.to_string(), json!(account_id));
     }
 
     Ok(())
@@ -430,8 +429,8 @@ fn load_options(config: &FileConfig) -> StreamOptions {
     };
 
     if let Some(effort) = file
-        .and_then(|o| o.reasoning_effort.as_ref())
-        .and_then(nonempty_ref)
+        .and_then(|o| o.reasoning_effort.as_deref())
+        .and_then(nonempty_str)
     {
         options
             .provider_extras
@@ -573,16 +572,12 @@ fn nonempty_str(value: &str) -> Option<String> {
     nonempty(value.to_string())
 }
 
-fn nonempty_ref(value: &String) -> Option<String> {
-    nonempty(value.clone())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
+    use tokio::sync::Mutex;
 
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    static ENV_LOCK: Mutex<()> = Mutex::const_new(());
 
     struct EnvGuard {
         saved: Vec<(&'static str, Option<String>)>,
@@ -771,7 +766,7 @@ options:
 
     #[tokio::test]
     async fn policy_mode_defaults_to_auto_and_env_overrides() {
-        let _lock = ENV_LOCK.lock().unwrap();
+        let _lock = ENV_LOCK.lock().await;
         let dir = env::temp_dir().join(format!("knuth-policy-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         let config_path = dir.join("knuth.yaml");
@@ -817,7 +812,7 @@ base_url: https://aicoding.2233.ai
 
     #[tokio::test]
     async fn output_style_defaults_to_default_and_env_overrides_yaml() {
-        let _lock = ENV_LOCK.lock().unwrap();
+        let _lock = ENV_LOCK.lock().await;
         let dir = env::temp_dir().join(format!("knuth-output-style-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         let config_path = dir.join("knuth.yaml");
@@ -862,7 +857,7 @@ output_style: concise
 
     #[tokio::test]
     async fn codex_model_reads_auth_json_next_to_config_file() {
-        let _lock = ENV_LOCK.lock().unwrap();
+        let _lock = ENV_LOCK.lock().await;
         let dir = env::temp_dir().join(format!("knuth-auth-json-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         let config_path = dir.join("knuth.yaml");
@@ -910,7 +905,7 @@ base_url: https://aicoding.2233.ai
 
     #[tokio::test]
     async fn codex_auth_json_without_expires_at_is_accepted() {
-        let _lock = ENV_LOCK.lock().unwrap();
+        let _lock = ENV_LOCK.lock().await;
         let dir = env::temp_dir().join(format!("knuth-auth-json-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         let config_path = dir.join("knuth.yaml");

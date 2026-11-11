@@ -651,7 +651,11 @@ fn update_usage(usage: &mut Usage, val: &Value) {
     {
         usage.cache_write = n;
     }
-    usage.total_tokens = usage.input + usage.output + usage.cache_read + usage.cache_write;
+    usage.total_tokens = usage
+        .input
+        .saturating_add(usage.output)
+        .saturating_add(usage.cache_read)
+        .saturating_add(usage.cache_write);
 }
 
 // ────────────────────────────────────────────────────────────────────────────────────────────

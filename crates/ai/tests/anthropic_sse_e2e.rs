@@ -4,6 +4,7 @@
 //!
 //! This exercises the same SSE machinery every provider shares, so a regression here would also
 //! affect OpenAI Responses / Completions.
+#![cfg(feature = "anthropic")]
 
 use ai::{
     Api, AssistantMessageEvent, ContentBlock, Context, ErrorReason, KnownApi, Message, Model,
@@ -327,13 +328,19 @@ async fn abort_cancels_retry_sleep_before_second_request() {
 
     let mut s = stream(&model, &user_ctx("retry-me"), Some(&opts));
     let mut aborted = false;
-    while let Some(ev) = s.next().await {
-        if let AssistantMessageEvent::Error { reason, error } = ev {
-            aborted = reason == ErrorReason::Aborted
-                && error.stop_reason == StopReason::Aborted
-                && error.error_message.as_deref() == Some("aborted");
+    // Bounded well below the server's Retry-After: if the abort fails to cancel
+    // the retry sleep, this times out instead of silently waiting 60s.
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while let Some(ev) = s.next().await {
+            if let AssistantMessageEvent::Error { reason, error } = ev {
+                aborted = reason == ErrorReason::Aborted
+                    && error.stop_reason == StopReason::Aborted
+                    && error.error_message.as_deref() == Some("aborted");
+            }
         }
-    }
+    })
+    .await
+    .expect("abort should cancel the retry sleep promptly");
 
     assert!(aborted, "expected aborted error event");
     assert!(

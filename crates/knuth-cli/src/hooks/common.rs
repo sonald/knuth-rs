@@ -124,7 +124,7 @@ impl RepeatedToolCallWarning {
     pub fn new(threshold: usize) -> Self {
         Self {
             id: HookId::new(),
-            threshold: threshold,
+            threshold,
             stats: Mutex::new(HashMap::new()),
         }
     }

@@ -756,7 +756,11 @@ fn update_usage(usage: &mut Usage, u: &Value) {
         .get("cacheWriteInputTokens")
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
-    usage.total_tokens = usage.input + usage.output + usage.cache_read + usage.cache_write;
+    usage.total_tokens = usage
+        .input
+        .saturating_add(usage.output)
+        .saturating_add(usage.cache_read)
+        .saturating_add(usage.cache_write);
 }
 
 fn build_request_body(model: &Model, context: &Context, options: &StreamOptions) -> Value {

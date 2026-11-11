@@ -66,7 +66,9 @@ impl<S> SseStream<S> {
                 None => (line, ""),
             };
             match field {
-                "event" => self.current.event = Some(raw.trim_start_matches(' ').to_string()),
+                "event" => {
+                    self.current.event = Some(raw.strip_prefix(' ').unwrap_or(raw).to_string())
+                }
                 "data" => {
                     if !self.current.data.is_empty() {
                         self.current.data.push('\n');

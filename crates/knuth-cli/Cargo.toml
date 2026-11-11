@@ -9,7 +9,6 @@ authors.workspace = true
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 chrono = { workspace = true }
-ignore = { workspace = true }
 ai = { path = "../ai", features = [
     "openai-completions",
     "openai-responses",
@@ -18,11 +17,9 @@ ai = { path = "../ai", features = [
 ] }
 knuth-core = { path = "../knuth-core" }
 knuth-agent = { path = "../knuth-agent" }
-regex = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml = "0.9"
-thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
@@ -35,3 +32,6 @@ reedline = "0.48.0"
 crossterm = "0.29"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 os_info = "3.15.0"
+
+[lints]
+workspace = true

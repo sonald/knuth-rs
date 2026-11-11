@@ -1,8 +1,6 @@
+use crate::ids::*;
 use ai::{AssistantMessage, UserContent};
 use serde::{Deserialize, Serialize};
-use std::hash::{Hash, Hasher};
-
-use crate::ids::*;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ToolOutcome {
@@ -163,20 +161,6 @@ impl AgentEvent {
             AgentEvent::ToolResultReceived { .. } => "tool.result_received",
             AgentEvent::ToolCallProposed { .. } => "tool.call_proposed",
             AgentEvent::ToolExecutionObserved { .. } => "tool.execution_observed",
-        }
-    }
-}
-
-impl Hash for AgentEvent {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        // Some variants carry `serde_json::Value`/`Map`, which don't implement
-        // `Hash`. Hash a canonical serialized form so the whole event content
-        // contributes deterministically (used for the integrity hash chain).
-        match serde_json::to_vec(self) {
-            Ok(bytes) => bytes.hash(state),
-            // Serialization of an `AgentEvent` never fails in practice; fall
-            // back to the variant name to keep `Hash` total.
-            Err(_) => self.name().hash(state),
         }
     }
 }

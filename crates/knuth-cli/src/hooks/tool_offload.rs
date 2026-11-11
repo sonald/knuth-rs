@@ -10,32 +10,22 @@ use tracing::{debug, warn};
 const OFFLOAD_SUBDIR: &str = "offload";
 
 // ── 算法选择（预留 LLMSummary）───────────────────────────
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum OffloadAlgorithm {
+    #[default]
     Truncation,
     LlmSummary,
 }
 
-impl Default for OffloadAlgorithm {
-    fn default() -> Self {
-        Self::Truncation
-    }
-}
-
 // ── 截断策略 ──────────────────────────────────────────────
-#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum TruncationStrategy {
+    #[default]
     HeadTail,
     Head,
     Tail,
-}
-
-impl Default for TruncationStrategy {
-    fn default() -> Self {
-        Self::HeadTail
-    }
 }
 
 // ── 配置（从 FileConfig.hooks["output_offload"] 反序列化）──

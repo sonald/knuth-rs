@@ -422,7 +422,7 @@ mod tests {
 
     #[tokio::test]
     async fn start_step_emits_started_and_ended_with_length_reason() {
-        let _guard = crate::test_support::faux_lock();
+        let _guard = crate::test_support::faux_lock().await;
         clear_faux_responses();
         let (tx, mut rx) = mpsc::channel(16);
         let message = mk_message(

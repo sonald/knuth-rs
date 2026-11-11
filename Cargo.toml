@@ -51,6 +51,5 @@ chrono = { version = "0.4", default-features = false, features = [
 tracing = "0.1"
 regex = "1"
 uuid = { version = "1", features = ["v4", "serde"] }
-ignore = "0.4"
 
 futures = "0.3"

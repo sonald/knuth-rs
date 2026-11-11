@@ -9,7 +9,7 @@
 
 use std::time::Duration;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct VertexCreds {
     /// `<project-id>`. Required.
     pub project: String,
@@ -20,6 +20,18 @@ pub struct VertexCreds {
     pub access_token: Option<String>,
     /// API key for API-key-eligible Vertex models. Sent as `?key=...` on the URL.
     pub api_key: Option<String>,
+}
+
+// Hand-written so the token / API key never land in logs (same as `BedrockCreds`).
+impl std::fmt::Debug for VertexCreds {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VertexCreds")
+            .field("project", &self.project)
+            .field("location", &self.location)
+            .field("access_token", &self.access_token.as_ref().map(|_| "***"))
+            .field("api_key", &self.api_key.as_ref().map(|_| "***"))
+            .finish()
+    }
 }
 
 impl VertexCreds {

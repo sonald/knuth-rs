@@ -63,9 +63,9 @@ impl StoredEvent {
         parent_event: Option<&StoredEvent>,
     ) -> Result<Self, EventStoreError> {
         let mut stored_event = StoredEvent {
-            event: event,
+            event,
             timestamp: Utc::now(),
-            stream_seq: stream_seq,
+            stream_seq,
             id: Uuid::now_v7(),
             hash: "".to_string(),
             parent_hash: parent_event.map(|event| event.hash.clone()),
@@ -78,7 +78,7 @@ impl StoredEvent {
 }
 
 fn short_hash(s: &str) -> String {
-    format!("{}", s.chars().take(8).collect::<String>())
+    s.chars().take(8).collect()
 }
 
 impl std::fmt::Display for StoredEvent {
@@ -92,7 +92,7 @@ impl std::fmt::Display for StoredEvent {
             short_hash(&self.hash),
             self.parent_hash
                 .as_deref()
-                .map(|h| short_hash(h))
+                .map(short_hash)
                 .unwrap_or_default()
         )
     }
@@ -204,6 +204,12 @@ pub trait EventStore: Send + Sync + Debug {
 #[derive(Debug)]
 pub struct InMemoryEventStore {
     events: Arc<Mutex<Vec<StoredEvent>>>,
+}
+
+impl Default for InMemoryEventStore {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// use for debug now

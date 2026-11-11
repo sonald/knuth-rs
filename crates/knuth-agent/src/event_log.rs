@@ -95,23 +95,20 @@ impl ConversationState {
     fn apply_event(&mut self, event: StoredEvent) {
         match event.event {
             AgentEvent::ModelStepEnded {
-                reason,
+                reason:
+                    ModelStepEndReason::Success
+                    | ModelStepEndReason::Length
+                    | ModelStepEndReason::ToolUse,
                 assistant_message: Some(assistant_message),
                 ..
-            } if matches!(
-                reason,
-                ModelStepEndReason::Success
-                    | ModelStepEndReason::Length
-                    | ModelStepEndReason::ToolUse
-            ) =>
-            {
+            } => {
                 self.add_message(Message::Assistant(assistant_message));
             }
             AgentEvent::UserMessageCommitted { content, .. } => {
                 self.add_message(Message::User(UserMessage {
                     role: UserRole::User,
-                    content: content,
-                    timestamp: event.timestamp.timestamp(),
+                    content,
+                    timestamp: event.timestamp.timestamp_millis(),
                 }));
             }
             AgentEvent::ToolResultReceived {
@@ -139,7 +136,7 @@ impl ConversationState {
                     content,
                     details: None,
                     is_error,
-                    timestamp: event.timestamp.timestamp(),
+                    timestamp: event.timestamp.timestamp_millis(),
                 }));
             }
             AgentEvent::SystemPromptSet { prompt } => {

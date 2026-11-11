@@ -204,7 +204,6 @@ pub(crate) struct AgentActor {
     log: EventLog,
 
     generation: Generation,
-    next_step_id: Option<StepId>,
 
     turn: TurnState,
     pending_input_queue: VecDeque<PendingInput>,
@@ -334,7 +333,6 @@ impl AgentActor {
             config,
             log: EventLog::new(Box::new(InMemoryEventStore::new())),
             generation: Generation::new(),
-            next_step_id: None,
             turn: TurnState::Idle,
             pending_input_queue: VecDeque::new(),
         }
@@ -346,7 +344,7 @@ impl AgentActor {
         cancel: CancellationToken,
     ) -> HookContext {
         HookContext {
-            session_id: self.id.clone(),
+            session_id: self.id,
             invocation_id,
             workspace: self.config.workspace.clone(),
             cancel,
@@ -356,7 +354,7 @@ impl AgentActor {
 
     async fn handle_session_error(&mut self, error: AgentSessionError) -> ControlFlow<()> {
         match error {
-            AgentSessionError::StoreError(_) => return ControlFlow::Break(()),
+            AgentSessionError::StoreError(_) => ControlFlow::Break(()),
             e => {
                 let _ = self
                     .log
@@ -499,8 +497,7 @@ impl AgentActor {
 
     fn next_step_id(&mut self) -> (StepId, Generation) {
         self.generation = self.generation.next();
-        self.next_step_id = Some(StepId::new());
-        (self.next_step_id.unwrap(), self.generation)
+        (StepId::new(), self.generation)
     }
 
     async fn handle_context_prepared(
@@ -535,11 +532,13 @@ impl AgentActor {
 
         let (step_id, generation) = self.next_step_id();
 
-        context.messages.push(Message::User(UserMessage {
-            role: UserRole::User,
-            content: self.build_message_from_hints(hints),
-            timestamp: Utc::now().timestamp_millis(),
-        }));
+        if let Some(content) = build_message_from_hints(hints) {
+            context.messages.push(Message::User(UserMessage {
+                role: UserRole::User,
+                content,
+                timestamp: Utc::now().timestamp_millis(),
+            }));
+        }
 
         let step = AgentStepRunner::new(
             step_id,
@@ -551,7 +550,7 @@ impl AgentActor {
         )
         .await;
         self.turn = TurnState::Streaming {
-            turn_id: turn_id.clone(),
+            turn_id,
             step_id: step.step_id(),
             generation: step.generation(),
             step,
@@ -754,22 +753,6 @@ impl AgentActor {
         Ok(())
     }
 
-    fn build_message_from_hints(&self, hints: Vec<UserContent>) -> UserContent {
-        let v: Vec<UserContentBlock> = hints
-            .into_iter()
-            .flat_map(|h| match h {
-                UserContent::Text(text) => vec![UserContentBlock::text(text)],
-                UserContent::Blocks(blocks) => blocks,
-            })
-            .map(|b| match b {
-                UserContentBlock::Text(text) => UserContentBlock::text(format! {
-                r"<system-reminder>{}</system-reminder>", text.text}),
-                _ => unreachable!("unexpected hint type"),
-            })
-            .collect();
-        UserContent::Blocks(v)
-    }
-
     async fn commit_invocation_result(
         &mut self,
         key: ToolInvocationKey,
@@ -822,14 +805,15 @@ impl AgentActor {
         if cancelled {
             self.end_turn(key.turn_id, ctx).await
         } else {
-            let message = self.build_message_from_hints(hints);
-            self.log
-                .commit(AgentEvent::UserMessageCommitted {
-                    message_id: MessageId::new(),
-                    content: message,
-                    intent: UserMessageIntent::Normal,
-                })
-                .await?;
+            if let Some(message) = build_message_from_hints(hints) {
+                self.log
+                    .commit(AgentEvent::UserMessageCommitted {
+                        message_id: MessageId::new(),
+                        content: message,
+                        intent: UserMessageIntent::Normal,
+                    })
+                    .await?;
+            }
 
             self.continue_step(key.turn_id, ctx).await
         }
@@ -854,7 +838,7 @@ impl AgentActor {
 
     fn append_additional_hints(&mut self, new_hints: Vec<UserContent>) {
         if let TurnState::RunningTools { hints, .. } = &mut self.turn {
-            hints.extend(new_hints.into_iter());
+            hints.extend(new_hints);
         };
     }
 
@@ -945,7 +929,7 @@ impl AgentActor {
                 .await;
         }
 
-        if data.additional_hints.len() > 0 {
+        if !data.additional_hints.is_empty() {
             self.append_additional_hints(data.additional_hints);
         }
 
@@ -976,7 +960,7 @@ impl AgentActor {
         });
 
         self.update_invocation_state(
-            key.clone(),
+            key,
             InvocationState::Executing {
                 effective: prepared_call.clone(),
             },
@@ -1040,7 +1024,7 @@ impl AgentActor {
             }
         };
 
-        if additional_content.len() > 0 {
+        if !additional_content.is_empty() {
             self.append_additional_hints(additional_content);
         }
 
@@ -1129,6 +1113,29 @@ impl AgentActor {
     }
 }
 
+/// Wrap hook-provided hints in `<system-reminder>` blocks. Returns `None` when the
+/// hints carry no blocks at all, so an empty user message (`"content": []`) never
+/// enters the conversation.
+fn build_message_from_hints(hints: Vec<UserContent>) -> Option<UserContent> {
+    let v: Vec<UserContentBlock> = hints
+        .into_iter()
+        .flat_map(|h| match h {
+            UserContent::Text(text) => vec![UserContentBlock::text(text)],
+            UserContent::Blocks(blocks) => blocks,
+        })
+        .map(|b| match b {
+            UserContentBlock::Text(text) => UserContentBlock::text(format! {
+            r"<system-reminder>{}</system-reminder>", text.text}),
+            _ => unreachable!("unexpected hint type"),
+        })
+        .collect();
+    if v.is_empty() {
+        None
+    } else {
+        Some(UserContent::Blocks(v))
+    }
+}
+
 pub struct AgentSession {
     pub id: SessionId,
     pub name: String,
@@ -1190,9 +1197,9 @@ impl AgentSession {
             .ask(|reply| {
                 AgentActorMessage::Command(AgentCommand::SubmitInput {
                     intent: UserMessageIntent::Normal,
-                    reply: reply,
-                    input: input,
-                    images: images,
+                    reply,
+                    input,
+                    images,
                 })
             })
             .await?
@@ -1286,6 +1293,13 @@ fn mime_type_from_path(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hints_without_blocks_yield_no_message() {
+        assert!(build_message_from_hints(vec![]).is_none());
+        assert!(build_message_from_hints(vec![UserContent::Blocks(vec![])]).is_none());
+        assert!(build_message_from_hints(vec![UserContent::Text("hi".into())]).is_some());
+    }
     use crate::hooks::{
         AfterToolUseData, AfterToolUseHook, AfterToolUseResult, BeforeToolUseData,
         BeforeToolUseHook, BeforeToolUseResult, ContextEdit, ContextEditData, ContextPatch, Hook,
@@ -1864,7 +1878,7 @@ mod tests {
 
     #[tokio::test]
     async fn turn_with_tool_call_keeps_turn_id_and_resumes_after_tools() {
-        let _guard = faux_lock();
+        let _guard = faux_lock().await;
         clear_faux_responses();
         let mut args = Map::new();
         args.insert("command".into(), serde_json::json!("printf tool-ran"));
@@ -1986,7 +2000,7 @@ mod tests {
 
     #[tokio::test]
     async fn policy_denial_is_recorded_and_turn_resumes() {
-        let _guard = faux_lock();
+        let _guard = faux_lock().await;
         clear_faux_responses();
 
         let mut args = Map::new();
@@ -2040,7 +2054,7 @@ mod tests {
 
     #[tokio::test]
     async fn duplicate_tool_call_ids_wait_for_both_invocations() {
-        let _guard = faux_lock();
+        let _guard = faux_lock().await;
         clear_faux_responses();
 
         let mut slow_args = Map::new();
@@ -2105,7 +2119,7 @@ mod tests {
 
     #[tokio::test]
     async fn queued_inputs_run_as_separate_turns() {
-        let _guard = faux_lock();
+        let _guard = faux_lock().await;
         clear_faux_responses();
         set_faux_responses(vec![
             faux_assistant_message(vec![faux_text("first")]),
@@ -2137,7 +2151,7 @@ mod tests {
 
     #[tokio::test]
     async fn before_hook_deny_skips_execution() {
-        let _guard = faux_lock();
+        let _guard = faux_lock().await;
         clear_faux_responses();
 
         let mut args = Map::new();
@@ -2206,7 +2220,7 @@ mod tests {
 
     #[tokio::test]
     async fn before_hook_rewrites_arguments_used_for_execution() {
-        let _guard = faux_lock();
+        let _guard = faux_lock().await;
         clear_faux_responses();
 
         let mut args = Map::new();
@@ -2275,7 +2289,7 @@ mod tests {
 
     #[tokio::test]
     async fn after_hook_rewrites_persisted_tool_result() {
-        let _guard = faux_lock();
+        let _guard = faux_lock().await;
         clear_faux_responses();
 
         let mut args = Map::new();
@@ -2326,7 +2340,7 @@ mod tests {
 
     #[tokio::test]
     async fn after_hook_sees_the_executed_tool_call() {
-        let _guard = faux_lock();
+        let _guard = faux_lock().await;
         clear_faux_responses();
 
         let mut args = Map::new();
@@ -2388,7 +2402,7 @@ mod tests {
 
     #[tokio::test]
     async fn after_hook_sees_workspace_from_config() {
-        let _guard = faux_lock();
+        let _guard = faux_lock().await;
         clear_faux_responses();
 
         let mut args = Map::new();
@@ -2434,7 +2448,7 @@ mod tests {
 
     #[tokio::test]
     async fn after_hook_timeout_is_recorded_as_tool_error() {
-        let _guard = faux_lock();
+        let _guard = faux_lock().await;
         clear_faux_responses();
 
         let mut args = Map::new();
@@ -2500,7 +2514,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancel_during_tool_execution_records_cancelled() {
-        let _guard = faux_lock();
+        let _guard = faux_lock().await;
         clear_faux_responses();
 
         let mut args = Map::new();

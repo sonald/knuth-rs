@@ -117,8 +117,11 @@ async fn run(
         .api_key
         .clone()
         .or_else(|| crate::env_api_keys::get_env_api_key("azure-openai-responses"))
-        .or_else(|| std::env::var("AZURE_OPENAI_API_KEY").ok())
-    {
+        .or_else(|| {
+            std::env::var("AZURE_OPENAI_API_KEY")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        }) {
         Some(k) => k,
         None => {
             push_error(

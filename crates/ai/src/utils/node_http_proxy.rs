@@ -12,7 +12,13 @@ pub fn proxy_from_env() -> Option<reqwest::Proxy> {
         .or_else(|| env::var("https_proxy").ok())
         .or_else(|| env::var("HTTP_PROXY").ok())
         .or_else(|| env::var("http_proxy").ok())?;
-    reqwest::Proxy::all(&url).ok()
+    // Without an explicit NoProxy, `Proxy::all` ignores NO_PROXY entirely and
+    // would route even localhost traffic through the proxy.
+    Some(
+        reqwest::Proxy::all(&url)
+            .ok()?
+            .no_proxy(reqwest::NoProxy::from_env()),
+    )
 }
 
 /// Idle timeout between reads. Streaming responses can legitimately run for
