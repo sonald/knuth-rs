@@ -1,115 +1,170 @@
 # 主动型 Personal Agent 原型实施计划
 
-> **给执行 agent：** 实施本计划时逐 Phase 按复选框推进，每个 Phase 结束必须跑通该 Phase 的验收检查再进入下一个。Phase 之间有严格依赖顺序，不要并行或跳过。
+> **给执行 agent：** 实施本计划时逐 Phase 按复选框推进，每个 Phase 结束必须跑通该 Phase 的验收检查再进入下一个。Phase 0 与 Phase 1 互不依赖，Phase 2 起依赖前两者。
 
-**目标：** 在现有 knuth 运行时之上，搭出一个能长期常驻、被定时器/消息触发、主动给用户推送、重启不失忆的 personal agent 原型。
+**目标：** 新建一个 `personal-agent` crate，作为建在 knuth 核心之上的外层 agent：长期常驻、被定时器/消息触发、主动给用户推送、重启不失忆。
 
-**评估基线（已确认的现状）：**
+**方向修订（2026-11-11）：** 不改造 `knuth-cli`。CLI 里两边都要用的部分抽到共享 crate，CLI 行为零变化；常驻、触发、推送、记忆全部落在新 crate。
 
-> 基线于 2026-11-11 对照 `a95a81c` 复核：五个缺口无一关闭，行号已按该提交更新。
+## crate 结构
 
-- 核心循环已够用：actor 邮箱 + 事件溯源 + hash 链（`knuth-core::EventStore`）+ hooks + policy engine。
-- `AgentSession::submit_input`（`harness.rs:1189`）可从外部向空闲 session 注入消息；turn 进行中到达的输入进 `pending_input_queue`（`harness.rs:419`）排队，turn 结束后消费（已有测试 `queued_inputs_run_as_separate_turns`）——触发源不需要新机制。
-- `HookRegistry` 已有 `ContextHook`（`Hook::Context`，经 `ContextPatch` 注入上下文）——记忆召回的现成接缝。
-- 缺口：只有 `InMemoryEventStore`，且在 `AgentActor::new`（`harness.rs:334`）里写死、`AgentConfig` 没有 store 字段；`EventLog::new` 不从 store 回放（`ConversationState::default()`）；CLI 只有交互式 `chat_loop`，`list_sessions` 是打印 `Sessions: empty` 的桩；没有任何出站推送通道；没有跨 session 记忆。
-- `a95a81c` 顺手清掉了三个会在常驻模式下爆的坑：多字节截断 panic（中文输入必踩）、每轮工具调用落盘一条空 user message、回放时间戳秒/毫秒不一致（resume 后的消息会和实时消息对不上）。
-- 无人值守下的存活性问题（交互模式靠人按 Ctrl-C 兜底，常驻模式没人兜）：工具任务 panic 后 `ToolFinished` 永不送达，turn 永久卡在 `RunningTools`（`harness.rs:973` 的 `tokio::spawn` 句柄被丢弃）；`BashTool` 没有超时（`PythonTool` 有 30s）；`StoreError` 让 actor 直接 `Break`，外部无感知。见 Phase 2 的 2.4–2.6。
+```
+ai ← knuth-core ← knuth-agent ← knuth-kit ← knuth-cli        （现有，行为不变）
+                                          ← personal-agent   （新增）
+```
+
+- **`knuth-kit`（新增，共享件）**：从 `knuth-cli` 原样搬出的应用层组件。
+- **`personal-agent`（新增，应用）**：常驻进程、触发源、Telegram 通道、记忆。
+- 两个名字都是占位，改名只影响目录和 `Cargo.toml`。
+
+**为什么是新 crate 而不是并进 `knuth-agent`：** `e3eb167` 已经把 `DefaultPolicyEngine` 从运行时挪到应用侧注入（运行时只留 trait），并回去是走回头路；配置加载还会把 `serde_yaml`、环境变量读取、`auth.json` 读写带进运行时。
+
+## 基线（对照 `18d183a` 核实）
+
+- 核心循环够用：actor 邮箱 + 事件溯源 + hash 链 + hooks + policy trait。
+- `AgentSession::submit_input`（`harness.rs:1189`）可从外部注入消息；turn 进行中到达的输入进 `pending_input_queue`（`harness.rs:419`）排队（已有测试 `queued_inputs_run_as_separate_turns`）。
+- `ContextHook`（`Hook::Context` → `ContextPatch.hints`）是记忆召回的现成接缝。
+- 核心层缺口：只有 `InMemoryEventStore`，写死在 `AgentActor::new`（`harness.rs:334`）；`EventLog::new` 不回放；没有上下文压缩（`ContextEditData` 只能改写单条消息，不能丢弃历史）。
+- 无人值守下的存活性问题：工具任务 panic 后 `ToolFinished` 永不送达（`harness.rs:973` 的 spawn 句柄被丢弃）；`BashTool` 无超时；`StoreError` 让 actor 直接 `Break`，外部无感知。
+
+## knuth-cli 复用盘点
+
+| 模块 | 行数 | 依赖 | 结论 |
+|---|---|---|---|
+| `policy.rs`：`PolicyMode`、`DefaultPolicyEngine` | 388 | ai / knuth-agent / knuth-core | 整体搬入 kit |
+| `skill.rs`：`SkillSet`、`SkillTool` | 542 | 同上 + serde_yaml | 整体搬入 kit |
+| `hooks/common.rs`：`ToolCountHook`、`RepeatedToolCallWarning` | 211 | knuth-agent / knuth-core | 整体搬入 kit |
+| `hooks/tool_offload.rs`：`OutputOffloadHook` | 492 | 同上 | 整体搬入 kit |
+| `config.rs`：模型选择、`StreamOptions`、Codex `auth.json` 加载与刷新、配置目录 | 1098 | ai + `OutputStyle` | 拆分，见下 |
+| `main.rs`：`build_user_guidance`（读 `~/.agents/AGENTS.md`） | ~10 | — | 搬入 kit |
+| `main.rs`：`build_environment` | ~25 | os_info | **不共享**：它把"今天日期"写进 system prompt，常驻进程里会过期 |
+| `main.rs`：`build_session`、`data/system.md` | — | — | 留在 CLI；两个 app 的装配和提示词本来就不同 |
+| `output.rs`、`tui.rs`、`CliRenderer` | 1685+ | clap / crossterm / indicatif | 留在 CLI，纯终端呈现 |
+
+**`config.rs` 的拆法：** 唯一的 CLI 专属耦合是 `output_style`。kit 持有 `Settings { model, options, policy_mode, hooks }` 和加载逻辑；把现有的 `hook_config::<T>(key)` 泛化成按顶层键取任意段的 `section::<T>(key)`。CLI 的 `UserSettings` 变成 `{ base: kit::Settings, output_style }`，`KNUTH_OUTPUT_STYLE` 覆盖留在 CLI。personal-agent 从同一个 `knuth.yaml` 取自己的 `personal:` 段，并与 CLI 共用同一份 `auth.json`。
 
 ## 边界
 
-- **不新增 crate**，全部工作落在现有四个 crate 内；外呼复用 workspace 已有的 `reqwest`（经 `crates/ai` 依赖）。
-- **推送走 tool，不走订阅转发**：注册一个 `notify` AgentTool，由模型决定何时给用户发消息。不要在 daemon 里把每条 assistant message 都转发出去——主动 agent 的核心是模型可以选择沉默，否则每个 cron tick 都会吵醒用户。
-- 推送通道默认 Telegram Bot API（一个 bot 同时解决入站触发和出站推送，HTTP long-polling，无需公网回调）。如果用户换通道（macOS 通知、邮件），只替换 Phase 3 的 channel actor 和 notify tool 的实现，接口不变。
-- 不做多用户、不做鉴权体系（单用户原型，Telegram 侧用 chat_id 白名单过滤）。
-- 不改 `EventStore` trait、`AgentEvent` 枚举和 hash 链格式；JSONL store 是该 trait 的第二个实现。
+- `knuth-cli` 的改动仅限 Phase 0：`use` 路径、`Cargo.toml`、`UserSettings` 薄包装。不加子命令，不改行为。
+- 核心层只做三处机制性改动（Phase 1 与 2.4–2.5），全部是新增入口或内部加固，不改现有公开签名——`AgentConfig` 不加字段，CLI 不需要跟着改。
+- 不改 `EventStore` trait、`AgentEvent` 枚举和 hash 链格式。
+- **推送走 tool，不走订阅转发**：模型自己决定何时开口，空 tick 可以沉默。
+- 通道默认 Telegram Bot API（long-polling，无需公网回调）；换通道只动 `personal-agent/src/telegram.rs`。
+- 单用户原型：不做多用户和鉴权体系，入站用 chat_id 白名单。
 - 遵守仓库要求：如无必要，勿增实体。
-
-## 技术栈
-
-Rust 2024、`tokio`（含 `time`、`signal`，workspace 已启用）、`serde_json`、现有 `knuth-agent` actor 框架、Telegram Bot API（`reqwest`）。
 
 ## 全局约束
 
 - 每个行为都先有失败的测试或可运行的验收检查。
-- `InMemoryEventStore` 保留，测试继续用它。
-- 所有新 actor 用现有 `Actor` trait + `spawn_actor`，不引入第二套并发模型。
-- secrets（bot token、chat_id）走 `knuth-cli/src/config.rs` 的 `UserSettings`，沿用现有 redact 逻辑，不落日志。
+- 新 actor 一律用现有 `Actor` trait + `spawn_actor`。
+- bot token 走环境变量（`TELEGRAM_BOT_TOKEN`，`dotenvy` 已在用），不进 yaml、不落日志。
+- `reqwest` 版本与 feature 对齐 `crates/ai/Cargo.toml:55`，提升为 workspace 依赖，不引入第二个 HTTP 栈。
 
 ---
 
-## Phase 1 — 持久化与 session 恢复（最阻塞，先做）
+## Phase 0 — 抽取 `knuth-kit`（纯搬迁，行为不变）
 
-**为什么是两个任务不是一个：** store 落盘后，`EventLog` 仍然从空的 `ConversationState` 起步；不回放，持久化的事件就只是尸体。
+- [x] 0.1 新建 `crates/knuth-kit`，加入 workspace；依赖 `ai`（带 CLI 现在启用的四个 provider feature）、`knuth-core`、`knuth-agent`、`serde_yaml`。
+- [x] 0.2 `git mv` 搬入 `policy.rs`、`skill.rs`、`hooks/`，测试随文件走，只改 `use` 路径。
+- [x] 0.3 拆 `config.rs`：模型/选项/认证/目录函数进 kit；`output_style` 相关与 `default_history_file` 留在 CLI。`hook_config` 原样保留（宽松，读 `hooks:` 下的键），另加 `section`（严格，读任意顶层键，值非法即报错）。
+- [x] 0.4 `build_user_guidance` 搬入 kit 的 `config.rs`（紧挨它依赖的 `default_agents_file`，不单开文件）。
+- [x] 0.5 `knuth-cli` 改为依赖 kit，删掉自己用不到的直接依赖。
 
-- [ ] 1.1 新增 `knuth-core/src/jsonl_store.rs`：`JsonlEventStore`，实现现有 `EventStore` trait。
-  - 每行一个 `serde_json` 序列化的 `StoredEvent`，append-only，`append` 时 `flush`。
-  - 打开已有文件时读到尾部，恢复 `stream_seq` 和 `parent_hash`，并跑一次 `verify_hash_chain`（trait 已提供默认实现）。
-  - 文件路径：`<session_dir>/<session_id>/events.jsonl`。
-  - 测试：写 N 条 → 重开 → `range(0, N)` 与写入一致、hash 链校验通过；尾部半行（模拟掉电）→ 打开时截断报告而不是 panic。
-- [ ] 1.2 `EventLog` 增加回放构造：`EventLog::resume(store) -> Result<Self>`，内部 `range(0, ..)` 后逐条 `ConversationState::apply_event`，不触发订阅广播。
-- [ ] 1.3 store 改为注入：`AgentConfig` 增加 store 字段（沿用 tool registry / policy engine 的注入方式），`AgentActor::new`（`harness.rs:334`）不再写死 `InMemoryEventStore`；`AgentSession::build_with_id`（`harness.rs:1151`）拿到非空 store 时走 `EventLog::resume`。`knuth-cli` 的 `build_session` 根据 session_id 是否已存在选择 new/resume。
-- [ ] 1.4 `knuth sessions` 列出 `session_dir` 下的持久化 session（id、最后事件时间、事件数）。
+**验收：** `cargo test --workspace` 全绿，kit + cli 的测试总数等于搬迁前 cli 的测试数（`18d183a` 上是 72 个，只搬不改）；`cargo clippy --workspace` 无新告警；`knuth-cli chat -p "hi"` 与 `--print-config` 输出与搬迁前一致。
 
-**验收：** `knuth chat` 对话两轮 → kill 进程 → 以同一 session id 重启 → `messages()` 与 kill 前一致、hash 链校验通过、追问能引用前两轮内容。
+**完成记录（2026-11-11）：** 测试 cli 29 + kit 43 = 72；clippy 仍是搬迁前的 23 条既有告警；`--print-config` 逐行一致（`provider_extras` 是 `HashMap`，行序本身每次运行都会变）；真实 `chat -p` 一轮通过。与"只搬不改"的两处出入：`yaml_file_shape_parses` 里对 `output_style` 的一行断言改为 `extra.is_empty()`；`EnvGuard` 测试辅助在 cli 的 `config.rs` 里留了一份副本。
 
-## Phase 2 — 常驻进程与定时触发
+## Phase 1 — 核心：持久化与恢复
 
-- [ ] 2.1 `knuth-cli` 新增 `Serve` 子命令：构建（或 resume）一个长活 session，装上 Phase 1 的 JSONL store，`tokio::signal::ctrl_c` 优雅关停（`AgentSession::close`）。
-- [ ] 2.2 新增 `TickerActor`（用现有 `Actor` trait）：持有 session 的输入通道，按配置的间隔表（`UserSettings` 新增 `triggers: Vec<{name, interval, prompt}>`）定时调 `submit_input`。
-  - tick 到达时 turn 在跑：直接 submit——`pending_input_queue` 会排队；同名 trigger 在队列里已有未消费的一条时跳过本次 tick（防堆积）。
-  - tick 的 prompt 模板里带上触发名和时刻，让模型知道"这是定时唤醒，不是用户说话"。
-- [ ] 2.3 系统提示词补一段常驻语境：说明自己是常驻 agent、会被定时/消息唤醒、沉默是合法选项。
-- [ ] 2.4 工具任务 panic 不再卡死 turn：`harness.rs:973` 的 spawn 里用 `futures::FutureExt::catch_unwind`（`futures` 已是 workspace 依赖）包住 `policy_engine.execute`，panic 转成一条 `ToolFinished { result: Err(..) }`。测试：注册一个必 panic 的工具 → turn 以工具错误结束而不是挂起。
-- [ ] 2.5 `BashTool` 加超时，照抄 `PythonTool` 的 `sleep` 分支（`python.rs:45`）；时长走配置，默认值比 python 的 30s 宽。
-- [ ] 2.6 `serve` 监听 session actor 退出（`StoreError` 会让它 `Break`）：退出即记日志并以非零码结束进程，交给外层 launchd/systemd 重启，不在进程内做自愈。
+- [ ] 1.1 新增 `knuth-core/src/jsonl_store.rs`：`JsonlEventStore` 实现现有 `EventStore` trait。
+  - 每行一个 `StoredEvent`，append-only，`append` 后 `flush`。
+  - 打开已有文件时恢复 `stream_seq` 与 `parent_hash`，跑一次 `verify_hash_chain`。
+  - 测试：写 N 条 → 重开 → `range` 一致且校验通过；尾部半行（模拟掉电）→ 截断并报告，不 panic。
+- [ ] 1.2 `EventLog::resume(store)`：`range(0, ..)` 后逐条 `apply_event`，不广播。
+- [ ] 1.3 新增入口 `AgentSession::build_with_store(id, name, description, config, store)`，store 非空即走 `resume`；现有 `build_with_id` 改为带 `InMemoryEventStore` 调它。`AgentActor::new`（`harness.rs:334`）改为接收 store。
 
-**验收：** `knuth serve` 挂起 → 配置一个 1 分钟 trigger → 观察事件日志里每分钟出现一个完整 turn → Ctrl-C 干净退出 → 重启后历史还在。另：让 agent 跑一条 `sleep 99999` → 超时后 turn 正常结束，后续 tick 照常触发。
+**验收：** 集成测试——用 `JsonlEventStore` 跑两轮 → drop session → 同路径重建 → `messages()` 与之前一致、hash 链校验通过、第三轮的请求里带着前两轮内容。CLI 测试不受影响。
 
-## Phase 3 — Telegram 通道（出站推送 + 入站消息）
+## Phase 2 — `personal-agent` 骨架：常驻、定时触发、加固
 
-- [ ] 3.1 新增 `knuth-agent/src/tools/notify.rs`：`NotifyTool` 实现 `AgentTool`，参数 `{message: String}`，调 Telegram `sendMessage`；在 `AgentToolRegistry` 注册（serve 模式下）。token/chat_id 从 config 注入 tool 构造器。
-- [ ] 3.2 新增 `TelegramPollActor`：`getUpdates` long-polling，白名单 chat_id 的消息作为用户输入 `submit_input` 进 session；非白名单丢弃并记日志。
-- [ ] 3.3 入站消息和 cron tick 共用同一条 `pending_input_queue` 路径，无需额外协调。
-- [ ] 3.4 policy：`notify` 工具在 policy engine 里默认放行（serve 模式），但单 turn 调用次数设上限（防刷屏），超限返回工具错误。
+- [ ] 2.1 新建 `crates/personal-agent`：clap 两个子命令 `serve` 与 `sessions`。目录约定：`<config_dir>/personal/{sessions,memory,workspace}`。
+- [ ] 2.2 装配：kit 的 `Settings`、`DefaultPolicyEngine`（默认工具 + `SkillTool`）、三个 after-tool hook，加自己的 `data/system.md`（常驻语境：会被定时/消息唤醒、沉默是合法选项；**不写日期**）。经 `build_with_store` 挂 `JsonlEventStore`。
+- [ ] 2.3 `TickerActor`：按 `personal.triggers: [{name, every, prompt}]` 定时 `submit_input`。
+  - 输入前缀带触发名和当前时刻——这同时是模型获知"现在几点"的唯一来源。
+  - 同名 trigger 队列里已有未消费的一条时跳过本次（防堆积）。
+- [ ] 2.4 **会话轮转**：核心没有上下文压缩，单个永续 session 迟早撑爆窗口。`current.json` 记 `{session_id, started_on}`；启动时同日则 resume，跨日则新开；运行中跨日后在下一次空闲时关旧开新。连续性由 Phase 4 的记忆承担。
+  - `ponytail:` 按天轮转是粗粒度上限；核心有了压缩后改为按 token 预算。
+- [ ] 2.5 工具任务 panic 不再卡死 turn（knuth-agent）：`harness.rs:973` 的 spawn 里用 `futures::FutureExt::catch_unwind` 包住 `policy_engine.execute`，panic 转成 `ToolFinished` 的错误结果。测试：必 panic 的工具 → turn 以工具错误结束。
+- [ ] 2.6 `BashTool` 加超时（knuth-agent）：照抄 `python.rs:45` 的 `sleep` 分支，默认值比 python 的 30s 宽。
+- [ ] 2.7 `serve` 监听 session actor 退出与连续模型调用失败：记日志并以非零码结束，交给 launchd/systemd 重启，不在进程内自愈。
+  - 这同时兜住 Codex OAuth 过期：token 只在启动时刷新一次（`load_codex_auth_json`），常驻数小时后会失效，重启即重新刷新。
+  - `ponytail:` 靠重启续期；嫌粗再给 `AgentSession` 加运行时换 `StreamOptions` 的入口。
+- [ ] 2.8 `sessions` 子命令：列出持久化 session（id、起始日、事件数）。
 
-**验收：** 给 bot 发"明早提醒我 X" → agent 回复确认（经 notify）；一个 cron tick 让模型判断"无事发生" → 事件日志有 turn 但 Telegram 无消息（验证沉默路径）。
+**验收：** `personal-agent serve` 配一个 1 分钟 trigger → 事件日志每分钟一个完整 turn → Ctrl-C 干净退出 → 重启后接着同一个 session。让 agent 跑 `sleep 99999` → 超时后 turn 正常结束、后续 tick 照常。把 `current.json` 的日期改成昨天后重启 → 新开 session。
+
+## Phase 3 — Telegram 通道
+
+- [ ] 3.1 `personal-agent/src/telegram.rs`：`NotifyTool` 实现 `AgentTool`，参数 `{message}`，调 `sendMessage`；注册进 2.2 的工具表。工具内自带时间窗限流（防刷屏），超限返回工具错误——不需要动 policy。
+- [ ] 3.2 `TelegramPollActor`：`getUpdates` long-polling，白名单 chat_id 的消息 `submit_input` 进 session，其余丢弃并记日志。
+- [ ] 3.3 入站消息与 tick 共用 `pending_input_queue`，无需额外协调。
+
+**验收：** 给 bot 发"明早提醒我 X" → 经 notify 收到确认；一个判断为"无事发生"的 tick → 日志有 turn、Telegram 无消息；陌生 chat_id 的消息不产生 turn。
 
 ## Phase 4 — 跨 session 记忆
 
-- [ ] 4.1 记忆目录 `<config_dir>/memory/`：`MEMORY.md` 索引 + 每条记忆一个 md 文件（复用你在用的 Claude Code memory 约定即可，格式不是重点）。
-- [ ] 4.2 新增 `MemoryRecallHook` 实现 `ContextHook`：每个 model step 前读 `MEMORY.md`，以 `ContextPatch` 注入 system 区；`Hook::Context` 注册。
-- [ ] 4.3 写记忆不需要新机制：serve 模式的系统提示词告诉模型用现有 `write_file` 工具写记忆目录；policy 对该目录放行。
+- [ ] 4.1 记忆目录 `<config_dir>/personal/memory/`：`MEMORY.md` 索引 + 每条记忆一个 md。
+- [ ] 4.2 `MemoryRecallHook` 实现 `ContextHook`：每个 model step 前读 `MEMORY.md`，放进 `ContextPatch.hints`。
+- [ ] 4.3 写记忆不加新机制：system prompt 指示模型用现有 `write_file` 写该目录；轮转前（2.4）插入一条"把今天值得留下的写进记忆"的输入。
 
-**验收：** session A 里告诉 agent 一个偏好并让它记住 → `knuth serve` 换一个新 session id 重启 → 提问时答案体现该偏好。
+**验收：** 告诉 agent 一个偏好并让它记住 → 触发轮转（改 `current.json` 日期后重启）→ 新 session 里的回答体现该偏好。
 
 ---
 
 ## 文件清单
 
-- 新增：`crates/knuth-core/src/jsonl_store.rs` — `JsonlEventStore`
-- 新增：`crates/knuth-agent/src/tools/notify.rs` — `NotifyTool`
-- 新增：`crates/knuth-cli/src/serve.rs` — `Serve` 子命令、`TickerActor`、`TelegramPollActor`、`MemoryRecallHook`（原型期一个文件装下，膨胀再拆）
-- 修改：`crates/knuth-core/src/lib.rs` — 导出 jsonl_store
-- 修改：`crates/knuth-agent/src/event_log.rs` — `EventLog::resume`
-- 修改：`crates/knuth-agent/src/harness.rs` — `AgentConfig` 注入 store、`build_with_id` 的 resume 路径、工具任务 panic 捕获
-- 修改：`crates/knuth-agent/src/tools/bash.rs` — 超时
-- 修改：`crates/knuth-cli/src/main.rs` — `Serve` 子命令接线、`sessions` 读磁盘
-- 修改：`crates/knuth-cli/src/config.rs` — `triggers`、`telegram: {token, chat_id}`、`memory_dir`
-- 修改：`crates/knuth-cli/src/policy.rs` — notify 放行 + 次数上限、memory 目录写放行
+**knuth-kit（新增）**
+- `Cargo.toml`、`src/lib.rs`
+- `src/policy.rs`、`src/skill.rs`、`src/hooks/{mod,common,tool_offload}.rs` — 自 knuth-cli 搬入
+- `src/config.rs` — 自 knuth-cli 拆出的模型/选项/认证/目录部分 + `section` + `build_user_guidance`
+
+**personal-agent（新增）**
+- `Cargo.toml`、`data/system.md`
+- `src/main.rs` — clap、装配、`serve`、`sessions`、轮转
+- `src/ticker.rs` — `TickerActor`
+- `src/telegram.rs` — `NotifyTool`、`TelegramPollActor`
+- `src/memory.rs` — `MemoryRecallHook`
+
+**knuth-core**
+- 新增 `src/jsonl_store.rs`；`src/lib.rs` 导出
+
+**knuth-agent**
+- `src/event_log.rs` — `EventLog::resume`
+- `src/harness.rs` — `build_with_store`、`AgentActor::new` 接收 store、工具任务 panic 捕获
+- `src/tools/bash.rs` — 超时
+
+**knuth-cli**
+- `Cargo.toml`、`src/main.rs`、`src/config.rs`、`src/tui.rs` — 仅 `use` 路径与 `UserSettings` 包装
+- 删除（搬走）：`src/policy.rs`、`src/skill.rs`、`src/hooks/`
+
+**根 `Cargo.toml`**
+- workspace 成员加两个 crate；`reqwest` 提为 workspace 依赖
 
 ## 覆盖矩阵
 
-| 能力 | 实现 | 验证 |
-|---|---|---|
-| 重启不失忆 | `JsonlEventStore` + `EventLog::resume` | kill-restart 后 messages 一致 + hash 链通过 |
-| 损坏容错 | 打开时截断半行 | 掉电模拟测试 |
-| 定时触发 | `TickerActor` → `submit_input` | serve 下每分钟一个 turn |
-| 触发防堆积 | 同名 trigger 队列去重 | 长 turn 期间连续 tick 只排一条 |
-| 工具 panic 不卡死 | spawn 内 `catch_unwind` | 必 panic 工具 → turn 以工具错误结束 |
-| 工具挂起不卡死 | `BashTool` 超时 | `sleep 99999` 超时后后续 tick 照常 |
-| actor 死亡可见 | `serve` 监听退出、非零码结束 | 注入 store 错误 → 进程退出并留日志 |
-| 主动推送 | `NotifyTool`（模型自主调用） | 提醒场景 Telegram 收到消息 |
-| 可以沉默 | 推送走 tool 而非订阅转发 | 空 tick 无出站消息 |
-| 入站触发 | `TelegramPollActor` 白名单 | bot 消息进入 turn；陌生 chat_id 被丢 |
-| 跨 session 记忆 | memory 目录 + `ContextHook` | 新 session 复现旧偏好 |
-| 防刷屏 | policy 限 notify 次数 | 超限返回工具错误 |
+| 能力 | 实现 | 所在 crate | 验证 |
+|---|---|---|---|
+| CLI 行为不变 | 纯搬迁 | kit / cli | 测试总数不变且全绿 |
+| 重启不失忆 | `JsonlEventStore` + `EventLog::resume` | core / agent | 重建后 messages 一致 + hash 链通过 |
+| 损坏容错 | 打开时截断半行 | core | 掉电模拟测试 |
+| 定时触发 | `TickerActor` → `submit_input` | personal-agent | 每分钟一个 turn |
+| 触发防堆积 | 同名 trigger 去重 | personal-agent | 长 turn 期间只排一条 |
+| 上下文不撑爆 | 按天轮转 session | personal-agent | 改日期后重启新开 session |
+| 工具 panic 不卡死 | spawn 内 `catch_unwind` | agent | 必 panic 工具 → 工具错误 |
+| 工具挂起不卡死 | `BashTool` 超时 | agent | `sleep 99999` 后 tick 照常 |
+| 故障可见、认证续期 | 非零码退出交给外层重启 | personal-agent | 注入 store 错误 → 进程退出并留日志 |
+| 主动推送 | `NotifyTool`（模型自主调用） | personal-agent | 提醒场景收到消息 |
+| 可以沉默 | 推送走 tool | personal-agent | 空 tick 无出站消息 |
+| 防刷屏 | `NotifyTool` 内时间窗限流 | personal-agent | 超限返回工具错误 |
+| 入站触发 | `TelegramPollActor` 白名单 | personal-agent | 陌生 chat_id 不产生 turn |
+| 跨 session 记忆 | 记忆目录 + `ContextHook` | personal-agent | 轮转后复现旧偏好 |
