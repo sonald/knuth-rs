@@ -1,10 +1,9 @@
 use anyhow::{Context, Result};
 use dotenvy::dotenv;
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
-use reedline::{DefaultPrompt, FileBackedHistory, Reedline, Signal};
 use std::{
     collections::HashMap,
-    io::{self, Write},
+    io::{self, BufRead, IsTerminal, Write},
     path::PathBuf,
     sync::Arc,
     time::Duration,
@@ -23,6 +22,7 @@ mod hooks;
 mod output;
 mod policy;
 mod skill;
+mod tui;
 
 use hooks::{OffloadConfig, OutputOffloadHook, RepeatedToolCallWarning, ToolCountHook};
 
@@ -427,33 +427,21 @@ async fn oneshot(input: String, images: Vec<String>, user_settings: UserSettings
 async fn chat_loop(user_settings: UserSettings) -> Result<()> {
     let (mut session, mut subscription) = build_session(&user_settings).await?;
 
-    let history = Box::new(
-        FileBackedHistory::with_file(1000, config::default_history_file()?)
-            .context("failed to initialize command history")?,
-    );
-    let mut reedline = Reedline::create().with_history(history);
-    let prompt = DefaultPrompt::default();
-
-    loop {
-        let sig = reedline.read_line(&prompt);
-        match sig {
-            Ok(Signal::Success(line)) => {
-                if line.trim().is_empty() {
-                    continue;
-                }
-                session.submit_input(line, vec![]).await?;
-                run_turn(&mut session, &mut subscription, user_settings.output_style).await?;
+    if io::stdin().is_terminal() && io::stdout().is_terminal() {
+        tui::run(&mut session, &mut subscription, &user_settings).await?;
+    } else {
+        // Piped input: one message per line, plain output.
+        for line in io::stdin().lock().lines() {
+            let line = line?;
+            if line.trim().is_empty() {
+                continue;
             }
-            Ok(Signal::CtrlC) | Ok(Signal::CtrlD) => {
-                session.close().await?;
-                break;
-            }
-            x => {
-                println!("Unknown signal: {:?}", x);
-            }
+            session.submit_input(line, vec![]).await?;
+            run_turn(&mut session, &mut subscription, user_settings.output_style).await?;
         }
     }
 
+    session.close().await?;
     Ok(())
 }
 

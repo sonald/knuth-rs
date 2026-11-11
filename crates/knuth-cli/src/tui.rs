@@ -1,0 +1,1301 @@
+//! Interactive chat UI in the style of Claude Code / Codex: committed output is
+//! printed normally (so it lands in the terminal's native scrollback), and a
+//! live region (status, input box, footer) is redrawn at the bottom.
+
+use std::collections::VecDeque;
+use std::io::{self, Stdout, Write};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use crossterm::{
+    cursor,
+    event::{
+        DisableBracketedPaste, EnableBracketedPaste, Event, EventStream, KeyCode, KeyEvent,
+        KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+        PushKeyboardEnhancementFlags,
+    },
+    execute, queue,
+    style::{Color, PrintStyledContent, StyledContent, Stylize},
+    terminal::{self, BeginSynchronizedUpdate, Clear, ClearType, EndSynchronizedUpdate},
+};
+use futures::StreamExt;
+use knuth_agent::harness::AgentSession;
+use knuth_core::{AgentEvent, AgentSubscription, LiveEvent, SessionEvent};
+use serde_json::{Map, Value};
+use unicode_width::UnicodeWidthChar;
+
+use crate::config::UserSettings;
+use crate::output::{OutputStyle, format_tool_finished, format_tool_running};
+
+const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+const MAX_INPUT_ROWS: usize = 10;
+const MAX_TOOL_ROWS: usize = 3;
+const HISTORY_LIMIT: usize = 1000;
+/// Same escaping as reedline's `FileBackedHistory`, so the old history file keeps working.
+const NEWLINE_ESCAPE: &str = "<\\n>";
+
+const HELP: &str = "\
+Commands: /help  /exit
+Send: Enter · Newline: Shift+Enter, Alt+Enter, Ctrl+J, or \\ then Enter
+Interrupt: Esc or Ctrl+C (twice to force quit) · Exit: Ctrl+C twice or Ctrl+D on empty input
+Move: Ctrl+B/F char · Alt+B/F or Alt/Ctrl+←/→ word · Ctrl+A/E line · Alt+</> buffer · ↑/↓ or Ctrl+P/N line, then history
+Kill/yank: Ctrl+K/U to line end/start · Ctrl+W word back · Alt+D word forward · Alt+Backspace · Ctrl+Y yank
+Edit: Ctrl+D/H delete · Ctrl+T transpose · Alt+U/L/C case · Ctrl+_ or Ctrl+Z undo · Ctrl+R history search (Ctrl+G cancel) · Ctrl+L clear
+Typing while the agent works queues the message; it is sent when the turn ends.
+";
+
+type Line = Vec<StyledContent<String>>;
+
+fn char_width(c: char) -> usize {
+    c.width().unwrap_or(0)
+}
+
+fn str_width(s: &str) -> usize {
+    s.chars().map(char_width).sum()
+}
+
+/// Truncates `s` to at most `max` display columns, marking the cut with `…`.
+fn fit(s: &str, max: usize) -> String {
+    if str_width(s) <= max {
+        return s.to_string();
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    for c in s.chars() {
+        let w = char_width(c);
+        if used + w + 1 > max {
+            break;
+        }
+        used += w;
+        out.push(c);
+    }
+    out.push('…');
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Composer: the multi-line input editor. Pure state, unit-tested.
+// ---------------------------------------------------------------------------
+
+const UNDO_LIMIT: usize = 100;
+
+/// Incremental reverse history search (Ctrl+R).
+struct Search {
+    query: String,
+    /// History index of the current match.
+    hit: Option<usize>,
+    failed: bool,
+    saved: (Vec<char>, usize),
+}
+
+#[derive(Default)]
+struct Composer {
+    buf: Vec<char>,
+    cursor: usize,
+    history: Vec<String>,
+    history_pos: Option<usize>,
+    draft: String,
+    /// Emacs kill buffer; consecutive kills accumulate into it.
+    kill_buf: String,
+    last_kill: bool,
+    /// Consecutive typed characters share one undo step.
+    last_insert: bool,
+    undo: Vec<(Vec<char>, usize)>,
+    search: Option<Search>,
+}
+
+impl Composer {
+    fn text(&self) -> String {
+        self.buf.iter().collect()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+
+    fn set_text(&mut self, text: &str) {
+        self.buf = text.chars().collect();
+        self.cursor = self.buf.len();
+    }
+
+    fn clear(&mut self) {
+        self.snapshot();
+        self.set_text("");
+        self.history_pos = None;
+    }
+
+    fn take(&mut self) -> String {
+        let text = self.text();
+        self.set_text("");
+        self.history_pos = None;
+        self.undo.clear();
+        text
+    }
+
+    fn snapshot(&mut self) {
+        if self.undo.len() == UNDO_LIMIT {
+            self.undo.remove(0);
+        }
+        self.undo.push((self.buf.clone(), self.cursor));
+    }
+
+    fn undo(&mut self) {
+        if let Some((buf, cursor)) = self.undo.pop() {
+            self.buf = buf;
+            self.cursor = cursor;
+        }
+    }
+
+    fn insert(&mut self, text: &str) {
+        let chars: Vec<char> = text.chars().collect();
+        let n = chars.len();
+        self.buf.splice(self.cursor..self.cursor, chars);
+        self.cursor += n;
+    }
+
+    /// Insert as its own undo step (paste, newline, yank).
+    fn insert_step(&mut self, text: &str) {
+        self.snapshot();
+        self.insert(text);
+    }
+
+    fn backspace(&mut self) {
+        if self.cursor > 0 {
+            self.cursor -= 1;
+            self.buf.remove(self.cursor);
+        }
+    }
+
+    fn delete(&mut self) {
+        if self.cursor < self.buf.len() {
+            self.buf.remove(self.cursor);
+        }
+    }
+
+    fn line_start(&self) -> usize {
+        self.buf[..self.cursor]
+            .iter()
+            .rposition(|&c| c == '\n')
+            .map_or(0, |i| i + 1)
+    }
+
+    fn line_end(&self) -> usize {
+        self.buf[self.cursor..]
+            .iter()
+            .position(|&c| c == '\n')
+            .map_or(self.buf.len(), |i| self.cursor + i)
+    }
+
+    fn word_left_pos(&self) -> usize {
+        let mut i = self.cursor;
+        while i > 0 && !self.buf[i - 1].is_alphanumeric() {
+            i -= 1;
+        }
+        while i > 0 && self.buf[i - 1].is_alphanumeric() {
+            i -= 1;
+        }
+        i
+    }
+
+    /// Ctrl+W boundary: back to the previous whitespace (unix-word-rubout).
+    fn bigword_left_pos(&self) -> usize {
+        let mut i = self.cursor;
+        while i > 0 && self.buf[i - 1].is_whitespace() {
+            i -= 1;
+        }
+        while i > 0 && !self.buf[i - 1].is_whitespace() {
+            i -= 1;
+        }
+        i
+    }
+
+    fn word_right_pos(&self) -> usize {
+        let len = self.buf.len();
+        let mut i = self.cursor;
+        while i < len && !self.buf[i].is_alphanumeric() {
+            i += 1;
+        }
+        while i < len && self.buf[i].is_alphanumeric() {
+            i += 1;
+        }
+        i
+    }
+
+    /// Cuts `start..end` into the kill buffer, appending (or prepending, for
+    /// backward kills) when the previous command was also a kill.
+    fn kill(&mut self, start: usize, end: usize, append: bool) {
+        if start >= end {
+            return;
+        }
+        self.snapshot();
+        let text: String = self.buf.drain(start..end).collect();
+        let backward = end == self.cursor;
+        if !append {
+            self.kill_buf = text;
+        } else if backward {
+            self.kill_buf.insert_str(0, &text);
+        } else {
+            self.kill_buf.push_str(&text);
+        }
+        self.cursor = start;
+        self.last_kill = true;
+    }
+
+    fn transpose(&mut self) {
+        if self.cursor == 0 || self.buf.len() < 2 {
+            return;
+        }
+        if self.cursor == self.buf.len() {
+            self.cursor -= 1;
+        }
+        self.snapshot();
+        self.buf.swap(self.cursor - 1, self.cursor);
+        self.cursor += 1;
+    }
+
+    /// Alt+U / Alt+L / Alt+C on the word at or after the cursor.
+    fn change_case(&mut self, mode: char) {
+        let end = self.word_right_pos();
+        let start = (self.cursor..end)
+            .find(|&i| self.buf[i].is_alphanumeric())
+            .unwrap_or(end);
+        if start == end {
+            return;
+        }
+        self.snapshot();
+        let word: String = self.buf[start..end].iter().collect();
+        let changed: Vec<char> = match mode {
+            'u' => word.to_uppercase().chars().collect(),
+            'l' => word.to_lowercase().chars().collect(),
+            _ => {
+                let mut chars = word.chars();
+                let first = chars.next().into_iter().flat_map(char::to_uppercase);
+                first.chain(chars.as_str().to_lowercase().chars()).collect()
+            }
+        };
+        let n = changed.len();
+        self.buf.splice(start..end, changed);
+        self.cursor = start + n;
+    }
+
+    /// Moves to the previous logical line; false when already on the first.
+    fn up(&mut self) -> bool {
+        let start = self.line_start();
+        if start == 0 {
+            return false;
+        }
+        let col = self.cursor - start;
+        let prev_start = self.buf[..start - 1]
+            .iter()
+            .rposition(|&c| c == '\n')
+            .map_or(0, |i| i + 1);
+        self.cursor = prev_start + col.min(start - 1 - prev_start);
+        true
+    }
+
+    /// Moves to the next logical line; false when already on the last.
+    fn down(&mut self) -> bool {
+        let end = self.line_end();
+        if end == self.buf.len() {
+            return false;
+        }
+        let col = self.cursor - self.line_start();
+        let next_start = end + 1;
+        let next_end = self.buf[next_start..]
+            .iter()
+            .position(|&c| c == '\n')
+            .map_or(self.buf.len(), |i| next_start + i);
+        self.cursor = next_start + col.min(next_end - next_start);
+        true
+    }
+
+    fn history_prev(&mut self) {
+        if self.history.is_empty() {
+            return;
+        }
+        let pos = match self.history_pos {
+            None => {
+                self.draft = self.text();
+                self.history.len() - 1
+            }
+            Some(0) => return,
+            Some(pos) => pos - 1,
+        };
+        self.history_pos = Some(pos);
+        let text = self.history[pos].clone();
+        self.set_text(&text);
+    }
+
+    fn history_next(&mut self) {
+        match self.history_pos {
+            None => {}
+            Some(pos) if pos + 1 < self.history.len() => {
+                self.history_pos = Some(pos + 1);
+                let text = self.history[pos + 1].clone();
+                self.set_text(&text);
+            }
+            Some(_) => {
+                self.history_pos = None;
+                let draft = std::mem::take(&mut self.draft);
+                self.set_text(&draft);
+            }
+        }
+    }
+
+    /// Emacs (readline-style) editing keys. Keys it does not know are ignored.
+    fn edit_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let append = std::mem::take(&mut self.last_kill);
+        let was_insert = std::mem::take(&mut self.last_insert);
+        let len = self.buf.len();
+        match key.code {
+            // Movement
+            KeyCode::Char('b') if ctrl => self.cursor = self.cursor.saturating_sub(1),
+            KeyCode::Char('f') if ctrl => self.cursor = (self.cursor + 1).min(len),
+            KeyCode::Left if ctrl || alt => self.cursor = self.word_left_pos(),
+            KeyCode::Right if ctrl || alt => self.cursor = self.word_right_pos(),
+            KeyCode::Char('b') if alt => self.cursor = self.word_left_pos(),
+            KeyCode::Char('f') if alt => self.cursor = self.word_right_pos(),
+            KeyCode::Left => self.cursor = self.cursor.saturating_sub(1),
+            KeyCode::Right => self.cursor = (self.cursor + 1).min(len),
+            KeyCode::Char('a') if ctrl => self.cursor = self.line_start(),
+            KeyCode::Char('e') if ctrl => self.cursor = self.line_end(),
+            KeyCode::Home => self.cursor = self.line_start(),
+            KeyCode::End => self.cursor = self.line_end(),
+            KeyCode::Char('<') if alt => self.cursor = 0,
+            KeyCode::Char('>') if alt => self.cursor = len,
+            KeyCode::Char('p') if ctrl => {
+                if !self.up() {
+                    self.history_prev();
+                }
+            }
+            KeyCode::Up => {
+                if !self.up() {
+                    self.history_prev();
+                }
+            }
+            KeyCode::Char('n') if ctrl => {
+                if !self.down() {
+                    self.history_next();
+                }
+            }
+            KeyCode::Down => {
+                if !self.down() {
+                    self.history_next();
+                }
+            }
+            // Kills
+            KeyCode::Char('w') if ctrl => self.kill(self.bigword_left_pos(), self.cursor, append),
+            KeyCode::Backspace if ctrl || alt => {
+                self.kill(self.word_left_pos(), self.cursor, append)
+            }
+            KeyCode::Char('d') if alt => self.kill(self.cursor, self.word_right_pos(), append),
+            KeyCode::Delete if alt => self.kill(self.cursor, self.word_right_pos(), append),
+            KeyCode::Char('k') if ctrl => {
+                let end = self.line_end();
+                let end = if end == self.cursor {
+                    (end + 1).min(len)
+                } else {
+                    end
+                };
+                self.kill(self.cursor, end, append);
+            }
+            KeyCode::Char('u') if ctrl => {
+                let start = self.line_start();
+                let start = if start == self.cursor {
+                    start.saturating_sub(1)
+                } else {
+                    start
+                };
+                self.kill(start, self.cursor, append);
+            }
+            KeyCode::Char('y') if ctrl => {
+                let text = self.kill_buf.clone();
+                self.insert_step(&text);
+            }
+            // Edits
+            KeyCode::Char('h') if ctrl => {
+                self.snapshot();
+                self.backspace();
+            }
+            KeyCode::Backspace => {
+                self.snapshot();
+                self.backspace();
+            }
+            KeyCode::Char('d') if ctrl => {
+                self.snapshot();
+                self.delete();
+            }
+            KeyCode::Delete => {
+                self.snapshot();
+                self.delete();
+            }
+            KeyCode::Char('t') if ctrl => self.transpose(),
+            KeyCode::Char(c @ ('u' | 'l' | 'c')) if alt => self.change_case(c),
+            // Ctrl+_ and Ctrl+/ arrive as Ctrl+7 in legacy terminal encoding.
+            KeyCode::Char('z' | '_' | '/' | '7') if ctrl => self.undo(),
+            KeyCode::Char(c) if !ctrl && !alt => {
+                if !was_insert || c.is_whitespace() {
+                    self.snapshot();
+                }
+                self.insert(&c.to_string());
+                self.last_insert = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn search_start(&mut self) {
+        self.search = Some(Search {
+            query: String::new(),
+            hit: None,
+            failed: false,
+            saved: (self.buf.clone(), self.cursor),
+        });
+    }
+
+    /// Finds the newest entry before `before` containing the query and shows it.
+    fn search_from(&mut self, before: usize) {
+        let Some(search) = &mut self.search else {
+            return;
+        };
+        if search.query.is_empty() {
+            search.hit = None;
+            search.failed = false;
+            (self.buf, self.cursor) = search.saved.clone();
+            return;
+        }
+        let end = before.min(self.history.len());
+        match self.history[..end]
+            .iter()
+            .rposition(|h| h.contains(&search.query))
+        {
+            Some(i) => {
+                search.hit = Some(i);
+                search.failed = false;
+                let entry = &self.history[i];
+                let at = entry[..entry.find(&search.query).unwrap_or(0)]
+                    .chars()
+                    .count();
+                self.buf = entry.chars().collect();
+                self.cursor = at;
+            }
+            None => search.failed = true,
+        }
+    }
+
+    /// Handles a key during Ctrl+R search. Returns false when the key ended
+    /// the search (accepting the match) and should be processed normally.
+    fn search_key(&mut self, key: KeyEvent) -> bool {
+        let Some(search) = &mut self.search else {
+            return false;
+        };
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let hit = search.hit.unwrap_or(self.history.len());
+        match key.code {
+            KeyCode::Char('r') if ctrl => self.search_from(hit),
+            KeyCode::Char('g') if ctrl => {
+                (self.buf, self.cursor) = search.saved.clone();
+                self.search = None;
+            }
+            KeyCode::Esc => {
+                (self.buf, self.cursor) = search.saved.clone();
+                self.search = None;
+            }
+            KeyCode::Backspace => {
+                search.query.pop();
+                self.search_from(self.history.len());
+            }
+            KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
+                search.query.push(c);
+                self.search_from(hit + 1);
+            }
+            KeyCode::Enter => self.search = None,
+            _ => {
+                self.search = None;
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Wraps the buffer into rows of at most `width` display columns and
+    /// returns them with the cursor's (row, column).
+    fn layout(&self, width: usize) -> (Vec<String>, (usize, usize)) {
+        let width = width.max(2);
+        let mut rows = Vec::new();
+        let mut row = String::new();
+        let mut used = 0;
+        let mut cursor = None;
+        for (i, &c) in self.buf.iter().enumerate() {
+            if c == '\n' {
+                if i == self.cursor {
+                    cursor = Some((rows.len(), used));
+                }
+                rows.push(std::mem::take(&mut row));
+                used = 0;
+                continue;
+            }
+            let w = char_width(c);
+            if used + w > width {
+                rows.push(std::mem::take(&mut row));
+                used = 0;
+            }
+            if i == self.cursor {
+                cursor = Some((rows.len(), used));
+            }
+            row.push(c);
+            used += w;
+        }
+        let cursor = cursor.unwrap_or((rows.len(), used));
+        rows.push(row);
+        (rows, cursor)
+    }
+}
+
+fn load_history(path: &PathBuf) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut entries: Vec<String> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| line.replace(NEWLINE_ESCAPE, "\n"))
+        .collect();
+    let excess = entries.len().saturating_sub(HISTORY_LIMIT);
+    entries.drain(..excess);
+    // Same cap as reedline: rewrite the file once it holds twice the limit.
+    if excess > HISTORY_LIMIT {
+        let body: String = entries
+            .iter()
+            .map(|e| format!("{}\n", e.replace('\n', NEWLINE_ESCAPE)))
+            .collect();
+        let _ = std::fs::write(path, body);
+    }
+    entries
+}
+
+fn append_history(path: &PathBuf, entry: &str) {
+    let line = format!("{}\n", entry.replace('\n', NEWLINE_ESCAPE));
+    let _ = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut file| file.write_all(line.as_bytes()));
+}
+
+// ---------------------------------------------------------------------------
+// Screen: committed lines scroll up; the live region is redrawn at the bottom.
+// ---------------------------------------------------------------------------
+
+struct Screen {
+    out: Stdout,
+    /// Complete lines not yet printed above the live region.
+    committed: Vec<(String, Color)>,
+    /// Streaming text that has not reached a newline; shown on top of the region.
+    pending: String,
+    pending_color: Color,
+    /// Row of the cursor inside the drawn region (rows to move up to reach its top).
+    cursor_row: u16,
+}
+
+impl Screen {
+    fn new() -> Self {
+        Self {
+            out: io::stdout(),
+            committed: Vec::new(),
+            pending: String::new(),
+            pending_color: Color::Reset,
+            cursor_row: 0,
+        }
+    }
+
+    /// Queues `text` for output. Control characters (e.g. ANSI escapes in tool
+    /// output) are dropped so they cannot corrupt the layout.
+    fn push(&mut self, text: &str, color: Color) {
+        if !self.pending.is_empty() && color != self.pending_color {
+            self.commit_pending();
+        }
+        self.pending_color = color;
+        for c in text.chars() {
+            match c {
+                '\n' => self.commit_pending(),
+                '\t' => self.pending.push_str("    "),
+                c if c.is_control() => {}
+                c => self.pending.push(c),
+            }
+        }
+    }
+
+    fn commit_pending(&mut self) {
+        let line = std::mem::take(&mut self.pending);
+        self.committed.push((line, self.pending_color));
+    }
+
+    /// Commits full-width chunks of the pending line so it never wraps inside
+    /// the region (which would throw off the row bookkeeping).
+    fn chunk_pending(&mut self, width: usize) {
+        loop {
+            let mut used = 0;
+            let split = self.pending.char_indices().find_map(|(i, c)| {
+                used += char_width(c);
+                (used > width).then_some(i)
+            });
+            let Some(split) = split else { break };
+            let rest = self.pending.split_off(split);
+            self.commit_pending();
+            self.pending = rest;
+        }
+    }
+
+    /// Ctrl+L: clear the visible screen; the region is redrawn at the top.
+    fn clear_all(&mut self) {
+        let _ = queue!(self.out, Clear(ClearType::All), cursor::MoveTo(0, 0));
+        self.cursor_row = 0;
+    }
+
+    fn erase_region(&mut self) -> io::Result<()> {
+        queue!(self.out, cursor::MoveToColumn(0))?;
+        if self.cursor_row > 0 {
+            queue!(self.out, cursor::MoveUp(self.cursor_row))?;
+        }
+        queue!(self.out, Clear(ClearType::FromCursorDown))?;
+        self.cursor_row = 0;
+        Ok(())
+    }
+
+    fn flush_committed(&mut self) -> io::Result<()> {
+        for (line, color) in self.committed.drain(..) {
+            queue!(
+                self.out,
+                PrintStyledContent(line.with(color)),
+                PrintStyledContent("\r\n".to_string().reset())
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Redraws: flush committed lines, then the pending line and `region`,
+    /// leaving the terminal cursor at `cursor` (row, col) within `region`.
+    fn draw(&mut self, width: usize, region: &[Line], cursor: (usize, usize)) -> io::Result<()> {
+        self.chunk_pending(width);
+        queue!(self.out, BeginSynchronizedUpdate)?;
+        self.erase_region()?;
+        self.flush_committed()?;
+
+        let mut rows = 0;
+        if !self.pending.is_empty() {
+            queue!(
+                self.out,
+                PrintStyledContent(self.pending.clone().with(self.pending_color)),
+                PrintStyledContent("\r\n".to_string().reset())
+            )?;
+            rows += 1;
+        }
+        for (i, line) in region.iter().enumerate() {
+            if i > 0 {
+                queue!(self.out, PrintStyledContent("\r\n".to_string().reset()))?;
+            }
+            for span in line {
+                queue!(self.out, PrintStyledContent(span.clone()))?;
+            }
+        }
+        let last = rows + region.len().saturating_sub(1);
+        let target = rows + cursor.0;
+        if last > target {
+            queue!(self.out, cursor::MoveUp((last - target) as u16))?;
+        }
+        queue!(self.out, cursor::MoveToColumn(cursor.1 as u16))?;
+        self.cursor_row = target as u16;
+        queue!(self.out, EndSynchronizedUpdate)?;
+        self.out.flush()
+    }
+
+    /// Removes the live region and prints whatever is left, for exit.
+    fn finish(&mut self) -> io::Result<()> {
+        if !self.pending.is_empty() {
+            self.commit_pending();
+        }
+        self.erase_region()?;
+        self.flush_committed()?;
+        self.out.flush()
+    }
+}
+
+/// Raw mode + bracketed paste (+ kitty key disambiguation for Shift+Enter),
+/// undone on drop.
+struct TermGuard {
+    enhanced: bool,
+}
+
+impl TermGuard {
+    fn enter() -> io::Result<Self> {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            restore_terminal(true);
+            prev(info);
+        }));
+        terminal::enable_raw_mode()?;
+        let enhanced = terminal::supports_keyboard_enhancement().unwrap_or(false);
+        let mut out = io::stdout();
+        execute!(out, EnableBracketedPaste)?;
+        if enhanced {
+            execute!(
+                out,
+                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+            )?;
+        }
+        Ok(Self { enhanced })
+    }
+}
+
+fn restore_terminal(enhanced: bool) {
+    let mut out = io::stdout();
+    if enhanced {
+        let _ = execute!(out, PopKeyboardEnhancementFlags);
+    }
+    let _ = execute!(out, DisableBracketedPaste, cursor::Show);
+    let _ = terminal::disable_raw_mode();
+}
+
+impl Drop for TermGuard {
+    fn drop(&mut self) {
+        restore_terminal(self.enhanced);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// App: chat state, key handling, agent event rendering.
+// ---------------------------------------------------------------------------
+
+struct ToolRow {
+    id: String,
+    label: String,
+    arguments: Map<String, Value>,
+}
+
+struct Turn {
+    started: Instant,
+    thinking: Option<String>,
+    tools: Vec<ToolRow>,
+    cancel_requested: bool,
+}
+
+enum Action {
+    None,
+    Submit(String),
+    Cancel,
+    Exit,
+}
+
+struct App {
+    style: OutputStyle,
+    model: String,
+    composer: Composer,
+    history_file: Option<PathBuf>,
+    turn: Option<Turn>,
+    queued: VecDeque<String>,
+    exit_armed: bool,
+    screen: Screen,
+}
+
+impl App {
+    fn on_key(&mut self, key: KeyEvent) -> Action {
+        if key.kind == KeyEventKind::Release {
+            return Action::None;
+        }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        let exit_armed = std::mem::take(&mut self.exit_armed);
+        let c = &mut self.composer;
+        if c.search.is_some() && c.search_key(key) {
+            return Action::None;
+        }
+        match key.code {
+            KeyCode::Char('c') if ctrl => {
+                if self.turn.is_some() {
+                    return Action::Cancel;
+                }
+                if !c.is_empty() {
+                    c.clear();
+                } else if exit_armed {
+                    return Action::Exit;
+                } else {
+                    self.exit_armed = true;
+                }
+            }
+            KeyCode::Char('d') if ctrl && c.is_empty() => return Action::Exit,
+            KeyCode::Char('r') if ctrl => c.search_start(),
+            KeyCode::Char('l') if ctrl => self.screen.clear_all(),
+            KeyCode::Esc if self.turn.is_some() => return Action::Cancel,
+            KeyCode::Enter if shift || alt => c.insert_step("\n"),
+            KeyCode::Char('j') if ctrl => c.insert_step("\n"),
+            KeyCode::Enter => {
+                if c.cursor > 0 && c.buf[c.cursor - 1] == '\\' {
+                    c.backspace();
+                    c.insert_step("\n");
+                } else if !c.text().trim().is_empty() {
+                    let text = c.take();
+                    if c.history.last() != Some(&text) {
+                        c.history.push(text.clone());
+                        if let Some(path) = &self.history_file {
+                            append_history(path, &text);
+                        }
+                    }
+                    return Action::Submit(text);
+                }
+            }
+            _ => c.edit_key(key),
+        }
+        Action::None
+    }
+
+    fn echo_user(&mut self, text: &str) {
+        let mut echo = String::from("\n");
+        for (i, line) in text.lines().enumerate() {
+            echo.push_str(if i == 0 { "› " } else { "  " });
+            echo.push_str(line);
+            echo.push('\n');
+        }
+        echo.push('\n');
+        self.screen.push(&echo, Color::DarkGrey);
+    }
+
+    /// Returns true when the agent turn ended.
+    fn on_agent_event(&mut self, event: &SessionEvent) -> bool {
+        match event {
+            SessionEvent::Live(event) => self.on_live(event),
+            SessionEvent::Durable(stored) => match &stored.event {
+                AgentEvent::ErrorOccurred { message, .. } => {
+                    self.screen.push(&format!("{message}\n"), Color::Red);
+                }
+                AgentEvent::AgentTurnEnded { .. } => {
+                    if let Some(turn) = self.turn.take()
+                        && turn.cancel_requested
+                    {
+                        self.screen.push("(interrupted)\n", Color::DarkGrey);
+                    }
+                    return true;
+                }
+                _ => {}
+            },
+        }
+        false
+    }
+
+    fn on_live(&mut self, event: &LiveEvent) {
+        match event {
+            LiveEvent::AssistantMessageTextDelta { delta, .. } => {
+                self.screen.push(delta, Color::Green);
+            }
+            LiveEvent::AssistantMessageTextCompleted { .. } => {
+                self.screen.push("\n", Color::Green);
+            }
+            LiveEvent::AssistantMessageThinkingStarted { .. } => {
+                if let Some(turn) = &mut self.turn {
+                    turn.thinking = Some(String::new());
+                }
+            }
+            LiveEvent::AssistantMessageThinkingDelta { delta, .. } => {
+                if let Some(turn) = &mut self.turn {
+                    turn.thinking.get_or_insert_default().push_str(delta);
+                }
+            }
+            LiveEvent::AssistantMessageThinkingCompleted { content, .. } => {
+                if let Some(turn) = &mut self.turn {
+                    turn.thinking = None;
+                }
+                self.screen
+                    .push(&format!("* Thinking:\n{content}\n"), Color::Blue);
+            }
+            LiveEvent::ToolExecutionStarted {
+                tool_call_id,
+                tool_name,
+                arguments,
+                ..
+            } => {
+                if let Some(turn) = &mut self.turn {
+                    turn.tools.push(ToolRow {
+                        id: tool_call_id.clone(),
+                        label: format_tool_running(self.style, tool_name, arguments),
+                        arguments: arguments.clone(),
+                    });
+                }
+            }
+            LiveEvent::ToolExecutionEnded {
+                tool_call_id,
+                tool_name,
+                result,
+                ..
+            } => {
+                let arguments = self.turn.as_mut().and_then(|turn| {
+                    let index = turn.tools.iter().position(|t| &t.id == tool_call_id)?;
+                    Some(turn.tools.remove(index).arguments)
+                });
+                let text = match (self.style, arguments) {
+                    (OutputStyle::Default, None) => format!("* Result:\n{result}\n"),
+                    (style, arguments) => format_tool_finished(
+                        style,
+                        tool_name,
+                        &arguments.unwrap_or_default(),
+                        result,
+                    ),
+                };
+                self.screen.push(&text, Color::Cyan);
+            }
+            LiveEvent::AssistantMessageTextStarted { .. }
+            | LiveEvent::ToolExecutionUpdated { .. } => {}
+        }
+    }
+
+    /// Builds the live region and the cursor position inside it.
+    fn region(&self, width: usize, height: usize) -> (Vec<Line>, (usize, usize)) {
+        let mut lines: Vec<Line> = Vec::new();
+        if let Some(turn) = &self.turn {
+            let elapsed = turn.started.elapsed();
+            let frame = SPINNER[(elapsed.as_millis() / 80) as usize % SPINNER.len()];
+            let label = if turn.cancel_requested {
+                "Interrupting…"
+            } else if turn.thinking.is_some() {
+                "Thinking…"
+            } else if !turn.tools.is_empty() {
+                "Running…"
+            } else {
+                "Working…"
+            };
+            let meta = format!(" ({}s · esc to interrupt)", elapsed.as_secs());
+            let mut line = vec![
+                frame.to_string().cyan(),
+                format!(" {label}").bold(),
+                meta.clone().dark_grey(),
+            ];
+            if let Some(thinking) = turn.thinking.as_deref().filter(|t| !t.is_empty()) {
+                let room = width.saturating_sub(str_width(label) + str_width(&meta) + 4);
+                if room > 8 {
+                    let preview = thinking.split_whitespace().collect::<Vec<_>>().join(" ");
+                    let preview = super::tail(&preview, room);
+                    line.push(format!(" {}", fit(preview, room)).dark_grey());
+                }
+            }
+            lines.push(line);
+            for tool in turn.tools.iter().take(MAX_TOOL_ROWS) {
+                lines.push(vec![
+                    fit(&format!("  ⎿ {}", tool.label), width.saturating_sub(1)).cyan(),
+                ]);
+            }
+            if turn.tools.len() > MAX_TOOL_ROWS {
+                lines.push(vec![
+                    format!("  … +{} more", turn.tools.len() - MAX_TOOL_ROWS).dark_grey(),
+                ]);
+            }
+        }
+        for queued in &self.queued {
+            let first = queued.lines().next().unwrap_or_default();
+            lines.push(vec![
+                fit(&format!("↳ queued: {first}"), width.saturating_sub(1)).dark_grey(),
+            ]);
+        }
+
+        if let Some(search) = &self.composer.search {
+            let label = if search.failed {
+                "failing reverse-i-search"
+            } else {
+                "reverse-i-search"
+            };
+            lines.push(vec![
+                fit(
+                    &format!("({label})`{}'", search.query),
+                    width.saturating_sub(1),
+                )
+                .yellow(),
+            ]);
+        }
+
+        let rule = || vec!["─".repeat(width.saturating_sub(1)).dark_grey()];
+        lines.push(rule());
+        let (rows, (cur_row, cur_col)) = self.composer.layout(width.saturating_sub(3));
+        let reserved = lines.len() + 2 + 1; // rules, footer, pending line
+        let max_rows = height.saturating_sub(reserved + 1).clamp(1, MAX_INPUT_ROWS);
+        let start = (cur_row + 1).saturating_sub(max_rows);
+        let input_top = lines.len();
+        if self.composer.is_empty() {
+            let hint = if self.turn.is_some() {
+                "Type to queue a message"
+            } else {
+                "Type a message · /help for keys"
+            };
+            lines.push(vec!["› ".to_string().bold(), hint.to_string().dark_grey()]);
+        } else {
+            for (i, row) in rows.iter().enumerate().skip(start).take(max_rows) {
+                let prefix = if i == 0 { "› " } else { "  " };
+                lines.push(vec![prefix.to_string().bold(), row.clone().reset()]);
+            }
+        }
+        let cursor = (input_top + cur_row - start, cur_col + 2);
+        lines.push(rule());
+
+        let hint = if self.exit_armed {
+            "Press Ctrl+C again to exit".to_string()
+        } else if self.turn.is_some() {
+            "enter to queue · esc to interrupt".to_string()
+        } else {
+            "enter to send · shift+enter newline · ctrl+d exit".to_string()
+        };
+        let footer = format!("  {} · {hint}", self.model);
+        lines.push(vec![fit(&footer, width.saturating_sub(1)).dark_grey()]);
+        (lines, cursor)
+    }
+
+    fn draw(&mut self) -> io::Result<()> {
+        let (w, h) = terminal::size()?;
+        let (region, cursor) = self.region(w as usize, h as usize);
+        self.screen.draw(w as usize, &region, cursor)
+    }
+}
+
+async fn start_turn(app: &mut App, session: &mut AgentSession, text: String) -> Result<()> {
+    app.echo_user(&text);
+    session.submit_input(text, vec![]).await?;
+    app.turn = Some(Turn {
+        started: Instant::now(),
+        thinking: None,
+        tools: Vec::new(),
+        cancel_requested: false,
+    });
+    Ok(())
+}
+
+pub async fn run(
+    session: &mut AgentSession,
+    subscription: &mut AgentSubscription,
+    settings: &UserSettings,
+) -> Result<()> {
+    let history_file = crate::config::default_history_file().ok();
+    let mut app = App {
+        style: settings.output_style,
+        model: settings.model.id.clone(),
+        composer: Composer {
+            history: history_file.as_ref().map(load_history).unwrap_or_default(),
+            ..Composer::default()
+        },
+        history_file,
+        turn: None,
+        queued: VecDeque::new(),
+        exit_armed: false,
+        screen: Screen::new(),
+    };
+    let cwd = std::env::current_dir()
+        .map(|d| d.display().to_string())
+        .unwrap_or_default();
+    app.screen
+        .push(&format!("knuth · {} · {cwd}\n", app.model), Color::DarkGrey);
+
+    let guard = TermGuard::enter()?;
+    let mut events = EventStream::new();
+    let mut tick = tokio::time::interval(Duration::from_millis(80));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    let result: Result<()> = async {
+        loop {
+            app.draw()?;
+            let action = tokio::select! {
+                event = events.next() => match event {
+                    None => Action::Exit,
+                    Some(Err(err)) => return Err(err.into()),
+                    Some(Ok(Event::Key(key))) => app.on_key(key),
+                    Some(Ok(Event::Paste(text))) => {
+                        app.composer.insert_step(&text.replace("\r\n", "\n").replace('\r', "\n"));
+                        Action::None
+                    }
+                    // ponytail: on resize we just redraw; terminals that reflow
+                    // the old region may leave a stale copy above it.
+                    Some(Ok(_)) => Action::None,
+                },
+                event = subscription.next() => {
+                    let Some(event) = event else {
+                        anyhow::bail!("event stream closed unexpectedly");
+                    };
+                    if app.on_agent_event(&event)
+                        && let Some(next) = app.queued.pop_front()
+                    {
+                        start_turn(&mut app, session, next).await?;
+                    }
+                    Action::None
+                }
+                _ = tick.tick(), if app.turn.is_some() => Action::None,
+            };
+            match action {
+                Action::None => {}
+                Action::Exit => return Ok(()),
+                Action::Cancel => {
+                    let Some(turn) = &mut app.turn else { continue };
+                    if turn.cancel_requested {
+                        app.screen.push("force quit\n", Color::Red);
+                        let _ = app.screen.finish();
+                        restore_terminal(guard.enhanced); // exit() skips Drop
+                        std::process::exit(130);
+                    }
+                    turn.cancel_requested = true;
+                    app.queued.clear();
+                    session.cancel_current_turn().await?;
+                }
+                Action::Submit(text) => match text.trim() {
+                    "/exit" | "/quit" => return Ok(()),
+                    "/help" => app.screen.push(HELP, Color::DarkGrey),
+                    _ if app.turn.is_some() => app.queued.push_back(text),
+                    _ => start_turn(&mut app, session, text).await?,
+                },
+            }
+        }
+    }
+    .await;
+
+    let _ = app.screen.finish();
+    drop(guard);
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn composer(text: &str) -> Composer {
+        let mut c = Composer::default();
+        c.set_text(text);
+        c
+    }
+
+    #[test]
+    fn layout_wraps_by_display_width_and_tracks_cursor() {
+        // "你" and "好" are two columns wide each.
+        let mut c = composer("ab你好");
+        assert_eq!(c.layout(4), (vec!["ab你".into(), "好".into()], (1, 2)));
+        c.cursor = 2; // before 你
+        assert_eq!(c.layout(4).1, (0, 2));
+        c.cursor = 3; // before 好, which wraps
+        assert_eq!(c.layout(4).1, (1, 0));
+
+        let c = composer("hi\n");
+        assert_eq!(c.layout(10), (vec!["hi".into(), "".into()], (1, 0)));
+    }
+
+    #[test]
+    fn editing_and_line_navigation() {
+        let mut c = composer("one two\nthree");
+        assert!(c.up());
+        assert_eq!(c.cursor, 5); // column 5 on "one two"
+        assert!(!c.up());
+        assert!(c.down());
+        c.cursor = c.line_end();
+        c.insert("你");
+        assert_eq!(c.text(), "one two\nthree你");
+    }
+
+    fn press(c: &mut Composer, mods: KeyModifiers, code: KeyCode) {
+        c.edit_key(KeyEvent::new(code, mods));
+    }
+
+    #[test]
+    fn emacs_kill_yank_undo() {
+        let (ctrl, alt, none) = (KeyModifiers::CONTROL, KeyModifiers::ALT, KeyModifiers::NONE);
+        let mut c = composer("foo bar-baz qux");
+        press(&mut c, ctrl, KeyCode::Char('w')); // kills "qux"
+        press(&mut c, ctrl, KeyCode::Char('w')); // consecutive: prepends "bar-baz "
+        assert_eq!(c.text(), "foo ");
+        assert_eq!(c.kill_buf, "bar-baz qux");
+        press(&mut c, ctrl, KeyCode::Char('a'));
+        press(&mut c, ctrl, KeyCode::Char('y'));
+        assert_eq!(c.text(), "bar-baz quxfoo ");
+        press(&mut c, ctrl, KeyCode::Char('z'));
+        assert_eq!(c.text(), "foo ");
+        press(&mut c, ctrl, KeyCode::Char('7')); // Ctrl+_ in legacy encoding
+        press(&mut c, ctrl, KeyCode::Char('7'));
+        assert_eq!(c.text(), "foo bar-baz qux");
+
+        // Alt+D stops at punctuation; Alt+U uppercases the next word.
+        c.cursor = 4;
+        press(&mut c, alt, KeyCode::Char('d'));
+        assert_eq!(c.text(), "foo -baz qux");
+        press(&mut c, alt, KeyCode::Char('u'));
+        assert_eq!(c.text(), "foo -BAZ qux");
+        press(&mut c, alt, KeyCode::Char('c'));
+        assert_eq!(c.text(), "foo -BAZ Qux");
+
+        // Typing a word is one undo step; Ctrl+T swaps the last two chars.
+        let mut c = composer("");
+        for ch in "ab cd".chars() {
+            press(&mut c, none, KeyCode::Char(ch));
+        }
+        press(&mut c, ctrl, KeyCode::Char('t'));
+        assert_eq!(c.text(), "ab dc");
+        press(&mut c, ctrl, KeyCode::Char('z'));
+        assert_eq!(c.text(), "ab cd");
+        press(&mut c, ctrl, KeyCode::Char('z'));
+        assert_eq!(c.text(), "ab");
+    }
+
+    #[test]
+    fn reverse_search_finds_older_matches_and_cancels() {
+        let ctrl = KeyModifiers::CONTROL;
+        let key = |code, mods| KeyEvent::new(code, mods);
+        let mut c = composer("draft");
+        c.history = vec!["cargo build".into(), "ls".into(), "cargo test".into()];
+        c.search_start();
+        for ch in "cargo".chars() {
+            assert!(c.search_key(key(KeyCode::Char(ch), KeyModifiers::NONE)));
+        }
+        assert_eq!(c.text(), "cargo test");
+        assert!(c.search_key(key(KeyCode::Char('r'), ctrl)));
+        assert_eq!(c.text(), "cargo build");
+        assert!(c.search_key(key(KeyCode::Char('r'), ctrl)));
+        assert!(c.search.as_ref().unwrap().failed);
+        assert!(c.search_key(key(KeyCode::Char('g'), ctrl)));
+        assert_eq!(c.text(), "draft");
+        assert!(c.search.is_none());
+
+        c.search_start();
+        c.search_key(key(KeyCode::Char('l'), KeyModifiers::NONE));
+        assert_eq!(c.text(), "ls");
+        assert!(!c.search_key(key(KeyCode::Right, KeyModifiers::NONE)));
+        assert!(c.search.is_none());
+        assert_eq!(c.text(), "ls");
+    }
+
+    #[test]
+    fn history_navigation_restores_draft() {
+        let mut c = composer("draft");
+        c.history = vec!["first".into(), "second".into()];
+        c.history_prev();
+        assert_eq!(c.text(), "second");
+        c.history_prev();
+        c.history_prev();
+        assert_eq!(c.text(), "first");
+        c.history_next();
+        c.history_next();
+        assert_eq!(c.text(), "draft");
+    }
+
+    #[test]
+    fn screen_commits_complete_lines_and_chunks_long_pending() {
+        let mut s = Screen::new();
+        s.push("hello\nwor\x1b[31mld", Color::Green);
+        assert_eq!(s.committed, vec![("hello".to_string(), Color::Green)]);
+        assert_eq!(s.pending, "wor[31mld");
+        s.chunk_pending(4);
+        assert_eq!(s.committed.len(), 3);
+        assert_eq!(s.pending, "d");
+        s.push("x", Color::Red); // color change commits the pending line
+        assert_eq!(s.committed.last().unwrap().0, "d");
+        assert_eq!(s.pending, "x");
+    }
+
+    #[test]
+    fn fit_truncates_by_width() {
+        assert_eq!(fit("hello", 10), "hello");
+        assert_eq!(fit("hello world", 6), "hello…");
+        assert_eq!(fit("你好世界", 5), "你好…");
+    }
+}
