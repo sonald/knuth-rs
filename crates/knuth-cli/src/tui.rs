@@ -555,6 +555,28 @@ impl Composer {
     }
 }
 
+/// Pasted or file-loaded text for the composer: newlines normalized, tabs
+/// expanded, other control chars dropped — the layout assumes every char has
+/// a real display width.
+fn sanitize_input(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push('\n');
+            }
+            '\t' => out.push_str("    "),
+            c if c.is_control() && c != '\n' => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 fn load_history(path: &PathBuf) -> Vec<String> {
     let Ok(text) = std::fs::read_to_string(path) else {
         return Vec::new();
@@ -562,7 +584,7 @@ fn load_history(path: &PathBuf) -> Vec<String> {
     let mut entries: Vec<String> = text
         .lines()
         .filter(|line| !line.trim().is_empty())
-        .map(|line| line.replace(NEWLINE_ESCAPE, "\n"))
+        .map(|line| sanitize_input(&line.replace(NEWLINE_ESCAPE, "\n")))
         .collect();
     let excess = entries.len().saturating_sub(HISTORY_LIMIT);
     entries.drain(..excess);
@@ -590,6 +612,18 @@ fn append_history(path: &PathBuf, entry: &str) {
 // Screen: committed lines scroll up; the live region is redrawn at the bottom.
 // ---------------------------------------------------------------------------
 
+/// Tracks an in-progress ANSI escape sequence across `push` calls, so a
+/// sequence split between two streaming chunks is still dropped whole.
+#[derive(Clone, Copy, PartialEq)]
+enum Ansi {
+    Text,
+    Esc,
+    Csi,
+    Osc,
+    /// ESC + intermediate byte(s) (e.g. `ESC ( B`): one final byte follows.
+    Charset,
+}
+
 struct Screen {
     out: Stdout,
     /// Complete lines not yet printed above the live region.
@@ -597,6 +631,7 @@ struct Screen {
     /// Streaming text that has not reached a newline; shown on top of the region.
     pending: String,
     pending_color: Color,
+    ansi: Ansi,
     /// Row of the cursor inside the drawn region (rows to move up to reach its top).
     cursor_row: u16,
 }
@@ -608,19 +643,93 @@ impl Screen {
             committed: Vec::new(),
             pending: String::new(),
             pending_color: Color::Reset,
+            ansi: Ansi::Text,
             cursor_row: 0,
         }
     }
 
-    /// Queues `text` for output. Control characters (e.g. ANSI escapes in tool
-    /// output) are dropped so they cannot corrupt the layout.
+    /// Queues `text` for output. ANSI escape sequences (e.g. colors in tool
+    /// output) and other control characters are dropped whole so they neither
+    /// corrupt the layout nor show up as `[31m` junk.
     fn push(&mut self, text: &str, color: Color) {
         if !self.pending.is_empty() && color != self.pending_color {
             self.commit_pending();
         }
         self.pending_color = color;
         for c in text.chars() {
+            // A char that cannot belong to the sequence in progress (a newline,
+            // or output cut off mid-sequence) aborts it, so a malformed
+            // sequence never swallows the text after it.
+            let consumed = match self.ansi {
+                Ansi::Text => false,
+                Ansi::Esc => match c {
+                    '[' => {
+                        self.ansi = Ansi::Csi;
+                        true
+                    }
+                    ']' => {
+                        self.ansi = Ansi::Osc;
+                        true
+                    }
+                    ' '..='/' => {
+                        self.ansi = Ansi::Charset;
+                        true
+                    }
+                    c if c.is_control() => {
+                        self.ansi = Ansi::Text;
+                        false
+                    }
+                    // Two-character sequence (ESC c, ESC 7, …): drop both.
+                    _ => {
+                        self.ansi = Ansi::Text;
+                        true
+                    }
+                },
+                // Parameter/intermediate bytes, then one final byte @-~.
+                Ansi::Csi => match c {
+                    ' '..='?' => true,
+                    '@'..='~' => {
+                        self.ansi = Ansi::Text;
+                        true
+                    }
+                    _ => {
+                        self.ansi = Ansi::Text;
+                        false
+                    }
+                },
+                // OSC ends with BEL or ST (ESC \); the Esc arm eats the `\`.
+                Ansi::Osc => match c {
+                    '\x07' => {
+                        self.ansi = Ansi::Text;
+                        true
+                    }
+                    '\x1b' => {
+                        self.ansi = Ansi::Esc;
+                        true
+                    }
+                    c if c.is_control() => {
+                        self.ansi = Ansi::Text;
+                        false
+                    }
+                    _ => true,
+                },
+                Ansi::Charset => match c {
+                    ' '..='/' => true,
+                    '0'..='~' => {
+                        self.ansi = Ansi::Text;
+                        true
+                    }
+                    _ => {
+                        self.ansi = Ansi::Text;
+                        false
+                    }
+                },
+            };
+            if consumed {
+                continue;
+            }
             match c {
+                '\x1b' => self.ansi = Ansi::Esc,
                 '\n' => self.commit_pending(),
                 '\t' => self.pending.push_str("    "),
                 c if c.is_control() => {}
@@ -1107,7 +1216,7 @@ pub async fn run(
                     Some(Err(err)) => return Err(err.into()),
                     Some(Ok(Event::Key(key))) => app.on_key(key),
                     Some(Ok(Event::Paste(text))) => {
-                        app.composer.insert_step(&text.replace("\r\n", "\n").replace('\r', "\n"));
+                        app.composer.insert_step(&sanitize_input(&text));
                         Action::None
                     }
                     // ponytail: on resize we just redraw; terminals that reflow
@@ -1283,13 +1392,42 @@ mod tests {
         let mut s = Screen::new();
         s.push("hello\nwor\x1b[31mld", Color::Green);
         assert_eq!(s.committed, vec![("hello".to_string(), Color::Green)]);
-        assert_eq!(s.pending, "wor[31mld");
+        assert_eq!(s.pending, "world");
         s.chunk_pending(4);
-        assert_eq!(s.committed.len(), 3);
+        assert_eq!(s.committed.len(), 2);
         assert_eq!(s.pending, "d");
         s.push("x", Color::Red); // color change commits the pending line
         assert_eq!(s.committed.last().unwrap().0, "d");
         assert_eq!(s.pending, "x");
+    }
+
+    #[test]
+    fn screen_drops_ansi_sequences_even_across_chunks() {
+        let mut s = Screen::new();
+        s.push("a\x1b]0;window title\x07b", Color::Reset); // OSC + BEL
+        s.push("\x1b[1;3", Color::Reset); // CSI split across pushes
+        s.push("8mc\x1b(Bd", Color::Reset); // …continued, then ESC ( B
+        assert_eq!(s.pending, "abcd");
+    }
+
+    #[test]
+    fn screen_aborts_malformed_ansi_instead_of_swallowing_text() {
+        // An unterminated OSC must not eat the rest of the stream.
+        let mut s = Screen::new();
+        s.push("\x1b]0;no terminator\nvisible", Color::Reset);
+        assert_eq!(s.pending, "visible");
+        // A newline inside a CSI aborts it and still breaks the line.
+        let mut s = Screen::new();
+        s.push("x\x1b[3\ny", Color::Reset);
+        assert_eq!(s.committed.last().unwrap().0, "x");
+        assert_eq!(s.pending, "y");
+    }
+
+    #[test]
+    fn sanitize_input_normalizes_control_chars() {
+        assert_eq!(sanitize_input("a\tb"), "a    b");
+        assert_eq!(sanitize_input("a\r\nb\rc\nd"), "a\nb\nc\nd");
+        assert_eq!(sanitize_input("a\x1b[31mb\x07"), "a[31mb");
     }
 
     #[test]
