@@ -19,6 +19,7 @@ use knuth_core::{AgentEvent, AgentSubscription, LiveEvent, SessionEvent};
 
 mod config;
 mod output;
+mod status;
 mod tui;
 
 use knuth_kit::hooks::{OffloadConfig, OutputOffloadHook, RepeatedToolCallWarning, ToolCountHook};
@@ -67,6 +68,9 @@ struct Args {
 #[derive(Debug, Subcommand)]
 enum Commands {
     Chat {
+        /// Continue a saved conversation in its original working directory.
+        #[arg(long, value_name = "ID", conflicts_with = "input")]
+        resume: Option<uuid::Uuid>,
         #[arg(short('p'), long)]
         input: Option<String>,
         #[arg(short('i'), long)]
@@ -91,8 +95,14 @@ async fn main() -> Result<()> {
     let config = args.config;
 
     match args.commands {
-        Commands::Chat { input, images } => {
-            let mut user_settings = UserSettings::load(model.as_deref(), config.as_deref()).await?;
+        Commands::Chat {
+            input,
+            images,
+            resume,
+        } => {
+            let mut user_settings = UserSettings::load(model.as_deref(), config.as_deref())
+                .await
+                .inspect_err(|_| status::report("error"))?;
             if let Some(style) = args.output_style {
                 user_settings.output_style = style;
             }
@@ -101,10 +111,14 @@ async fn main() -> Result<()> {
             }
             match input {
                 Some(input) => {
-                    oneshot(input, images.unwrap_or_default(), user_settings).await?;
+                    oneshot(input, images.unwrap_or_default(), user_settings)
+                        .await
+                        .inspect_err(|_| status::report("error"))?;
                 }
                 None => {
-                    chat_loop(user_settings).await?;
+                    chat_loop(user_settings, resume, model, config, args.output_style)
+                        .await
+                        .inspect_err(|_| status::report("error"))?;
                 }
             }
         }
@@ -158,7 +172,12 @@ fn build_system_prompt() -> String {
     system_prompt
 }
 
-async fn build_session(user_settings: &UserSettings) -> Result<(AgentSession, AgentSubscription)> {
+async fn build_session(
+    user_settings: &UserSettings,
+    session_id: SessionId,
+    persist: bool,
+    resume: bool,
+) -> Result<(AgentSession, AgentSubscription)> {
     let workspace = std::env::current_dir().context("failed to determine current directory")?;
 
     let skills = SkillSet::discover(&workspace);
@@ -170,11 +189,12 @@ async fn build_session(user_settings: &UserSettings) -> Result<(AgentSession, Ag
         policy_engine.register(Arc::new(skill_tool));
     }
 
-    let session_id = SessionId::new();
     let session_dir = default_config_dir()?
         .join("sessions")
         .join(session_id.to_string());
-    tokio::fs::create_dir_all(&session_dir).await?;
+    if !resume {
+        tokio::fs::create_dir_all(&session_dir).await?;
+    }
 
     let offload_config: OffloadConfig = user_settings.base.hook_config("output_offload");
 
@@ -187,21 +207,22 @@ async fn build_session(user_settings: &UserSettings) -> Result<(AgentSession, Ag
         offload_config,
     ))));
 
-    let mut session = AgentSession::build_with_id(
-        session_id,
-        "test".to_string(),
-        "test".to_string(),
-        AgentConfig {
-            model: user_settings.base.model.clone(),
-            options: user_settings.base.options.clone(),
-            policy_engine: Arc::new(policy_engine),
-            policy_context: PolicyContext {},
-            hooks: Arc::new(hooks),
-            workspace,
-            session_dir,
-        },
-    )
-    .await;
+    let config = AgentConfig {
+        model: user_settings.base.model.clone(),
+        options: user_settings.base.options.clone(),
+        policy_engine: Arc::new(policy_engine),
+        policy_context: PolicyContext {},
+        hooks: Arc::new(hooks),
+        workspace,
+        session_dir,
+    };
+    let mut session = if persist || resume {
+        AgentSession::open(session_id, "test".into(), "test".into(), config, resume)
+            .await
+            .with_context(|| format!("opening session {session_id}"))?
+    } else {
+        AgentSession::build_with_id(session_id, "test".into(), "test".into(), config).await
+    };
 
     let subscription = session.subscribe(None).await?;
     session.set_system_prompt(build_system_prompt()).await?;
@@ -373,12 +394,15 @@ async fn run_turn(
     subscription: &mut AgentSubscription,
     output_style: OutputStyle,
 ) -> Result<()> {
+    status::report("working");
+    let mut outcome = "done";
     let mut cancel_requested = false;
     let mut renderer = CliRenderer::new(output_style);
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
                 if cancel_requested {
+                    status::report("idle");
                     eprintln!("force quit");
                     std::process::exit(130);
                 }
@@ -390,12 +414,14 @@ async fn run_turn(
                 let Some(event) = maybe_event else {
                     anyhow::bail!("event stream closed unexpectedly");
                 };
+                status::observe(&event, &mut outcome);
                 renderer.render(&event);
                 if matches!(
                     event.as_durable().map(|stored| &stored.event),
                     Some(AgentEvent::AgentTurnEnded { .. })
                 ) {
                     println!();
+                    status::report(if cancel_requested { "idle" } else { outcome });
                     return Ok(());
                 }
             }
@@ -404,7 +430,8 @@ async fn run_turn(
 }
 
 async fn oneshot(input: String, images: Vec<String>, user_settings: UserSettings) -> Result<()> {
-    let (mut session, mut subscription) = build_session(&user_settings).await?;
+    let (mut session, mut subscription) =
+        build_session(&user_settings, SessionId::new(), false, false).await?;
 
     session.submit_input(input, images).await?;
     run_turn(&mut session, &mut subscription, user_settings.output_style).await?;
@@ -413,11 +440,96 @@ async fn oneshot(input: String, images: Vec<String>, user_settings: UserSettings
     Ok(())
 }
 
-async fn chat_loop(user_settings: UserSettings) -> Result<()> {
-    let (mut session, mut subscription) = build_session(&user_settings).await?;
+fn resume_report(
+    id: SessionId,
+    model: Option<String>,
+    config: Option<PathBuf>,
+    style: Option<OutputStyle>,
+) -> Option<String> {
+    let token = osc7577::token_from_env()?;
+    if !(22..=64).contains(&token.len())
+        || !token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return None;
+    }
+    let mut argv = vec![
+        std::env::current_exe()
+            .ok()?
+            .into_os_string()
+            .into_string()
+            .ok()?,
+    ];
+    if let Some(model) = model {
+        argv.push(format!("--model={model}"));
+    }
+    if let Some(path) = config {
+        argv.push(format!("--config={}", path.to_str()?));
+    }
+    if let Some(style) = style {
+        argv.push(format!("--output-style={}", style.as_str()));
+    }
+    argv.extend(["chat".into(), "--resume".into(), id.to_string()]);
+    osc7577::format_report(
+        std::process::id(),
+        chrono::Utc::now().timestamp() as u64,
+        argv,
+        Some(std::env::current_dir().ok()?.to_str()?),
+        &token,
+    )
+    .ok()
+}
 
-    if io::stdin().is_terminal() && io::stdout().is_terminal() {
-        tui::run(&mut session, &mut subscription, &user_settings).await?;
+fn emit_resume(sequence: &str) {
+    let mut out = io::stdout().lock();
+    let _ = out.write_all(sequence.as_bytes());
+    let _ = out.flush();
+}
+
+fn clear_resume() {
+    if let Some(token) = osc7577::token_from_env()
+        && let Ok(sequence) = osc7577::format_clear(
+            std::process::id(),
+            chrono::Utc::now().timestamp() as u64,
+            &token,
+        )
+    {
+        emit_resume(&sequence);
+    }
+}
+
+async fn chat_loop(
+    user_settings: UserSettings,
+    resume: Option<uuid::Uuid>,
+    model: Option<String>,
+    config: Option<PathBuf>,
+    style: Option<OutputStyle>,
+) -> Result<()> {
+    let interactive = io::stdin().is_terminal() && io::stdout().is_terminal();
+    let id = resume.map(SessionId::from).unwrap_or_default();
+    let report = if interactive {
+        resume_report(id, model, config, style)
+    } else {
+        None
+    };
+    let (mut session, mut subscription) =
+        build_session(&user_settings, id, report.is_some(), resume.is_some()).await?;
+
+    if interactive {
+        if let Some(sequence) = &report {
+            emit_resume(sequence);
+        }
+        tui::run(
+            &mut session,
+            &mut subscription,
+            &user_settings,
+            report.is_some(),
+        )
+        .await?;
+        if report.is_some() {
+            clear_resume();
+        }
     } else {
         // Piped input: one message per line, plain output.
         for line in io::stdin().lock().lines() {

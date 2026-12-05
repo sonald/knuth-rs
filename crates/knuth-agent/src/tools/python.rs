@@ -35,6 +35,7 @@ impl AgentTool for PythonTool {
         let code = required_string(&input, "code")?;
 
         let mut command = Command::new("python3");
+        command.env_remove("OSC7577_TOKEN");
         let output = tokio::select! {
             _ = cancel_token.cancelled() => {
                 return Ok(ToolResult {

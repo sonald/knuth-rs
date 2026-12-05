@@ -27,6 +27,7 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::config::UserSettings;
 use crate::output::{OutputStyle, format_tool_finished, format_tool_running};
+use crate::status;
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const MAX_INPUT_ROWS: usize = 10;
@@ -1181,6 +1182,7 @@ pub async fn run(
     session: &mut AgentSession,
     subscription: &mut AgentSubscription,
     settings: &UserSettings,
+    resumable: bool,
 ) -> Result<()> {
     let history_file = crate::config::default_history_file().ok();
     let mut app = App {
@@ -1203,6 +1205,8 @@ pub async fn run(
         .push(&format!("knuth · {} · {cwd}\n", app.model), Color::DarkGrey);
 
     let guard = TermGuard::enter()?;
+    status::report("idle");
+    let mut outcome = "idle";
     let mut events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(80));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1211,26 +1215,42 @@ pub async fn run(
         loop {
             app.draw()?;
             let action = tokio::select! {
-                event = events.next() => match event {
-                    None => Action::Exit,
-                    Some(Err(err)) => return Err(err.into()),
-                    Some(Ok(Event::Key(key))) => app.on_key(key),
-                    Some(Ok(Event::Paste(text))) => {
-                        app.composer.insert_step(&sanitize_input(&text));
-                        Action::None
+                event = events.next() => {
+                    if app.turn.is_none() && outcome != "idle"
+                        && matches!(&event, Some(Ok(Event::Key(key))) if key.kind != KeyEventKind::Release)
+                    {
+                        outcome = "idle";
+                        status::report(outcome);
                     }
-                    // ponytail: on resize we just redraw; terminals that reflow
-                    // the old region may leave a stale copy above it.
-                    Some(Ok(_)) => Action::None,
+                    match event {
+                        None => anyhow::bail!("terminal input stream closed"),
+                        Some(Err(err)) => return Err(err.into()),
+                        Some(Ok(Event::Key(key))) => app.on_key(key),
+                        Some(Ok(Event::Paste(text))) => {
+                            app.composer.insert_step(&sanitize_input(&text));
+                            Action::None
+                        }
+                        // ponytail: on resize we just redraw; terminals that reflow
+                        // the old region may leave a stale copy above it.
+                        Some(Ok(_)) => Action::None,
+                    }
                 },
                 event = subscription.next() => {
                     let Some(event) = event else {
                         anyhow::bail!("event stream closed unexpectedly");
                     };
-                    if app.on_agent_event(&event)
-                        && let Some(next) = app.queued.pop_front()
-                    {
-                        start_turn(&mut app, session, next).await?;
+                    status::observe(&event, &mut outcome);
+                    let cancelled = app.turn.as_ref().is_some_and(|turn| turn.cancel_requested);
+                    if app.on_agent_event(&event) {
+                        if let Some(next) = app.queued.pop_front() {
+                            outcome = "done";
+                            start_turn(&mut app, session, next).await?;
+                        } else {
+                            if cancelled {
+                                outcome = "idle";
+                            }
+                            status::report(outcome);
+                        }
                     }
                     Action::None
                 }
@@ -1245,6 +1265,8 @@ pub async fn run(
                         app.screen.push("force quit\n", Color::Red);
                         let _ = app.screen.finish();
                         restore_terminal(guard.enhanced); // exit() skips Drop
+                        status::report("idle");
+                        if resumable { crate::clear_resume(); }
                         std::process::exit(130);
                     }
                     turn.cancel_requested = true;
@@ -1255,7 +1277,11 @@ pub async fn run(
                     "/exit" | "/quit" => return Ok(()),
                     "/help" => app.screen.push(HELP, Color::DarkGrey),
                     _ if app.turn.is_some() => app.queued.push_back(text),
-                    _ => start_turn(&mut app, session, text).await?,
+                    _ => {
+                        start_turn(&mut app, session, text).await?;
+                        outcome = "done";
+                        status::report("working");
+                    }
                 },
             }
         }
@@ -1263,6 +1289,9 @@ pub async fn run(
     .await;
 
     let _ = app.screen.finish();
+    if result.is_ok() {
+        status::report("clear");
+    }
     drop(guard);
     result
 }

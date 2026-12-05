@@ -33,6 +33,7 @@ impl AgentTool for BashTool {
         let command = required_string(&input, "command")?;
 
         let mut cmd = Command::new("bash");
+        cmd.env_remove("OSC7577_TOKEN");
         let output = tokio::select! {
             _ = cancel_token.cancelled() => return Ok(ToolResult {
                 outcome: ToolOutcome::Cancelled,

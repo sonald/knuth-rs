@@ -1154,7 +1154,26 @@ impl AgentSession {
         description: String,
         config: AgentConfig,
     ) -> Self {
-        let actor = AgentActor::new(id, config);
+        Self::start(AgentActor::new(id, config), name, description).await
+    }
+
+    /// Start a session with on-disk conversation history. Resume never replays tools.
+    pub async fn open(
+        id: SessionId,
+        name: String,
+        description: String,
+        config: AgentConfig,
+        resume: bool,
+    ) -> std::io::Result<Self> {
+        let mut actor = AgentActor::new(id, config);
+        actor
+            .log
+            .open_history(&actor.config.session_dir, &actor.config.workspace, resume)?;
+        Ok(Self::start(actor, name, description).await)
+    }
+
+    async fn start(actor: AgentActor, name: String, description: String) -> Self {
+        let id = actor.id;
         let runtime = spawn_actor(actor, 100).await;
 
         Self {

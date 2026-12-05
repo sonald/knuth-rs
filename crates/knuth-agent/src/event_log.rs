@@ -3,6 +3,9 @@ use knuth_core::{
     AgentEvent, AgentSubscription, EventStore, EventStoreError, LiveEvent, ModelStepEndReason,
     SessionEvent, StoredEvent,
 };
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 use tracing::debug;
@@ -22,6 +25,7 @@ pub struct EventLog {
     store: Box<dyn EventStore>,
     subscriptions: Vec<mpsc::Sender<SessionEvent>>,
     conversation: ConversationState,
+    history: Option<(File, usize)>,
 }
 
 impl EventLog {
@@ -30,10 +34,69 @@ impl EventLog {
             store,
             subscriptions: Vec::new(),
             conversation: ConversationState::default(),
+            history: None,
         }
     }
 
+    /// The first line binds the session to its workspace. Each later line
+    /// contains the model messages from one finished turn.
+    pub(crate) fn open_history(
+        &mut self,
+        dir: &Path,
+        workspace: &Path,
+        resume: bool,
+    ) -> io::Result<()> {
+        let mut options = File::options();
+        options.read(true).write(true).create_new(!resume);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(dir.join("messages.jsonl"))?;
+        file.try_lock()?;
+        if resume {
+            let mut reader = BufReader::new(&file);
+            let mut line = Vec::new();
+            reader.read_until(b'\n', &mut line)?;
+            if !line.ends_with(b"\n") || serde_json::from_slice::<PathBuf>(&line)? != workspace {
+                return Err(io::Error::other("invalid session or different workspace"));
+            }
+            let mut end = line.len() as u64;
+            loop {
+                line.clear();
+                if reader.read_until(b'\n', &mut line)? == 0 {
+                    break;
+                }
+                if !line.ends_with(b"\n") {
+                    // A crash during append can leave an incomplete final turn.
+                    file.set_len(end)?;
+                    file.seek(SeekFrom::Start(end))?;
+                    break;
+                }
+                self.conversation
+                    .messages
+                    .extend(serde_json::from_slice::<Vec<Message>>(&line)?);
+                end += line.len() as u64;
+            }
+        } else {
+            writeln!(file, "{}", serde_json::to_string(workspace)?)?;
+        }
+        self.history = Some((file, self.messages().len()));
+        Ok(())
+    }
+
     pub async fn commit(&mut self, event: AgentEvent) -> Result<StoredEvent, EventStoreError> {
+        if matches!(event, AgentEvent::AgentTurnEnded { .. })
+            && let Some((file, saved)) = &mut self.history
+        {
+            let messages = &self.conversation.messages;
+            let mut line = serde_json::to_vec(&messages[*saved..])?;
+            line.push(b'\n');
+            file.write_all(&line)
+                .map_err(|e| EventStoreError::AppendFailed(e.to_string()))?;
+            *saved = messages.len();
+        }
         let stored = self.store.append(event).await?;
         self.conversation.apply_event(stored.clone());
         self.notify_subscriptions(SessionEvent::Durable(stored.clone()));
@@ -173,6 +236,43 @@ mod tests {
 
     fn mk_log() -> EventLog {
         EventLog::new(Box::new(InMemoryEventStore::new()))
+    }
+
+    #[tokio::test]
+    async fn resume_recovers_finished_turns_and_excludes_concurrent_writers() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::now_v7().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let mut expected = Vec::new();
+        for turn in 0..3 {
+            let mut log = mk_log();
+            log.open_history(&dir, &dir, turn > 0).unwrap();
+            assert_eq!(
+                serde_json::to_value(log.messages()).unwrap(),
+                serde_json::Value::Array(expected.clone())
+            );
+            assert!(mk_log().open_history(&dir, &dir, true).is_err());
+
+            let user = AgentEvent::UserMessageCommitted {
+                message_id: MessageId::new(),
+                content: ai::UserContent::Blocks(vec![UserContentBlock::text(turn.to_string())]),
+                intent: UserMessageIntent::Normal,
+            };
+            log.commit(user.clone()).await.unwrap();
+            log.commit(AgentEvent::AgentTurnEnded {
+                turn_id: knuth_core::ids::TurnId::new(),
+            })
+            .await
+            .unwrap();
+            expected.push(serde_json::to_value(log.messages().last().unwrap()).unwrap());
+            log.commit(user).await.unwrap();
+            log.history.as_mut().unwrap().0.write_all(b"[").unwrap();
+        }
+        assert!(
+            mk_log()
+                .open_history(&dir, Path::new("elsewhere"), true)
+                .is_err()
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
