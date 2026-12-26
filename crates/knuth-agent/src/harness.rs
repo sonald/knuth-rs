@@ -75,6 +75,7 @@ pub enum AgentSessionError {
 
 #[derive(Debug)]
 struct PendingInput {
+    message_id: MessageId,
     content: UserContent,
     intent: UserMessageIntent,
 }
@@ -415,8 +416,11 @@ impl AgentActor {
             }
             UserContent::Blocks(v)
         };
-        self.pending_input_queue
-            .push_back(PendingInput { content, intent });
+        self.pending_input_queue.push_back(PendingInput {
+            message_id: MessageId::new(),
+            content,
+            intent,
+        });
         self.try_dispatch_next_input(ctx).await?;
         Ok(())
     }
@@ -448,7 +452,7 @@ impl AgentActor {
             .await?;
         self.log
             .commit(AgentEvent::UserMessageCommitted {
-                message_id: MessageId::new(),
+                message_id: input.message_id,
                 content: input.content,
                 intent: input.intent,
             })
@@ -2142,6 +2146,49 @@ mod tests {
             "turn ended before every invocation finished"
         );
         session.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn queued_input_keeps_its_message_id_when_committed() {
+        let _guard = faux_lock().await;
+        let mut actor = AgentActor::new(SessionId::new(), test_config(passthrough_engine()));
+        actor.turn = TurnState::PreparingContext {
+            turn_id: TurnId::new(),
+            cancel: CancellationToken::new(),
+        };
+        let mut ctx = crate::actor::test_actor_context();
+        actor
+            .submit_input("queued".into(), vec![], UserMessageIntent::Normal, &mut ctx)
+            .await
+            .unwrap();
+        let queued_id = actor.pending_input_queue.front().unwrap().message_id;
+        assert!(actor.log.messages().is_empty());
+
+        // The next submission triggers FIFO dispatch with a live actor mailbox.
+        actor.turn = TurnState::Idle;
+        set_faux_responses(vec![
+            faux_assistant_message(vec![faux_text("first")]),
+            faux_assistant_message(vec![faux_text("second")]),
+        ]);
+        let mut session = AgentSession::start(actor, "test".into(), String::new()).await;
+        let mut sub = session.subscribe(None).await.unwrap();
+        session.submit_input("next".into(), vec![]).await.unwrap();
+
+        let mut committed = vec![];
+        let mut ended = 0;
+        while ended < 2 {
+            match next_durable_event(&mut sub).await {
+                AgentEvent::UserMessageCommitted { message_id, .. } => committed.push(message_id),
+                AgentEvent::AgentTurnEnded { .. } => ended += 1,
+                _ => {}
+            }
+        }
+        session.close().await.unwrap();
+        clear_faux_responses();
+
+        assert_eq!(committed.len(), 2);
+        assert_eq!(committed[0], queued_id);
+        assert_ne!(committed[0], committed[1]);
     }
 
     #[tokio::test]
