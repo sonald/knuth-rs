@@ -143,7 +143,7 @@ pub enum AgentCommand {
         intent: UserMessageIntent,
         input: String,
         images: Vec<ImageContent>, // save for later use
-        reply: oneshot::Sender<Result<(), AgentSessionError>>,
+        reply: oneshot::Sender<Result<MessageId, AgentSessionError>>,
     },
     Subscribe {
         from_seq: Option<u64>,
@@ -407,7 +407,7 @@ impl AgentActor {
         images: Vec<ImageContent>,
         intent: UserMessageIntent,
         ctx: &mut ActorContext<AgentActorMessage>,
-    ) -> Result<(), AgentSessionError> {
+    ) -> Result<MessageId, AgentSessionError> {
         let content = {
             let mut v = vec![];
             v.push(UserContentBlock::text(input));
@@ -416,13 +416,14 @@ impl AgentActor {
             }
             UserContent::Blocks(v)
         };
+        let message_id = MessageId::new();
         self.pending_input_queue.push_back(PendingInput {
-            message_id: MessageId::new(),
+            message_id,
             content,
             intent,
         });
         self.try_dispatch_next_input(ctx).await?;
-        Ok(())
+        Ok(message_id)
     }
 
     async fn try_dispatch_next_input(
@@ -1221,7 +1222,7 @@ impl AgentSession {
         &mut self,
         input: String,
         images: Vec<String>,
-    ) -> Result<(), AgentSessionError> {
+    ) -> Result<MessageId, AgentSessionError> {
         let images = self.load_images(images).await?;
         self.runtime
             .handle()
@@ -2157,11 +2158,12 @@ mod tests {
             cancel: CancellationToken::new(),
         };
         let mut ctx = crate::actor::test_actor_context();
-        actor
+        let first_id = actor
             .submit_input("queued".into(), vec![], UserMessageIntent::Normal, &mut ctx)
             .await
             .unwrap();
         let queued_id = actor.pending_input_queue.front().unwrap().message_id;
+        assert_eq!(first_id, queued_id);
         assert!(actor.log.messages().is_empty());
 
         // The next submission triggers FIFO dispatch with a live actor mailbox.
@@ -2172,7 +2174,7 @@ mod tests {
         ]);
         let mut session = AgentSession::start(actor, "test".into(), String::new()).await;
         let mut sub = session.subscribe(None).await.unwrap();
-        session.submit_input("next".into(), vec![]).await.unwrap();
+        let second_id = session.submit_input("next".into(), vec![]).await.unwrap();
 
         let mut committed = vec![];
         let mut ended = 0;
@@ -2187,8 +2189,9 @@ mod tests {
         clear_faux_responses();
 
         assert_eq!(committed.len(), 2);
-        assert_eq!(committed[0], queued_id);
-        assert_ne!(committed[0], committed[1]);
+        assert_eq!(committed[0], first_id);
+        assert_eq!(committed[1], second_id);
+        assert_ne!(first_id, second_id);
     }
 
     #[tokio::test]
