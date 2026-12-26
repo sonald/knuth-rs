@@ -85,6 +85,10 @@ pub enum AgentEvent {
         intent: UserMessageIntent,
     },
 
+    PendingInputWithdrawn {
+        message_id: MessageId,
+    },
+
     ErrorOccurred {
         message: String,
         details: Option<serde_json::Value>,
@@ -138,6 +142,7 @@ impl AgentEvent {
             AgentEvent::ModelStepStarted { .. } => "ModelStepStarted",
             AgentEvent::ModelStepEnded { .. } => "ModelStepEnded",
             AgentEvent::UserMessageCommitted { .. } => "UserMessageCommitted",
+            AgentEvent::PendingInputWithdrawn { .. } => "PendingInputWithdrawn",
             AgentEvent::ToolExecutionRequested { .. } => "ToolExecutionRequested",
             AgentEvent::ToolResultReceived { .. } => "ToolResultReceived",
             AgentEvent::ErrorOccurred { .. } => "ErrorOccurred",
@@ -155,6 +160,7 @@ impl AgentEvent {
             AgentEvent::ModelStepStarted { .. } => "model_step.started",
             AgentEvent::ModelStepEnded { .. } => "model_step.ended",
             AgentEvent::UserMessageCommitted { .. } => "user_message.committed",
+            AgentEvent::PendingInputWithdrawn { .. } => "pending_input.withdrawn",
             AgentEvent::ErrorOccurred { .. } => "error.occurred",
             AgentEvent::SystemPromptSet { .. } => "system_prompt.set",
             AgentEvent::ToolExecutionRequested { .. } => "tool.execution_requested",
@@ -213,6 +219,13 @@ impl std::fmt::Display for AgentEvent {
             }
             AgentEvent::UserMessageCommitted { intent, .. } => {
                 write!(f, "UserMessageCommitted(intent={intent:?})",)
+            }
+            AgentEvent::PendingInputWithdrawn { message_id } => {
+                write!(
+                    f,
+                    "PendingInputWithdrawn(message_id={})",
+                    message_id.short()
+                )
             }
             AgentEvent::ToolExecutionRequested {
                 invocation_id,
@@ -321,6 +334,17 @@ mod tests {
                 "tool.execution_observed",
                 "tool.result_received",
             ]
+        );
+    }
+
+    #[test]
+    fn pending_input_withdrawn_records_only_the_message_id() {
+        let message_id = MessageId::new();
+        let event = AgentEvent::PendingInputWithdrawn { message_id };
+        assert_eq!(event.event_type(), "pending_input.withdrawn");
+        assert_eq!(
+            serde_json::to_value(&event).unwrap(),
+            serde_json::json!({"type": "PendingInputWithdrawn", "data": {"message_id": message_id}})
         );
     }
 

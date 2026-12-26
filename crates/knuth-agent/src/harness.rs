@@ -145,6 +145,10 @@ pub enum AgentCommand {
         images: Vec<ImageContent>, // save for later use
         reply: oneshot::Sender<Result<MessageId, AgentSessionError>>,
     },
+    WithdrawPendingInput {
+        message_id: MessageId,
+        reply: oneshot::Sender<Result<bool, AgentSessionError>>,
+    },
     Subscribe {
         from_seq: Option<u64>,
         reply: oneshot::Sender<AgentSubscription>,
@@ -157,6 +161,9 @@ impl std::fmt::Display for AgentCommand {
         match self {
             AgentCommand::SetSystemPrompt(prompt) => write!(f, "SetSystemPrompt({})", prompt),
             AgentCommand::SubmitInput { .. } => write!(f, "SubmitInput"),
+            AgentCommand::WithdrawPendingInput { message_id, .. } => {
+                write!(f, "WithdrawPendingInput(message_id={})", message_id.short())
+            }
             AgentCommand::Subscribe { .. } => write!(f, "Subscribe"),
             AgentCommand::Cancel {} => write!(f, "Cancel"),
         }
@@ -384,6 +391,10 @@ impl AgentActor {
                 let result = self.submit_input(input, images, intent, ctx).await;
                 let _ = reply.send(result);
             }
+            AgentCommand::WithdrawPendingInput { message_id, reply } => {
+                let result = self.withdraw_pending_input(message_id).await;
+                let _ = reply.send(result);
+            }
             AgentCommand::Subscribe { reply, from_seq } => self.subscribe(reply, from_seq).await?,
             AgentCommand::SetSystemPrompt(prompt) => {
                 self.log
@@ -424,6 +435,26 @@ impl AgentActor {
         });
         self.try_dispatch_next_input(ctx).await?;
         Ok(message_id)
+    }
+
+    async fn withdraw_pending_input(
+        &mut self,
+        message_id: MessageId,
+    ) -> Result<bool, AgentSessionError> {
+        let Some(index) = self
+            .pending_input_queue
+            .iter()
+            .position(|input| input.message_id == message_id)
+        else {
+            return Ok(false);
+        };
+
+        // The actor handles one command at a time, so the index stays valid across commit.
+        self.log
+            .commit(AgentEvent::PendingInputWithdrawn { message_id })
+            .await?;
+        self.pending_input_queue.remove(index);
+        Ok(true)
     }
 
     async fn try_dispatch_next_input(
@@ -1233,6 +1264,20 @@ impl AgentSession {
                     input,
                     images,
                 })
+            })
+            .await?
+    }
+
+    /// Returns true only if the input was still queued when the actor handled
+    /// the request and was withdrawn. Never cancels a running turn.
+    pub async fn withdraw_pending_input(
+        &mut self,
+        message_id: MessageId,
+    ) -> Result<bool, AgentSessionError> {
+        self.runtime
+            .handle()
+            .ask(|reply| {
+                AgentActorMessage::Command(AgentCommand::WithdrawPendingInput { message_id, reply })
             })
             .await?
     }
@@ -2192,6 +2237,118 @@ mod tests {
         assert_eq!(committed[0], first_id);
         assert_eq!(committed[1], second_id);
         assert_ne!(first_id, second_id);
+    }
+
+    #[tokio::test]
+    async fn withdraw_pending_input_preserves_running_turn_and_fifo() {
+        #[derive(Default)]
+        struct ContextGate {
+            id: HookId,
+            resume: tokio::sync::Notify,
+            history_sizes: Mutex<Vec<usize>>,
+        }
+
+        #[async_trait]
+        impl crate::hooks::ContextHook for ContextGate {
+            fn id(&self) -> HookId {
+                self.id
+            }
+
+            async fn transform(
+                &self,
+                _ctx: &HookContext,
+                view: &ContextView<'_>,
+            ) -> Result<ContextPatch, HookError> {
+                let size = view.snapshot.messages.len();
+                self.history_sizes.lock().unwrap().push(size);
+                if size == 1 {
+                    self.resume.notified().await;
+                }
+                Ok(ContextPatch::default())
+            }
+        }
+
+        let _guard = faux_lock().await;
+        clear_faux_responses();
+        let gate = Arc::new(ContextGate::default());
+        let mut hooks = HookRegistry::new();
+        hooks.register(Hook::Context(gate.clone()));
+        let config = test_config_with_hooks(passthrough_engine(), hooks);
+        let mut session = AgentSession::build("test".into(), String::new(), config).await;
+        let mut sub = session.subscribe(None).await.unwrap();
+
+        // The first turn stays in PreparingContext while the other inputs queue.
+        let active = session.submit_input("active".into(), vec![]).await.unwrap();
+        let first = session.submit_input("first".into(), vec![]).await.unwrap();
+        let middle = session.submit_input("middle".into(), vec![]).await.unwrap();
+        let last = session.submit_input("last".into(), vec![]).await.unwrap();
+        assert!(session.withdraw_pending_input(middle).await.unwrap());
+        for id in [middle, active, MessageId::new()] {
+            assert!(!session.withdraw_pending_input(id).await.unwrap());
+        }
+        gate.resume.notify_one();
+
+        let mut withdrawn = vec![];
+        let mut committed = vec![];
+        let mut ended = 0;
+        while ended < 3 {
+            match next_durable_event(&mut sub).await {
+                AgentEvent::PendingInputWithdrawn { message_id } => withdrawn.push(message_id),
+                AgentEvent::UserMessageCommitted { message_id, .. } => committed.push(message_id),
+                AgentEvent::ModelStepEnded { reason, .. } => {
+                    assert_eq!(reason, ModelStepEndReason::Success)
+                }
+                AgentEvent::AgentTurnEnded { .. } => ended += 1,
+                _ => {}
+            }
+        }
+        assert!(!session.withdraw_pending_input(last).await.unwrap());
+        session.close().await.unwrap();
+        assert!(matches!(
+            next_durable_event(&mut sub).await,
+            AgentEvent::SessionEnded { .. }
+        ));
+
+        assert_eq!(withdrawn, [middle]);
+        assert_eq!(committed, [active, first, last]);
+        // Each completed exchange adds one user message and one assistant reply.
+        assert_eq!(*gate.history_sizes.lock().unwrap(), [1, 3, 5]);
+    }
+
+    #[tokio::test]
+    async fn withdraw_pending_input_keeps_input_on_append_failure() {
+        use knuth_core::{EventStore, StoredEvent};
+
+        #[derive(Debug)]
+        struct FailingStore;
+
+        #[async_trait]
+        impl EventStore for FailingStore {
+            async fn append(&self, _: AgentEvent) -> Result<StoredEvent, EventStoreError> {
+                Err(EventStoreError::AppendFailed("test".into()))
+            }
+
+            async fn range(&self, _: u64, _: usize) -> Result<Vec<StoredEvent>, EventStoreError> {
+                unreachable!()
+            }
+        }
+
+        let mut actor = AgentActor::new(SessionId::new(), test_config(passthrough_engine()));
+        actor.log = EventLog::new(Box::new(FailingStore));
+        let message_id = MessageId::new();
+        actor.pending_input_queue.push_back(PendingInput {
+            message_id,
+            content: UserContent::Text("queued".into()),
+            intent: UserMessageIntent::Normal,
+        });
+
+        assert!(matches!(
+            actor.withdraw_pending_input(message_id).await,
+            Err(AgentSessionError::StoreError(
+                EventStoreError::AppendFailed(_)
+            ))
+        ));
+        assert_eq!(actor.pending_input_queue[0].message_id, message_id);
     }
 
     #[tokio::test]
