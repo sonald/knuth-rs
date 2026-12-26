@@ -433,6 +433,14 @@ impl AgentActor {
             return Ok(());
         };
 
+        self.start_turn_from_input(input, ctx).await
+    }
+
+    async fn start_turn_from_input(
+        &mut self,
+        input: PendingInput,
+        ctx: &mut ActorContext<AgentActorMessage>,
+    ) -> Result<(), AgentSessionError> {
         let turn_id = TurnId::new();
 
         self.log
