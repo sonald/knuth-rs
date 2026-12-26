@@ -388,8 +388,12 @@ impl AgentActor {
                 images,
                 reply,
             } => {
-                let result = self.submit_input(input, images, intent, ctx).await;
+                let result = self.accept_input(input, images, intent).await;
+                let accepted = result.is_ok();
                 let _ = reply.send(result);
+                if accepted {
+                    self.try_dispatch_next_input(ctx).await?;
+                }
             }
             AgentCommand::WithdrawPendingInput { message_id, reply } => {
                 let result = self.withdraw_pending_input(message_id).await;
@@ -412,12 +416,11 @@ impl AgentActor {
         Ok(())
     }
 
-    async fn submit_input(
+    async fn accept_input(
         &mut self,
         input: String,
         images: Vec<ImageContent>,
         intent: UserMessageIntent,
-        ctx: &mut ActorContext<AgentActorMessage>,
     ) -> Result<MessageId, AgentSessionError> {
         let content = {
             let mut v = vec![];
@@ -440,7 +443,6 @@ impl AgentActor {
             content,
             intent,
         });
-        self.try_dispatch_next_input(ctx).await?;
         Ok(message_id)
     }
 
@@ -1256,8 +1258,8 @@ impl AgentSession {
         Ok(image_contents)
     }
 
-    /// Success means the input was recorded in the session event store.
-    /// Dispatch can still fail after acceptance, so an error is not safe to retry blindly.
+    /// Acknowledges the input after recording and enqueueing it, before dispatch.
+    /// The returned ID does not guarantee that a turn will start or complete.
     pub async fn submit_input(
         &mut self,
         input: String,
@@ -2207,14 +2209,9 @@ mod tests {
     async fn queued_input_keeps_its_message_id_when_committed() {
         let _guard = faux_lock().await;
         let mut actor = AgentActor::new(SessionId::new(), test_config(passthrough_engine()));
-        actor.turn = TurnState::PreparingContext {
-            turn_id: TurnId::new(),
-            cancel: CancellationToken::new(),
-        };
-        let mut ctx = crate::actor::test_actor_context();
         let mut events = actor.log.subscribe(SUBSCRIPTION_BUFFER);
         let first_id = actor
-            .submit_input("queued".into(), vec![], UserMessageIntent::Normal, &mut ctx)
+            .accept_input("queued".into(), vec![], UserMessageIntent::Normal)
             .await
             .unwrap();
         let queued_id = actor.pending_input_queue.front().unwrap().message_id;
@@ -2228,7 +2225,6 @@ mod tests {
         assert!(actor.log.messages().is_empty());
 
         // The next submission triggers FIFO dispatch with a live actor mailbox.
-        actor.turn = TurnState::Idle;
         set_faux_responses(vec![
             faux_assistant_message(vec![faux_text("first")]),
             faux_assistant_message(vec![faux_text("second")]),
@@ -2338,6 +2334,43 @@ mod tests {
         assert_eq!(committed, [active, first, last]);
         // Each completed exchange adds one user message and one assistant reply.
         assert_eq!(*gate.history_sizes.lock().unwrap(), [1, 3, 5]);
+    }
+
+    #[tokio::test]
+    async fn dispatch_failure_preserves_acceptance_reply() {
+        let mut actor = AgentActor::new(SessionId::new(), test_config(passthrough_engine()));
+        let mut events = actor.log.subscribe(SUBSCRIPTION_BUFFER);
+        let (reply, result) = oneshot::channel();
+        let command = AgentCommand::SubmitInput {
+            intent: UserMessageIntent::Normal,
+            input: "accepted".into(),
+            images: vec![],
+            reply,
+        };
+        // A detached mailbox makes prepare_context fail after the input was accepted.
+        let mut ctx = crate::actor::test_actor_context();
+        let flow = actor
+            .handle(AgentActorMessage::Command(command), &mut ctx)
+            .await;
+
+        let id = result.await.unwrap().unwrap();
+        assert!(matches!(
+            next_durable_event(&mut events).await,
+            AgentEvent::MessageAccepted { message_id, .. } if message_id == id
+        ));
+        assert!(flow.is_break());
+        assert!(matches!(
+            next_durable_event(&mut events).await,
+            AgentEvent::AgentTurnStarted { .. }
+        ));
+        assert!(matches!(
+            next_durable_event(&mut events).await,
+            AgentEvent::UserMessageCommitted { message_id, .. } if message_id == id
+        ));
+        assert!(matches!(
+            next_durable_event(&mut events).await,
+            AgentEvent::ErrorOccurred { message, .. } if message.contains("actor mailbox is gone")
+        ));
     }
 
     fn failing_event_log() -> EventLog {
