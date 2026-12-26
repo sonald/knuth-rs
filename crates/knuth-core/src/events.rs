@@ -79,6 +79,13 @@ pub enum AgentEvent {
         assistant_message: Option<AssistantMessage>,
     },
 
+    /// Accepted by the actor, but not yet part of the conversation.
+    MessageAccepted {
+        message_id: MessageId,
+        content: UserContent,
+        intent: UserMessageIntent,
+    },
+
     UserMessageCommitted {
         message_id: MessageId, // for idempotency
         content: UserContent,
@@ -141,6 +148,7 @@ impl AgentEvent {
             AgentEvent::AgentTurnEnded { .. } => "AgentTurnEnded",
             AgentEvent::ModelStepStarted { .. } => "ModelStepStarted",
             AgentEvent::ModelStepEnded { .. } => "ModelStepEnded",
+            AgentEvent::MessageAccepted { .. } => "MessageAccepted",
             AgentEvent::UserMessageCommitted { .. } => "UserMessageCommitted",
             AgentEvent::PendingInputWithdrawn { .. } => "PendingInputWithdrawn",
             AgentEvent::ToolExecutionRequested { .. } => "ToolExecutionRequested",
@@ -159,6 +167,7 @@ impl AgentEvent {
             AgentEvent::AgentTurnEnded { .. } => "turn.ended",
             AgentEvent::ModelStepStarted { .. } => "model_step.started",
             AgentEvent::ModelStepEnded { .. } => "model_step.ended",
+            AgentEvent::MessageAccepted { .. } => "message.accepted",
             AgentEvent::UserMessageCommitted { .. } => "user_message.committed",
             AgentEvent::PendingInputWithdrawn { .. } => "pending_input.withdrawn",
             AgentEvent::ErrorOccurred { .. } => "error.occurred",
@@ -216,6 +225,9 @@ impl std::fmt::Display for AgentEvent {
                     "ModelStepEnded(step_id={}, reason={reason:?})",
                     step_id.short()
                 )
+            }
+            AgentEvent::MessageAccepted { message_id, .. } => {
+                write!(f, "MessageAccepted(message_id={})", message_id.short())
             }
             AgentEvent::UserMessageCommitted { intent, .. } => {
                 write!(f, "UserMessageCommitted(intent={intent:?})",)

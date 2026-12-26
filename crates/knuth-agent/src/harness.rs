@@ -428,6 +428,13 @@ impl AgentActor {
             UserContent::Blocks(v)
         };
         let message_id = MessageId::new();
+        self.log
+            .commit(AgentEvent::MessageAccepted {
+                message_id,
+                content: content.clone(),
+                intent,
+            })
+            .await?;
         self.pending_input_queue.push_back(PendingInput {
             message_id,
             content,
@@ -1249,6 +1256,8 @@ impl AgentSession {
         Ok(image_contents)
     }
 
+    /// Success means the input was recorded in the session event store.
+    /// Dispatch can still fail after acceptance, so an error is not safe to retry blindly.
     pub async fn submit_input(
         &mut self,
         input: String,
@@ -2203,12 +2212,19 @@ mod tests {
             cancel: CancellationToken::new(),
         };
         let mut ctx = crate::actor::test_actor_context();
+        let mut events = actor.log.subscribe(SUBSCRIPTION_BUFFER);
         let first_id = actor
             .submit_input("queued".into(), vec![], UserMessageIntent::Normal, &mut ctx)
             .await
             .unwrap();
         let queued_id = actor.pending_input_queue.front().unwrap().message_id;
         assert_eq!(first_id, queued_id);
+        assert!(matches!(
+            next_durable_event(&mut events).await,
+            AgentEvent::MessageAccepted {
+                message_id, content, intent: UserMessageIntent::Normal,
+            } if message_id == first_id && content.to_string() == "queued"
+        ));
         assert!(actor.log.messages().is_empty());
 
         // The next submission triggers FIFO dispatch with a live actor mailbox.
@@ -2288,13 +2304,21 @@ mod tests {
         }
         gate.resume.notify_one();
 
+        let mut accepted = vec![];
         let mut withdrawn = vec![];
         let mut committed = vec![];
         let mut ended = 0;
         while ended < 3 {
             match next_durable_event(&mut sub).await {
-                AgentEvent::PendingInputWithdrawn { message_id } => withdrawn.push(message_id),
-                AgentEvent::UserMessageCommitted { message_id, .. } => committed.push(message_id),
+                AgentEvent::MessageAccepted { message_id, .. } => accepted.push(message_id),
+                AgentEvent::PendingInputWithdrawn { message_id } => {
+                    assert!(accepted.contains(&message_id));
+                    withdrawn.push(message_id);
+                }
+                AgentEvent::UserMessageCommitted { message_id, .. } => {
+                    assert!(accepted.contains(&message_id));
+                    committed.push(message_id);
+                }
                 AgentEvent::ModelStepEnded { reason, .. } => {
                     assert_eq!(reason, ModelStepEndReason::Success)
                 }
@@ -2309,14 +2333,14 @@ mod tests {
             AgentEvent::SessionEnded { .. }
         ));
 
+        assert_eq!(accepted, [active, first, middle, last]);
         assert_eq!(withdrawn, [middle]);
         assert_eq!(committed, [active, first, last]);
         // Each completed exchange adds one user message and one assistant reply.
         assert_eq!(*gate.history_sizes.lock().unwrap(), [1, 3, 5]);
     }
 
-    #[tokio::test]
-    async fn withdraw_pending_input_keeps_input_on_append_failure() {
+    fn failing_event_log() -> EventLog {
         use knuth_core::{EventStore, StoredEvent};
 
         #[derive(Debug)]
@@ -2333,8 +2357,41 @@ mod tests {
             }
         }
 
+        EventLog::new(Box::new(FailingStore))
+    }
+
+    #[tokio::test]
+    async fn failed_acceptance_does_not_acknowledge_or_enqueue_input() {
         let mut actor = AgentActor::new(SessionId::new(), test_config(passthrough_engine()));
-        actor.log = EventLog::new(Box::new(FailingStore));
+        actor.log = failing_event_log();
+        actor.turn = TurnState::PreparingContext {
+            turn_id: TurnId::new(),
+            cancel: CancellationToken::new(),
+        };
+        let (reply, result) = oneshot::channel();
+        let command = AgentCommand::SubmitInput {
+            intent: UserMessageIntent::Normal,
+            input: "rejected".into(),
+            images: vec![],
+            reply,
+        };
+        let mut ctx = crate::actor::test_actor_context();
+        actor.handle_command(command, &mut ctx).await.unwrap();
+
+        assert!(matches!(
+            result.await.unwrap(),
+            Err(AgentSessionError::StoreError(
+                EventStoreError::AppendFailed(_)
+            ))
+        ));
+        assert!(actor.pending_input_queue.is_empty());
+        assert!(actor.log.messages().is_empty());
+    }
+
+    #[tokio::test]
+    async fn withdraw_pending_input_keeps_input_on_append_failure() {
+        let mut actor = AgentActor::new(SessionId::new(), test_config(passthrough_engine()));
+        actor.log = failing_event_log();
         let message_id = MessageId::new();
         actor.pending_input_queue.push_back(PendingInput {
             message_id,
