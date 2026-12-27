@@ -1,12 +1,13 @@
 use async_trait::async_trait;
 use chrono::Utc;
 use knuth_core::{ToolOutcome, ids::*};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::ToolResult;
+use crate::event_log::{DispatchFailure, PendingInput};
 use crate::hooks::{
     AfterToolUseData, BeforeToolUseData, ContextEditData, ContextPatch, ContextView, HookContext,
     HookError, HookRegistry, ToolCallDecision,
@@ -71,13 +72,6 @@ pub enum AgentSessionError {
 
     #[error("Hook error: {0}")]
     HookError(#[from] HookError),
-}
-
-#[derive(Debug)]
-struct PendingInput {
-    message_id: MessageId,
-    content: UserContent,
-    intent: UserMessageIntent,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -214,7 +208,6 @@ pub(crate) struct AgentActor {
     generation: Generation,
 
     turn: TurnState,
-    pending_input_queue: VecDeque<PendingInput>,
 }
 
 #[async_trait]
@@ -222,6 +215,11 @@ impl Actor for AgentActor {
     type Message = AgentActorMessage;
 
     async fn on_start(&mut self, ctx: &mut ActorContext<Self::Message>) {
+        if let Err(error) = self.log.recover().await {
+            debug!("Failed to recover agent state: {error}");
+            ctx.shutdown.cancel();
+            return;
+        }
         match self
             .log
             .commit(AgentEvent::SessionStarted {
@@ -342,7 +340,6 @@ impl AgentActor {
             log: EventLog::new(Box::new(InMemoryEventStore::new())),
             generation: Generation::new(),
             turn: TurnState::Idle,
-            pending_input_queue: VecDeque::new(),
         }
     }
 
@@ -434,15 +431,10 @@ impl AgentActor {
         self.log
             .commit(AgentEvent::MessageAccepted {
                 message_id,
-                content: content.clone(),
+                content,
                 intent,
             })
             .await?;
-        self.pending_input_queue.push_back(PendingInput {
-            message_id,
-            content,
-            intent,
-        });
         Ok(message_id)
     }
 
@@ -450,19 +442,18 @@ impl AgentActor {
         &mut self,
         message_id: MessageId,
     ) -> Result<bool, AgentSessionError> {
-        let Some(index) = self
-            .pending_input_queue
+        if !self
+            .log
+            .pending_inputs()
             .iter()
-            .position(|input| input.message_id == message_id)
-        else {
+            .any(|input| input.message_id == message_id)
+        {
             return Ok(false);
-        };
+        }
 
-        // The actor handles one command at a time, so the index stays valid across commit.
         self.log
             .commit(AgentEvent::PendingInputWithdrawn { message_id })
             .await?;
-        self.pending_input_queue.remove(index);
         Ok(true)
     }
 
@@ -471,7 +462,8 @@ impl AgentActor {
         ctx: &mut ActorContext<AgentActorMessage>,
     ) -> Result<(), AgentSessionError> {
         while matches!(self.turn, TurnState::Idle) {
-            let Some(input) = self.pending_input_queue.pop_front() else {
+            // Only a committed event can remove this input from the projection.
+            let Some(input) = self.log.pending_inputs().front().cloned() else {
                 break;
             };
             self.start_turn_from_input(input, ctx).await?;
@@ -510,9 +502,10 @@ impl AgentActor {
             self.log
                 .commit(AgentEvent::ErrorOccurred {
                     message: error.to_string(),
-                    details: Some(
-                        serde_json::json!({ "message_id": message_id, "turn_id": turn_id }),
-                    ),
+                    details: Some(serde_json::json!(DispatchFailure {
+                        message_id,
+                        turn_id
+                    })),
                 })
                 .await?;
             self.close_turn_without_dispatch(turn_id).await?;
@@ -2231,6 +2224,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn startup_rebuilds_only_pending_inputs_in_acceptance_order() {
+        let mut actor = AgentActor::new(SessionId::new(), test_config(passthrough_engine()));
+        let image = ImageContent {
+            data: "YQ==".into(),
+            mime_type: "image/png".into(),
+        };
+        let first = actor
+            .accept_input("first".into(), vec![image], UserMessageIntent::Steer)
+            .await
+            .unwrap();
+        let committed = actor
+            .accept_input("done".into(), vec![], UserMessageIntent::Normal)
+            .await
+            .unwrap();
+        let withdrawn = actor
+            .accept_input("withdraw".into(), vec![], UserMessageIntent::Normal)
+            .await
+            .unwrap();
+        let failed = actor
+            .accept_input("failed".into(), vec![], UserMessageIntent::Normal)
+            .await
+            .unwrap();
+        let last = actor
+            .accept_input("last".into(), vec![], UserMessageIntent::Followup)
+            .await
+            .unwrap();
+        let original = serde_json::to_value(&actor.log.pending_inputs()[0].content).unwrap();
+
+        actor.withdraw_pending_input(withdrawn).await.unwrap();
+        for event in [
+            AgentEvent::UserMessageCommitted {
+                message_id: committed,
+                content: UserContent::Text("done".into()),
+                intent: UserMessageIntent::Normal,
+            },
+            AgentEvent::ErrorOccurred {
+                message: "dispatch failed".into(),
+                details: Some(serde_json::json!({"message_id": failed, "turn_id": TurnId::new()})),
+            },
+            AgentEvent::ErrorOccurred {
+                message: "unrelated".into(),
+                details: Some(serde_json::json!({"message_id": first})),
+            },
+            AgentEvent::ErrorOccurred {
+                message: "tool failure".into(),
+                details: Some(serde_json::json!({
+                    "message_id": last, "turn_id": TurnId::new(), "phase": "after_tool_use"
+                })),
+            },
+            AgentEvent::MessageAccepted {
+                message_id: first,
+                content: UserContent::Text("duplicate".into()),
+                intent: UserMessageIntent::Normal,
+            },
+        ] {
+            actor.log.commit(event).await.unwrap();
+        }
+        assert_eq!(actor.log.pending_inputs().len(), 2, "live projection");
+        let live_messages = serde_json::to_value(actor.log.messages()).unwrap();
+        let live_ids: Vec<_> = actor
+            .log
+            .pending_inputs()
+            .iter()
+            .map(|p| p.message_id)
+            .collect();
+        assert_eq!(live_ids, [first, last]);
+        let mut ctx = crate::actor::test_actor_context();
+        actor.on_start(&mut ctx).await;
+
+        let queue = actor.log.pending_inputs();
+        assert_eq!(queue.len(), 2);
+        assert_eq!(queue[0].message_id, first);
+        assert_eq!(queue[1].message_id, last);
+        assert!(matches!(queue[0].intent, UserMessageIntent::Steer));
+        assert!(matches!(queue[1].intent, UserMessageIntent::Followup));
+        assert_eq!(serde_json::to_value(&queue[0].content).unwrap(), original);
+        assert_eq!(
+            serde_json::to_value(actor.log.messages()).unwrap(),
+            live_messages
+        );
+        assert_eq!(actor.log.messages().len(), 1);
+        assert!(matches!(actor.turn, TurnState::Idle));
+    }
+
+    #[tokio::test]
     async fn queued_input_keeps_its_message_id_when_committed() {
         let _guard = faux_lock().await;
         let mut actor = AgentActor::new(SessionId::new(), test_config(passthrough_engine()));
@@ -2239,7 +2317,7 @@ mod tests {
             .accept_input("queued".into(), vec![], UserMessageIntent::Normal)
             .await
             .unwrap();
-        let queued_id = actor.pending_input_queue.front().unwrap().message_id;
+        let queued_id = actor.log.pending_inputs().front().unwrap().message_id;
         assert_eq!(first_id, queued_id);
         assert!(matches!(
             next_durable_event(&mut events).await,
@@ -2416,8 +2494,8 @@ mod tests {
         let mut ctx = crate::actor::test_actor_context();
         actor.try_dispatch_next_input(&mut ctx).await.unwrap();
 
-        assert_eq!(actor.pending_input_queue.len(), 1);
-        assert_eq!(actor.pending_input_queue[0].message_id, next);
+        assert_eq!(actor.log.pending_inputs().len(), 1);
+        assert_eq!(actor.log.pending_inputs()[0].message_id, next);
     }
 
     #[tokio::test]
@@ -2492,30 +2570,47 @@ mod tests {
         session.close().await.unwrap();
     }
 
-    fn failing_event_log() -> EventLog {
+    fn failing_event_log(reject: fn(&AgentEvent) -> bool) -> EventLog {
         use knuth_core::{EventStore, StoredEvent};
 
         #[derive(Debug)]
-        struct FailingStore;
+        struct FailingStore(InMemoryEventStore, fn(&AgentEvent) -> bool);
 
         #[async_trait]
         impl EventStore for FailingStore {
-            async fn append(&self, _: AgentEvent) -> Result<StoredEvent, EventStoreError> {
-                Err(EventStoreError::AppendFailed("test".into()))
+            async fn append(&self, event: AgentEvent) -> Result<StoredEvent, EventStoreError> {
+                if (self.1)(&event) {
+                    return Err(EventStoreError::AppendFailed("test".into()));
+                }
+                self.0.append(event).await
             }
 
             async fn range(&self, _: u64, _: usize) -> Result<Vec<StoredEvent>, EventStoreError> {
-                unreachable!()
+                Err(EventStoreError::RangeFailed("test".into()))
             }
         }
 
-        EventLog::new(Box::new(FailingStore))
+        EventLog::new(Box::new(FailingStore(InMemoryEventStore::new(), reject)))
+    }
+
+    #[tokio::test]
+    async fn startup_read_failure_preserves_the_queue_and_stops_startup() {
+        let mut actor = AgentActor::new(SessionId::new(), test_config(passthrough_engine()));
+        actor.log = failing_event_log(|_| false);
+        let id = actor
+            .accept_input("queued".into(), vec![], UserMessageIntent::Normal)
+            .await
+            .unwrap();
+        let mut ctx = crate::actor::test_actor_context();
+        actor.on_start(&mut ctx).await;
+        assert!(ctx.shutdown.is_cancelled());
+        assert_eq!(actor.log.pending_inputs()[0].message_id, id);
     }
 
     #[tokio::test]
     async fn failed_acceptance_does_not_acknowledge_or_enqueue_input() {
         let mut actor = AgentActor::new(SessionId::new(), test_config(passthrough_engine()));
-        actor.log = failing_event_log();
+        actor.log = failing_event_log(|_| true);
         actor.turn = TurnState::PreparingContext {
             turn_id: TurnId::new(),
             cancel: CancellationToken::new(),
@@ -2536,20 +2631,19 @@ mod tests {
                 EventStoreError::AppendFailed(_)
             ))
         ));
-        assert!(actor.pending_input_queue.is_empty());
+        assert!(actor.log.pending_inputs().is_empty());
         assert!(actor.log.messages().is_empty());
     }
 
     #[tokio::test]
     async fn withdraw_pending_input_keeps_input_on_append_failure() {
         let mut actor = AgentActor::new(SessionId::new(), test_config(passthrough_engine()));
-        actor.log = failing_event_log();
-        let message_id = MessageId::new();
-        actor.pending_input_queue.push_back(PendingInput {
-            message_id,
-            content: UserContent::Text("queued".into()),
-            intent: UserMessageIntent::Normal,
-        });
+        actor.log =
+            failing_event_log(|event| matches!(event, AgentEvent::PendingInputWithdrawn { .. }));
+        let message_id = actor
+            .accept_input("queued".into(), vec![], UserMessageIntent::Normal)
+            .await
+            .unwrap();
 
         assert!(matches!(
             actor.withdraw_pending_input(message_id).await,
@@ -2557,7 +2651,7 @@ mod tests {
                 EventStoreError::AppendFailed(_)
             ))
         ));
-        assert_eq!(actor.pending_input_queue[0].message_id, message_id);
+        assert_eq!(actor.log.pending_inputs()[0].message_id, message_id);
     }
 
     #[tokio::test]

@@ -246,7 +246,7 @@ impl EventStore for InMemoryEventStore {
         from_seq: u64,
         limit: usize,
     ) -> Result<Vec<StoredEvent>, EventStoreError> {
-        let events = self.events.lock().await.clone();
+        let events = self.events.lock().await;
         Ok(events
             .iter()
             .skip(from_seq as usize)

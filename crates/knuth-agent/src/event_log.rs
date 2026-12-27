@@ -1,8 +1,11 @@
 use ai::{Message, ToolResultMessage, ToolResultRole, UserContentBlock, UserMessage, UserRole};
 use knuth_core::{
     AgentEvent, AgentSubscription, EventStore, EventStoreError, LiveEvent, ModelStepEndReason,
-    SessionEvent, StoredEvent,
+    SessionEvent, StoredEvent, UserMessageIntent,
+    ids::{MessageId, TurnId},
 };
+use serde::Deserialize;
+use std::collections::{HashSet, VecDeque};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -13,9 +16,8 @@ use tracing::debug;
 /// Append-only session log.
 ///
 /// Owns the three things that must stay in sync on every durable event:
-/// storage (`EventStore`), the conversation projection used to assemble model
-/// context, and fan-out to subscribers. `commit` is the only write path, so the
-/// three views cannot drift apart.
+/// storage (`EventStore`), projected agent state, and fan-out to subscribers.
+/// Only `commit` appends events. Recovery rebuilds state without publishing.
 ///
 /// Live events take the separate, weaker [`EventLog::publish_live`] path: they
 /// reach subscribers only, so they can never influence storage or the
@@ -24,8 +26,16 @@ use tracing::debug;
 pub struct EventLog {
     store: Box<dyn EventStore>,
     subscriptions: Vec<mpsc::Sender<SessionEvent>>,
-    conversation: ConversationState,
-    history: Option<(File, usize)>,
+    state: AgentState,
+    history: Option<History>,
+}
+
+// messages.jsonl contains finished conversations from before this in-memory stream.
+#[derive(Debug)]
+struct History {
+    file: File,
+    prefix_len: usize,
+    saved: usize,
 }
 
 impl EventLog {
@@ -33,7 +43,7 @@ impl EventLog {
         Self {
             store,
             subscriptions: Vec::new(),
-            conversation: ConversationState::default(),
+            state: AgentState::default(),
             history: None,
         }
     }
@@ -74,7 +84,8 @@ impl EventLog {
                     file.seek(SeekFrom::Start(end))?;
                     break;
                 }
-                self.conversation
+                self.state
+                    .conversation
                     .messages
                     .extend(serde_json::from_slice::<Vec<Message>>(&line)?);
                 end += line.len() as u64;
@@ -82,15 +93,47 @@ impl EventLog {
         } else {
             writeln!(file, "{}", serde_json::to_string(workspace)?)?;
         }
-        self.history = Some((file, self.messages().len()));
+        let prefix_len = self.messages().len();
+        self.history = Some(History {
+            file,
+            prefix_len,
+            saved: prefix_len,
+        });
+        Ok(())
+    }
+
+    /// Replay once into a fresh projection. A read failure leaves the live state intact.
+    pub(crate) async fn recover(&mut self) -> Result<(), EventStoreError> {
+        const PAGE_SIZE: usize = 128;
+        let mut state = AgentState::default();
+        if let Some(history) = &self.history {
+            state.conversation.messages = self.messages()[..history.prefix_len].to_vec();
+        }
+        let mut from = 0;
+        loop {
+            let page = self.store.range(from, PAGE_SIZE).await?;
+            if page.is_empty() {
+                break;
+            }
+            for stored in page {
+                if stored.stream_seq < from {
+                    return Err(EventStoreError::RangeFailed("out-of-order event".into()));
+                }
+                from = stored.stream_seq.checked_add(1).ok_or_else(|| {
+                    EventStoreError::RangeFailed("event sequence overflow".into())
+                })?;
+                state.apply_event(&stored);
+            }
+        }
+        self.state = state;
         Ok(())
     }
 
     pub async fn commit(&mut self, event: AgentEvent) -> Result<StoredEvent, EventStoreError> {
         if matches!(event, AgentEvent::AgentTurnEnded { .. })
-            && let Some((file, saved)) = &mut self.history
+            && let Some(History { file, saved, .. }) = &mut self.history
         {
-            let messages = &self.conversation.messages;
+            let messages = &self.state.conversation.messages;
             let mut line = serde_json::to_vec(&messages[*saved..])?;
             line.push(b'\n');
             file.write_all(&line)
@@ -98,7 +141,7 @@ impl EventLog {
             *saved = messages.len();
         }
         let stored = self.store.append(event).await?;
-        self.conversation.apply_event(stored.clone());
+        self.state.apply_event(&stored);
         self.notify_subscriptions(SessionEvent::Durable(stored.clone()));
         Ok(stored)
     }
@@ -115,15 +158,19 @@ impl EventLog {
     }
 
     pub fn system_prompt(&self) -> &str {
-        &self.conversation.system_prompt
+        &self.state.conversation.system_prompt
     }
 
     pub fn messages(&self) -> &[Message] {
-        &self.conversation.messages
+        &self.state.conversation.messages
     }
 
     pub(crate) fn conversation(&self) -> &ConversationState {
-        &self.conversation
+        &self.state.conversation
+    }
+
+    pub(crate) fn pending_inputs(&self) -> &VecDeque<PendingInput> {
+        &self.state.pending.queue
     }
 
     fn notify_subscriptions(&mut self, event: SessionEvent) {
@@ -142,6 +189,78 @@ impl EventLog {
     }
 }
 
+/// All state derived from the session stream. No I/O or runtime handles.
+#[derive(Debug, Default)]
+struct AgentState {
+    conversation: ConversationState,
+    pending: PendingInputs,
+}
+
+impl AgentState {
+    fn apply_event(&mut self, stored: &StoredEvent) {
+        self.conversation.apply_event(stored);
+        self.pending.apply_event(&stored.event);
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PendingInput {
+    pub(crate) message_id: MessageId,
+    pub(crate) content: ai::UserContent,
+    pub(crate) intent: UserMessageIntent,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DispatchFailure {
+    pub(crate) message_id: MessageId,
+    pub(crate) turn_id: TurnId,
+}
+
+#[derive(Debug, Default)]
+struct PendingInputs {
+    queue: VecDeque<PendingInput>,
+    // A duplicate acceptance must not resurrect an input that has left the queue.
+    seen: HashSet<MessageId>,
+}
+
+impl PendingInputs {
+    fn apply_event(&mut self, event: &AgentEvent) {
+        let id = match event {
+            AgentEvent::MessageAccepted {
+                message_id,
+                content,
+                intent,
+            } => {
+                if self.seen.insert(*message_id) {
+                    self.queue.push_back(PendingInput {
+                        message_id: *message_id,
+                        content: content.clone(),
+                        intent: *intent,
+                    });
+                }
+                return;
+            }
+            AgentEvent::UserMessageCommitted { message_id, .. }
+            | AgentEvent::PendingInputWithdrawn { message_id } => *message_id,
+            AgentEvent::ErrorOccurred {
+                details: Some(details),
+                ..
+            } => {
+                let Ok(failure) = DispatchFailure::deserialize(details) else {
+                    return;
+                };
+                failure.message_id
+            }
+            _ => return,
+        };
+        self.seen.insert(id);
+        if let Some(index) = self.queue.iter().position(|input| input.message_id == id) {
+            self.queue.remove(index);
+        }
+    }
+}
+
 /// Conversation projection rebuilt by replaying events; the messages sent to
 /// the model on the next step are exactly what this projection contains.
 #[derive(Debug, Default)]
@@ -155,8 +274,8 @@ impl ConversationState {
         self.messages.push(message);
     }
 
-    fn apply_event(&mut self, event: StoredEvent) {
-        match event.event {
+    fn apply_event(&mut self, event: &StoredEvent) {
+        match &event.event {
             AgentEvent::ModelStepEnded {
                 reason:
                     ModelStepEndReason::Success
@@ -165,12 +284,12 @@ impl ConversationState {
                 assistant_message: Some(assistant_message),
                 ..
             } => {
-                self.add_message(Message::Assistant(assistant_message));
+                self.add_message(Message::Assistant(assistant_message.clone()));
             }
             AgentEvent::UserMessageCommitted { content, .. } => {
                 self.add_message(Message::User(UserMessage {
                     role: UserRole::User,
-                    content,
+                    content: content.clone(),
                     timestamp: event.timestamp.timestamp_millis(),
                 }));
             }
@@ -188,14 +307,14 @@ impl ConversationState {
                 let result_text = if is_error {
                     format!("Tool call failed with details: \n{}", content)
                 } else {
-                    content
+                    content.clone()
                 };
 
                 let content = vec![UserContentBlock::text(result_text)];
                 self.add_message(Message::ToolResult(ToolResultMessage {
                     role: ToolResultRole::ToolResult,
-                    tool_call_id,
-                    tool_name,
+                    tool_call_id: tool_call_id.clone(),
+                    tool_name: tool_name.clone(),
                     content,
                     details: None,
                     is_error,
@@ -203,7 +322,7 @@ impl ConversationState {
                 }));
             }
             AgentEvent::SystemPromptSet { prompt } => {
-                self.system_prompt = prompt;
+                self.system_prompt.clone_from(prompt);
             }
             _ => {}
         }
@@ -230,8 +349,8 @@ mod tests {
     use super::*;
     use futures::StreamExt;
     use knuth_core::{
-        InMemoryEventStore, ToolOutcome, UserMessageIntent,
-        ids::{MessageId, StepId, ToolInvocationId},
+        InMemoryEventStore, ToolOutcome,
+        ids::{StepId, ToolInvocationId},
     };
 
     fn mk_log() -> EventLog {
@@ -246,6 +365,7 @@ mod tests {
         for turn in 0..3 {
             let mut log = mk_log();
             log.open_history(&dir, &dir, turn > 0).unwrap();
+            log.recover().await.unwrap();
             assert_eq!(
                 serde_json::to_value(log.messages()).unwrap(),
                 serde_json::Value::Array(expected.clone())
@@ -264,8 +384,16 @@ mod tests {
             .await
             .unwrap();
             expected.push(serde_json::to_value(log.messages().last().unwrap()).unwrap());
+            let path = dir.join("messages.jsonl");
+            let before = std::fs::read(&path).unwrap();
+            log.recover().await.unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            assert_eq!(
+                serde_json::to_value(log.messages()).unwrap(),
+                serde_json::Value::Array(expected.clone())
+            );
             log.commit(user).await.unwrap();
-            log.history.as_mut().unwrap().0.write_all(b"[").unwrap();
+            log.history.as_mut().unwrap().file.write_all(b"[").unwrap();
         }
         assert!(
             mk_log()
@@ -273,6 +401,117 @@ mod tests {
                 .is_err()
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[derive(Debug, Default)]
+    struct PagedStore {
+        inner: InMemoryEventStore,
+        reads: std::sync::Arc<std::sync::Mutex<Vec<u64>>>,
+        fail_second_page: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl EventStore for PagedStore {
+        async fn append(&self, event: AgentEvent) -> Result<StoredEvent, EventStoreError> {
+            self.inner.append(event).await
+        }
+
+        async fn range(
+            &self,
+            from: u64,
+            limit: usize,
+        ) -> Result<Vec<StoredEvent>, EventStoreError> {
+            self.reads.lock().unwrap().push(from);
+            if self.fail_second_page && from > 0 {
+                return Err(EventStoreError::RangeFailed("second page".into()));
+            }
+            // A store may return fewer records than requested.
+            self.inner.range(from, limit.min(2)).await
+        }
+    }
+
+    #[tokio::test]
+    async fn recovery_projects_every_page_once_without_publishing_or_appending() {
+        use futures::FutureExt;
+
+        let store = PagedStore::default();
+        let reads = store.reads.clone();
+        let mut log = EventLog::new(Box::new(store));
+        let done = MessageId::new();
+        let pending = MessageId::new();
+        let accept = |message_id| AgentEvent::MessageAccepted {
+            message_id,
+            content: ai::UserContent::Text("input".into()),
+            intent: UserMessageIntent::Normal,
+        };
+        for event in [
+            AgentEvent::SystemPromptSet {
+                prompt: "brief".into(),
+            },
+            accept(done),
+            accept(pending),
+            AgentEvent::UserMessageCommitted {
+                message_id: done,
+                content: ai::UserContent::Text("input".into()),
+                intent: UserMessageIntent::Normal,
+            },
+            accept(done),
+        ] {
+            log.commit(event).await.unwrap();
+        }
+
+        let live = std::mem::take(&mut log.state);
+        assert_eq!(live.pending.queue.len(), 1);
+        assert_eq!(live.pending.queue[0].message_id, pending);
+        let mut sub = log.subscribe(4);
+        for _ in 0..2 {
+            log.recover().await.unwrap();
+            assert_eq!(*reads.lock().unwrap(), [0, 2, 4, 5]);
+            reads.lock().unwrap().clear();
+            assert_eq!(log.system_prompt(), "brief");
+            assert_eq!(
+                serde_json::to_value(log.messages()).unwrap(),
+                serde_json::to_value(&live.conversation.messages).unwrap()
+            );
+            assert_eq!(log.pending_inputs().len(), 1);
+            assert_eq!(log.pending_inputs()[0].message_id, pending);
+            assert_eq!(log.state.pending.seen, live.pending.seen);
+            assert!(sub.next().now_or_never().is_none());
+        }
+        let next = log.commit(accept(done)).await.unwrap();
+        assert_eq!(next.stream_seq, 5);
+        assert_eq!(log.pending_inputs().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn recovery_failure_on_later_page_keeps_the_entire_live_state() {
+        let mut log = EventLog::new(Box::new(PagedStore {
+            fail_second_page: true,
+            ..Default::default()
+        }));
+        let id = MessageId::new();
+        for event in [
+            AgentEvent::SystemPromptSet {
+                prompt: "early".into(),
+            },
+            AgentEvent::MessageAccepted {
+                message_id: id,
+                content: ai::UserContent::Text("queued".into()),
+                intent: UserMessageIntent::Normal,
+            },
+            AgentEvent::PendingInputWithdrawn { message_id: id },
+            AgentEvent::SystemPromptSet {
+                prompt: "latest".into(),
+            },
+        ] {
+            log.commit(event).await.unwrap();
+        }
+        assert!(matches!(
+            log.recover().await,
+            Err(EventStoreError::RangeFailed(_))
+        ));
+        assert!(log.pending_inputs().is_empty());
+        assert_eq!(log.system_prompt(), "latest");
     }
 
     #[tokio::test]
