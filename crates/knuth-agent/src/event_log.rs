@@ -211,11 +211,12 @@ pub struct PendingInput {
     pub accepted_at: chrono::DateTime<chrono::Utc>,
 }
 
+/// Typed details of an input dispatch error in `AgentEvent::ErrorOccurred`.
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct DispatchFailure {
-    pub(crate) message_ids: Vec<MessageId>,
-    pub(crate) turn_id: TurnId,
+pub struct DispatchFailure {
+    pub message_ids: Vec<MessageId>,
+    pub turn_id: TurnId,
 }
 
 #[derive(Debug, Default)]

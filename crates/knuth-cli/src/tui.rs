@@ -2,7 +2,6 @@
 //! printed normally (so it lands in the terminal's native scrollback), and a
 //! live region (status, input box, footer) is redrawn at the bottom.
 
-use std::collections::VecDeque;
 use std::io::{self, Stdout, Write};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -20,8 +19,10 @@ use crossterm::{
     terminal::{self, BeginSynchronizedUpdate, Clear, ClearType, EndSynchronizedUpdate},
 };
 use futures::StreamExt;
-use knuth_agent::harness::AgentSession;
+use knuth_agent::{DispatchFailure, harness::AgentSession};
+use knuth_core::ids::{MessageId, TurnId};
 use knuth_core::{AgentEvent, AgentSubscription, LiveEvent, SessionEvent};
+use serde::Deserialize;
 use serde_json::{Map, Value};
 use unicode_width::UnicodeWidthChar;
 
@@ -886,7 +887,13 @@ struct ToolRow {
     arguments: Map<String, Value>,
 }
 
+struct QueuedInput {
+    id: MessageId,
+    text: String,
+}
+
 struct Turn {
+    id: TurnId,
     started: Instant,
     thinking: Option<String>,
     tools: Vec<ToolRow>,
@@ -906,7 +913,8 @@ struct App {
     composer: Composer,
     history_file: Option<PathBuf>,
     turn: Option<Turn>,
-    queued: VecDeque<String>,
+    // Display only. The actor owns dispatch and determines the turn boundaries.
+    queued: Vec<QueuedInput>,
     exit_armed: bool,
     screen: Screen,
 }
@@ -974,26 +982,57 @@ impl App {
         self.screen.push(&echo, Color::DarkGrey);
     }
 
-    /// Returns true when the agent turn ended.
-    fn on_agent_event(&mut self, event: &SessionEvent) -> bool {
+    fn busy(&self) -> bool {
+        self.turn.is_some() || !self.queued.is_empty()
+    }
+
+    fn on_agent_event(&mut self, event: &SessionEvent) {
         match event {
             SessionEvent::Live(event) => self.on_live(event),
             SessionEvent::Durable(stored) => match &stored.event {
-                AgentEvent::ErrorOccurred { message, .. } => {
+                AgentEvent::AgentTurnStarted {
+                    turn_id,
+                    trigger_message_ids,
+                    ..
+                } => {
+                    // Echo each original submission exactly once, in acceptance order.
+                    for input in std::mem::take(&mut self.queued) {
+                        if trigger_message_ids.contains(&input.id) {
+                            self.echo_user(&input.text);
+                        } else {
+                            self.queued.push(input);
+                        }
+                    }
+                    self.turn = Some(Turn {
+                        id: *turn_id,
+                        started: Instant::now(),
+                        thinking: None,
+                        tools: Vec::new(),
+                        cancel_requested: false,
+                    });
+                }
+                AgentEvent::PendingInputWithdrawn { message_id } => {
+                    self.queued.retain(|input| input.id != *message_id);
+                }
+                AgentEvent::ErrorOccurred { message, details } => {
+                    if let Some(details) = details
+                        && let Ok(failure) = DispatchFailure::deserialize(details)
+                    {
+                        self.queued
+                            .retain(|input| !failure.message_ids.contains(&input.id));
+                    }
                     self.screen.push(&format!("{message}\n"), Color::Red);
                 }
-                AgentEvent::AgentTurnEnded { .. } => {
-                    if let Some(turn) = self.turn.take()
+                AgentEvent::AgentTurnEnded { turn_id } => {
+                    if let Some(turn) = self.turn.take_if(|turn| turn.id == *turn_id)
                         && turn.cancel_requested
                     {
                         self.screen.push("(interrupted)\n", Color::DarkGrey);
                     }
-                    return true;
                 }
                 _ => {}
             },
         }
-        false
     }
 
     fn on_live(&mut self, event: &LiveEvent) {
@@ -1103,7 +1142,7 @@ impl App {
             }
         }
         for queued in &self.queued {
-            let first = queued.lines().next().unwrap_or_default();
+            let first = queued.text.lines().next().unwrap_or_default();
             lines.push(vec![
                 fit(&format!("↳ queued: {first}"), width.saturating_sub(1)).dark_grey(),
             ]);
@@ -1166,18 +1205,6 @@ impl App {
     }
 }
 
-async fn start_turn(app: &mut App, session: &mut AgentSession, text: String) -> Result<()> {
-    app.echo_user(&text);
-    session.submit_input(text, vec![]).await?;
-    app.turn = Some(Turn {
-        started: Instant::now(),
-        thinking: None,
-        tools: Vec::new(),
-        cancel_requested: false,
-    });
-    Ok(())
-}
-
 pub async fn run(
     session: &mut AgentSession,
     subscription: &mut AgentSubscription,
@@ -1194,7 +1221,7 @@ pub async fn run(
         },
         history_file,
         turn: None,
-        queued: VecDeque::new(),
+        queued: Vec::new(),
         exit_armed: false,
         screen: Screen::new(),
     };
@@ -1213,10 +1240,15 @@ pub async fn run(
 
     let result: Result<()> = async {
         loop {
-            app.draw()?;
+            // An accepted input can precede its start (or dispatch failure).
+            // Avoid an idle flash or targeting Ctrl+C without a known turn ID.
+            let awaiting_start = app.turn.is_none() && !app.queued.is_empty();
+            if !awaiting_start {
+                app.draw()?;
+            }
             let action = tokio::select! {
-                event = events.next() => {
-                    if app.turn.is_none() && outcome != "idle"
+                event = events.next(), if !awaiting_start => {
+                    if !app.busy() && outcome != "idle"
                         && matches!(&event, Some(Ok(Event::Key(key))) if key.kind != KeyEventKind::Release)
                     {
                         outcome = "idle";
@@ -1240,17 +1272,14 @@ pub async fn run(
                         anyhow::bail!("event stream closed unexpectedly");
                     };
                     status::observe(&event, &mut outcome);
+                    let was_busy = app.busy();
                     let cancelled = app.turn.as_ref().is_some_and(|turn| turn.cancel_requested);
-                    if app.on_agent_event(&event) {
-                        if let Some(next) = app.queued.pop_front() {
-                            outcome = "done";
-                            start_turn(&mut app, session, next).await?;
-                        } else {
-                            if cancelled {
-                                outcome = "idle";
-                            }
-                            status::report(outcome);
+                    app.on_agent_event(&event);
+                    if was_busy && !app.busy() {
+                        if cancelled {
+                            outcome = "idle";
                         }
+                        status::report(outcome);
                     }
                     Action::None
                 }
@@ -1269,18 +1298,22 @@ pub async fn run(
                         if resumable { crate::clear_resume(); }
                         std::process::exit(130);
                     }
-                    turn.cancel_requested = true;
-                    app.queued.clear();
-                    session.cancel_current_turn().await?;
+                    let ids = app.queued.iter().map(|input| input.id).collect();
+                    match session.interrupt(turn.id, ids).await {
+                        Ok(matched) => turn.cancel_requested = matched,
+                        Err(err) => app.screen.push(&format!("Interrupt failed: {err}\n"), Color::Red),
+                    }
                 }
                 Action::Submit(text) => match text.trim() {
                     "/exit" | "/quit" => return Ok(()),
                     "/help" => app.screen.push(HELP, Color::DarkGrey),
-                    _ if app.turn.is_some() => app.queued.push_back(text),
                     _ => {
-                        start_turn(&mut app, session, text).await?;
-                        outcome = "done";
-                        status::report("working");
+                        let id = session.submit_input(text.clone(), vec![]).await?;
+                        if !app.busy() {
+                            outcome = "done";
+                            status::report("working");
+                        }
+                        app.queued.push(QueuedInput { id, text });
                     }
                 },
             }
@@ -1299,6 +1332,87 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn queued_app(ids: &[MessageId]) -> App {
+        App {
+            style: OutputStyle::default(),
+            model: "test".into(),
+            composer: Composer::default(),
+            history_file: None,
+            turn: None,
+            queued: ids
+                .iter()
+                .enumerate()
+                .map(|(n, &id)| QueuedInput {
+                    id,
+                    text: format!("M{}", n + 1),
+                })
+                .collect(),
+            exit_armed: false,
+            screen: Screen::new(),
+        }
+    }
+
+    fn durable(event: AgentEvent) -> SessionEvent {
+        SessionEvent::Durable(knuth_core::StoredEvent::new(event, 0, None).unwrap())
+    }
+
+    #[test]
+    fn queued_previews_follow_trigger_ids_and_matching_turn_end() {
+        let [first, second, third, later] = [(); 4].map(|_| MessageId::new());
+        let mut app = queued_app(&[first, second, third, later]);
+        let turn_id = TurnId::new();
+        app.on_agent_event(&durable(AgentEvent::PendingInputWithdrawn {
+            message_id: second,
+        }));
+        app.on_agent_event(&durable(AgentEvent::AgentTurnStarted {
+            turn_id,
+            trigger_message_ids: vec![first, third],
+            content: serde_json::from_value(serde_json::json!("transformed")).unwrap(),
+        }));
+        assert_eq!(app.queued.len(), 1);
+        assert_eq!(app.queued[0].id, later);
+        let echoes: Vec<_> = app
+            .screen
+            .committed
+            .iter()
+            .filter_map(|(text, _)| text.strip_prefix("› "))
+            .collect();
+        assert_eq!(echoes, ["M1", "M3"]);
+        app.on_agent_event(&durable(AgentEvent::AgentTurnEnded {
+            turn_id: TurnId::new(),
+        }));
+        assert_eq!(app.turn.as_ref().unwrap().id, turn_id);
+        app.on_agent_event(&durable(AgentEvent::AgentTurnEnded { turn_id }));
+        assert!(app.turn.is_none());
+        assert_eq!(app.queued[0].id, later);
+        assert!(app.busy());
+    }
+
+    #[test]
+    fn queued_previews_ignore_unrelated_errors_and_remove_failed_batch() {
+        let ids = [(); 3].map(|_| MessageId::new());
+        let mut app = queued_app(&ids);
+        let error = |details| {
+            durable(AgentEvent::ErrorOccurred {
+                message: "error".into(),
+                details: Some(details),
+            })
+        };
+        app.on_agent_event(&error(
+            serde_json::json!({"message_ids": ids, "turn_id": TurnId::new(), "phase":"tool"}),
+        ));
+        assert_eq!(app.queued.len(), 3);
+        app.on_agent_event(&error(
+            serde_json::json!({"message_ids": &ids[..2], "turn_id": TurnId::new()}),
+        ));
+        assert_eq!(app.queued.len(), 1);
+        assert_eq!(app.queued[0].id, ids[2]);
+        app.on_agent_event(&durable(AgentEvent::PendingInputWithdrawn {
+            message_id: ids[2],
+        }));
+        assert!(!app.busy());
+    }
 
     fn composer(text: &str) -> Composer {
         let mut c = Composer::default();

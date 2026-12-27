@@ -147,6 +147,11 @@ pub enum AgentCommand {
         from_seq: Option<u64>,
         reply: oneshot::Sender<AgentSubscription>,
     },
+    Interrupt {
+        turn_id: TurnId,
+        pending_ids: Vec<MessageId>,
+        reply: oneshot::Sender<Result<bool, AgentSessionError>>,
+    },
     Cancel {},
 }
 
@@ -159,6 +164,7 @@ impl std::fmt::Display for AgentCommand {
                 write!(f, "WithdrawPendingInput(message_id={})", message_id.short())
             }
             AgentCommand::Subscribe { .. } => write!(f, "Subscribe"),
+            AgentCommand::Interrupt { turn_id, .. } => write!(f, "Interrupt({turn_id})"),
             AgentCommand::Cancel {} => write!(f, "Cancel"),
         }
     }
@@ -190,6 +196,27 @@ enum TurnState {
         cancel: CancellationToken,
         hints: Vec<UserContent>,
     },
+}
+
+impl TurnState {
+    fn id(&self) -> Option<TurnId> {
+        match self {
+            Self::Idle => None,
+            Self::PreparingContext { turn_id, .. }
+            | Self::Streaming { turn_id, .. }
+            | Self::RunningTools { turn_id, .. } => Some(*turn_id),
+        }
+    }
+
+    async fn cancel(&self) {
+        match self {
+            Self::Idle => {}
+            Self::PreparingContext { cancel, .. } | Self::RunningTools { cancel, .. } => {
+                cancel.cancel()
+            }
+            Self::Streaming { step, .. } => step.cancel().await,
+        }
+    }
 }
 
 /// Internal actor for the agent session.
@@ -402,12 +429,14 @@ impl AgentActor {
                     .commit(AgentEvent::SystemPromptSet { prompt })
                     .await?;
             }
-            AgentCommand::Cancel {} => match &self.turn {
-                TurnState::Idle => {}
-                TurnState::PreparingContext { cancel, .. } => cancel.cancel(),
-                TurnState::Streaming { step, .. } => step.cancel().await,
-                TurnState::RunningTools { cancel, .. } => cancel.cancel(),
-            },
+            AgentCommand::Interrupt {
+                turn_id,
+                pending_ids,
+                reply,
+            } => {
+                let _ = reply.send(self.interrupt(turn_id, pending_ids).await);
+            }
+            AgentCommand::Cancel {} => self.turn.cancel().await,
         }
 
         Ok(())
@@ -454,6 +483,24 @@ impl AgentActor {
         self.log
             .commit(AgentEvent::PendingInputWithdrawn { message_id })
             .await?;
+        Ok(true)
+    }
+
+    async fn interrupt(
+        &mut self,
+        turn_id: TurnId,
+        pending_ids: Vec<MessageId>,
+    ) -> Result<bool, AgentSessionError> {
+        // One mailbox command: a step completion cannot dispatch between withdrawals.
+        // A failed write leaves the remaining inputs visible and the turn untouched.
+        for id in pending_ids {
+            self.withdraw_pending_input(id).await?;
+        }
+        // The observed turn may already have ended and dispatched its successor.
+        if self.turn.id() != Some(turn_id) {
+            return Ok(false);
+        }
+        self.turn.cancel().await;
         Ok(true)
     }
 
@@ -1337,6 +1384,26 @@ impl AgentSession {
     pub async fn close(self) -> Result<(), AgentSessionError> {
         self.runtime.shutdown().await;
         Ok(())
+    }
+
+    /// Withdraw the specified still-pending inputs, then request cancellation
+    /// only if the observed turn is still active. Returns whether it matched.
+    /// Successful withdrawals are recorded individually, even if a later one fails.
+    pub async fn interrupt(
+        &mut self,
+        turn_id: TurnId,
+        pending_ids: Vec<MessageId>,
+    ) -> Result<bool, AgentSessionError> {
+        self.runtime
+            .handle()
+            .ask(|reply| {
+                AgentActorMessage::Command(AgentCommand::Interrupt {
+                    turn_id,
+                    pending_ids,
+                    reply,
+                })
+            })
+            .await?
     }
 
     pub async fn cancel_current_turn(&mut self) -> Result<(), AgentSessionError> {
@@ -2426,6 +2493,139 @@ mod tests {
         assert_eq!(committed[0], first_id);
         assert_eq!(committed[1], second_id);
         assert_ne!(first_id, second_id);
+    }
+
+    #[tokio::test]
+    async fn interrupt_after_natural_end_does_not_cancel_the_successor() {
+        #[derive(Default)]
+        struct Gate(HookId, tokio::sync::Notify);
+
+        #[async_trait]
+        impl crate::hooks::ContextHook for Gate {
+            fn id(&self) -> HookId {
+                self.0
+            }
+
+            async fn transform(
+                &self,
+                _: &HookContext,
+                _: &crate::hooks::ContextView<'_>,
+            ) -> Result<ContextPatch, HookError> {
+                self.1.notified().await;
+                Ok(ContextPatch::default())
+            }
+        }
+
+        let _guard = faux_lock().await;
+        clear_faux_responses();
+        let gate = Arc::new(Gate::default());
+        let mut hooks = HookRegistry::new();
+        hooks.register(Hook::Context(gate.clone()));
+        hooks.set_input_policy(Arc::new(crate::hooks::SingleInput));
+        let config = test_config_with_hooks(passthrough_engine(), hooks);
+        let mut session = AgentSession::build("test".into(), String::new(), config).await;
+        let mut events = session.subscribe(None).await.unwrap();
+        session.submit_input("active".into(), vec![]).await.unwrap();
+        let old = loop {
+            if let AgentEvent::AgentTurnStarted { turn_id, .. } =
+                next_durable_event(&mut events).await
+            {
+                break turn_id;
+            }
+        };
+        let first = session.submit_input("first".into(), vec![]).await.unwrap();
+        let second = session.submit_input("second".into(), vec![]).await.unwrap();
+
+        // The UI captured (old, [first, second]), but the actor wins the race.
+        gate.1.notify_one();
+        let successor = loop {
+            if let AgentEvent::AgentTurnStarted {
+                turn_id,
+                trigger_message_ids,
+                ..
+            } = next_durable_event(&mut events).await
+            {
+                assert_eq!(trigger_message_ids, [first]);
+                break turn_id;
+            }
+        };
+        let later = session.submit_input("later".into(), vec![]).await.unwrap();
+        assert!(!session.interrupt(old, vec![first, second]).await.unwrap());
+        assert!(session.withdraw_pending_input(later).await.unwrap());
+        gate.1.notify_one();
+
+        let mut withdrawn = Vec::new();
+        let mut completed = false;
+        loop {
+            match next_durable_event(&mut events).await {
+                AgentEvent::PendingInputWithdrawn { message_id } => withdrawn.push(message_id),
+                AgentEvent::ModelStepEnded { reason, .. } => {
+                    assert_eq!(reason, ModelStepEndReason::Success);
+                    completed = true;
+                }
+                AgentEvent::AgentTurnEnded { turn_id } => {
+                    assert_eq!(turn_id, successor);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(completed);
+        assert_eq!(withdrawn, [second, later]);
+        session.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn interrupt_withdraws_only_the_snapshot_before_cancelling() {
+        let mut actor = AgentActor::new(SessionId::new(), test_config(passthrough_engine()));
+        let turn_id = TurnId::new();
+        let cancel = CancellationToken::new();
+        actor.turn = TurnState::PreparingContext {
+            turn_id,
+            cancel: cancel.clone(),
+        };
+        let first = actor
+            .accept_input("first".into(), vec![], UserMessageIntent::Normal)
+            .await
+            .unwrap();
+        let later = actor
+            .accept_input("later".into(), vec![], UserMessageIntent::Normal)
+            .await
+            .unwrap();
+        assert!(
+            actor
+                .interrupt(turn_id, vec![first, first, MessageId::new()])
+                .await
+                .unwrap()
+        );
+        assert!(cancel.is_cancelled());
+        actor.log.recover().await.unwrap();
+        assert_eq!(actor.log.pending_inputs().len(), 1);
+        assert_eq!(actor.log.pending_inputs()[0].message_id, later);
+        assert!(actor.log.messages().is_empty());
+    }
+
+    #[tokio::test]
+    async fn interrupt_reports_failed_withdrawal_without_cancelling() {
+        let mut actor = AgentActor::new(SessionId::new(), test_config(passthrough_engine()));
+        actor.log =
+            failing_event_log(|event| matches!(event, AgentEvent::PendingInputWithdrawn { .. }));
+        let turn_id = TurnId::new();
+        let cancel = CancellationToken::new();
+        actor.turn = TurnState::PreparingContext {
+            turn_id,
+            cancel: cancel.clone(),
+        };
+        let id = actor
+            .accept_input("queued".into(), vec![], UserMessageIntent::Normal)
+            .await
+            .unwrap();
+        assert!(matches!(
+            actor.interrupt(turn_id, vec![id]).await,
+            Err(AgentSessionError::StoreError(_))
+        ));
+        assert!(!cancel.is_cancelled());
+        assert_eq!(actor.log.pending_inputs()[0].message_id, id);
     }
 
     #[tokio::test]
