@@ -63,6 +63,10 @@ pub enum AgentEvent {
     // only one agent turn can be active at a time
     AgentTurnStarted {
         turn_id: TurnId,
+        /// Accepted inputs consumed by this turn, in queue order.
+        trigger_message_ids: Vec<MessageId>,
+        /// The single user message produced by the input policy.
+        content: UserContent,
     },
 
     AgentTurnEnded {
@@ -208,7 +212,7 @@ impl std::fmt::Display for AgentEvent {
             AgentEvent::SessionEnded { reason } => {
                 write!(f, "SessionEnded(reason={reason:?})")
             }
-            AgentEvent::AgentTurnStarted { turn_id } => {
+            AgentEvent::AgentTurnStarted { turn_id, .. } => {
                 write!(f, "AgentTurnStarted(turn_id={})", turn_id.short())
             }
             AgentEvent::AgentTurnEnded { turn_id } => {

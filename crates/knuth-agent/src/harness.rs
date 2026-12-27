@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::ToolResult;
-use crate::event_log::{DispatchFailure, PendingInput};
+use crate::event_log::DispatchFailure;
 use crate::hooks::{
     AfterToolUseData, BeforeToolUseData, ContextEditData, ContextPatch, ContextView, HookContext,
     HookError, HookRegistry, ToolCallDecision,
@@ -462,11 +462,11 @@ impl AgentActor {
         ctx: &mut ActorContext<AgentActorMessage>,
     ) -> Result<(), AgentSessionError> {
         while matches!(self.turn, TurnState::Idle) {
-            // Only a committed event can remove this input from the projection.
-            let Some(input) = self.log.pending_inputs().front().cloned() else {
+            let Some((ids, content)) = self.config.hooks.prepare_input(self.log.pending_inputs())
+            else {
                 break;
             };
-            self.start_turn_from_input(input, ctx).await?;
+            self.start_turn_from_input(ids, content, ctx).await?;
             // A lost mailbox would make every remaining input fail in prepare_context.
             if ctx.upgrade().is_none() {
                 break;
@@ -477,38 +477,38 @@ impl AgentActor {
 
     async fn start_turn_from_input(
         &mut self,
-        input: PendingInput,
+        message_ids: Vec<MessageId>,
+        content: UserContent,
         ctx: &mut ActorContext<AgentActorMessage>,
     ) -> Result<(), AgentSessionError> {
         let turn_id = TurnId::new();
-
-        self.log
-            .commit(AgentEvent::AgentTurnStarted { turn_id })
-            .await?;
-        let message_id = input.message_id;
-        let result = async {
-            self.log
-                .commit(AgentEvent::UserMessageCommitted {
-                    message_id,
-                    content: input.content,
-                    intent: input.intent,
-                })
-                .await?;
-            self.continue_step(turn_id, ctx).await
-        }
-        .await;
-
+        // A single event consumes the batch and adds its effective message to history.
+        let start = self
+            .log
+            .commit(AgentEvent::AgentTurnStarted {
+                turn_id,
+                trigger_message_ids: message_ids.clone(),
+                content,
+            })
+            .await;
+        let started = start.is_ok();
+        let result = match start {
+            Ok(_) => self.continue_step(turn_id, ctx).await,
+            Err(error) => Err(error.into()),
+        };
         if let Err(error) = result {
             self.log
                 .commit(AgentEvent::ErrorOccurred {
                     message: error.to_string(),
                     details: Some(serde_json::json!(DispatchFailure {
-                        message_id,
+                        message_ids,
                         turn_id
                     })),
                 })
                 .await?;
-            self.close_turn_without_dispatch(turn_id).await?;
+            if started {
+                self.close_turn_without_dispatch(turn_id).await?;
+            }
         }
         Ok(())
     }
@@ -2010,7 +2010,7 @@ mod tests {
         let turn_ended = loop {
             match next_session_event(&mut sub).await {
                 SessionEvent::Durable(stored) => match stored.event {
-                    AgentEvent::AgentTurnStarted { turn_id } => turn_started = Some(turn_id),
+                    AgentEvent::AgentTurnStarted { turn_id, .. } => turn_started = Some(turn_id),
                     AgentEvent::ToolCallProposed { invocation_id, .. } => {
                         tool_lifecycle.push(("proposed", invocation_id))
                     }
@@ -2224,6 +2224,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn input_policy_replay_uses_the_recorded_batch_and_effective_message() {
+        use crate::{PendingInput, hooks::InputPolicy};
+
+        struct RewritePair;
+        impl InputPolicy for RewritePair {
+            fn include_next(&self, selected: &[&PendingInput], _: &PendingInput) -> bool {
+                selected.len() < 2
+            }
+
+            fn merge(&self, inputs: &[&PendingInput]) -> UserContent {
+                assert_eq!(inputs.len(), 2);
+                UserContent::Text("rewritten".into())
+            }
+        }
+
+        let mut hooks = HookRegistry::new();
+        hooks.set_input_policy(Arc::new(RewritePair));
+        let mut actor = AgentActor::new(
+            SessionId::new(),
+            test_config_with_hooks(passthrough_engine(), hooks),
+        );
+        let mut events = actor.log.subscribe(SUBSCRIPTION_BUFFER);
+        let mut ids = Vec::new();
+        for text in ["a", "b", "c"] {
+            let id = actor
+                .accept_input(text.into(), vec![], UserMessageIntent::Normal)
+                .await
+                .unwrap();
+            ids.push(id);
+            assert!(matches!(next_durable_event(&mut events).await,
+                AgentEvent::MessageAccepted { message_id, content, .. }
+                    if message_id == id && content.to_string() == text));
+        }
+        let (trigger_message_ids, content) = actor
+            .config
+            .hooks
+            .prepare_input(actor.log.pending_inputs())
+            .unwrap();
+        assert_eq!(trigger_message_ids, ids[..2]);
+        let started = AgentEvent::AgentTurnStarted {
+            turn_id: TurnId::new(),
+            trigger_message_ids,
+            content,
+        };
+        let encoded = serde_json::to_vec(&started).unwrap();
+        actor
+            .log
+            .commit(serde_json::from_slice(&encoded).unwrap())
+            .await
+            .unwrap();
+        let check = |log: &EventLog| {
+            assert_eq!(log.pending_inputs().len(), 1);
+            assert_eq!(log.pending_inputs()[0].message_id, ids[2]);
+            assert_eq!(log.messages().len(), 1);
+            assert_eq!(user_text(&log.messages()[0]), "rewritten");
+        };
+        check(&actor.log);
+        let accepted_at = actor.log.pending_inputs()[0].accepted_at;
+        actor.config.hooks = Arc::new(HookRegistry::new());
+        actor.log.recover().await.unwrap();
+        check(&actor.log);
+        assert_eq!(actor.log.pending_inputs()[0].accepted_at, accepted_at);
+    }
+
+    #[tokio::test]
     async fn startup_rebuilds_only_pending_inputs_in_acceptance_order() {
         let mut actor = AgentActor::new(SessionId::new(), test_config(passthrough_engine()));
         let image = ImageContent {
@@ -2246,6 +2311,10 @@ mod tests {
             .accept_input("failed".into(), vec![], UserMessageIntent::Normal)
             .await
             .unwrap();
+        let failed_too = actor
+            .accept_input("also failed".into(), vec![], UserMessageIntent::Normal)
+            .await
+            .unwrap();
         let last = actor
             .accept_input("last".into(), vec![], UserMessageIntent::Followup)
             .await
@@ -2261,7 +2330,9 @@ mod tests {
             },
             AgentEvent::ErrorOccurred {
                 message: "dispatch failed".into(),
-                details: Some(serde_json::json!({"message_id": failed, "turn_id": TurnId::new()})),
+                details: Some(
+                    serde_json::json!({"message_ids": [failed, failed_too], "turn_id": TurnId::new()}),
+                ),
             },
             AgentEvent::ErrorOccurred {
                 message: "unrelated".into(),
@@ -2270,7 +2341,7 @@ mod tests {
             AgentEvent::ErrorOccurred {
                 message: "tool failure".into(),
                 details: Some(serde_json::json!({
-                    "message_id": last, "turn_id": TurnId::new(), "phase": "after_tool_use"
+                    "message_ids": [last], "turn_id": TurnId::new(), "phase": "after_tool_use"
                 })),
             },
             AgentEvent::MessageAccepted {
@@ -2314,7 +2385,7 @@ mod tests {
         let mut actor = AgentActor::new(SessionId::new(), test_config(passthrough_engine()));
         let mut events = actor.log.subscribe(SUBSCRIPTION_BUFFER);
         let first_id = actor
-            .accept_input("queued".into(), vec![], UserMessageIntent::Normal)
+            .accept_input("queued".into(), vec![], UserMessageIntent::Followup)
             .await
             .unwrap();
         let queued_id = actor.log.pending_inputs().front().unwrap().message_id;
@@ -2322,7 +2393,7 @@ mod tests {
         assert!(matches!(
             next_durable_event(&mut events).await,
             AgentEvent::MessageAccepted {
-                message_id, content, intent: UserMessageIntent::Normal,
+                message_id, content, intent: UserMessageIntent::Followup,
             } if message_id == first_id && content.to_string() == "queued"
         ));
         assert!(actor.log.messages().is_empty());
@@ -2340,7 +2411,10 @@ mod tests {
         let mut ended = 0;
         while ended < 2 {
             match next_durable_event(&mut sub).await {
-                AgentEvent::UserMessageCommitted { message_id, .. } => committed.push(message_id),
+                AgentEvent::AgentTurnStarted {
+                    trigger_message_ids,
+                    ..
+                } => committed.extend(trigger_message_ids),
                 AgentEvent::AgentTurnEnded { .. } => ended += 1,
                 _ => {}
             }
@@ -2407,17 +2481,31 @@ mod tests {
         let mut withdrawn = vec![];
         let mut committed = vec![];
         let mut ended = 0;
-        while ended < 3 {
+        while ended < 2 {
             match next_durable_event(&mut sub).await {
                 AgentEvent::MessageAccepted { message_id, .. } => accepted.push(message_id),
                 AgentEvent::PendingInputWithdrawn { message_id } => {
                     assert!(accepted.contains(&message_id));
                     withdrawn.push(message_id);
                 }
-                AgentEvent::UserMessageCommitted { message_id, .. } => {
-                    assert!(accepted.contains(&message_id));
-                    committed.push(message_id);
+                AgentEvent::AgentTurnStarted {
+                    trigger_message_ids,
+                    content,
+                    ..
+                } => {
+                    assert!(trigger_message_ids.iter().all(|id| accepted.contains(id)));
+                    if trigger_message_ids == [first, last] {
+                        let UserContent::Blocks(parts) = content else {
+                            panic!("expected blocks")
+                        };
+                        assert_eq!(
+                            parts.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                            ["first", "last"]
+                        );
+                    }
+                    committed.push(trigger_message_ids);
                 }
+                AgentEvent::UserMessageCommitted { .. } => panic!("duplicate user history"),
                 AgentEvent::ModelStepEnded { reason, .. } => {
                     assert_eq!(reason, ModelStepEndReason::Success)
                 }
@@ -2434,9 +2522,9 @@ mod tests {
 
         assert_eq!(accepted, [active, first, middle, last]);
         assert_eq!(withdrawn, [middle]);
-        assert_eq!(committed, [active, first, last]);
+        assert_eq!(committed, [vec![active], vec![first, last]]);
         // Each completed exchange adds one user message and one assistant reply.
-        assert_eq!(*gate.history_sizes.lock().unwrap(), [1, 3, 5]);
+        assert_eq!(*gate.history_sizes.lock().unwrap(), [1, 3]);
     }
 
     #[tokio::test]
@@ -2462,13 +2550,15 @@ mod tests {
             AgentEvent::MessageAccepted { message_id, .. } if message_id == id
         ));
         assert!(flow.is_continue());
-        let AgentEvent::AgentTurnStarted { turn_id } = next_durable_event(&mut events).await else {
+        let AgentEvent::AgentTurnStarted {
+            turn_id,
+            trigger_message_ids,
+            ..
+        } = next_durable_event(&mut events).await
+        else {
             panic!("expected a started turn");
         };
-        assert!(matches!(
-            next_durable_event(&mut events).await,
-            AgentEvent::UserMessageCommitted { message_id, .. } if message_id == id
-        ));
+        assert_eq!(trigger_message_ids, [id]);
         assert!(matches!(
             next_durable_event(&mut events).await,
             AgentEvent::ErrorOccurred { message, .. } if message.contains("actor mailbox is gone")
@@ -2488,7 +2578,7 @@ mod tests {
             .await
             .unwrap();
         let next = actor
-            .accept_input("next".into(), vec![], UserMessageIntent::Normal)
+            .accept_input("next".into(), vec![], UserMessageIntent::Followup)
             .await
             .unwrap();
         let mut ctx = crate::actor::test_actor_context();
@@ -2508,7 +2598,7 @@ mod tests {
         #[async_trait]
         impl EventStore for RejectOneInput {
             async fn append(&self, event: AgentEvent) -> Result<StoredEvent, EventStoreError> {
-                if matches!(&event, AgentEvent::UserMessageCommitted { content, .. }
+                if matches!(&event, AgentEvent::AgentTurnStarted { content, .. }
                     if content.to_string() == "reject")
                 {
                     return Err(EventStoreError::AppendFailed("rejected input".into()));
@@ -2529,6 +2619,9 @@ mod tests {
         clear_faux_responses();
         let mut actor = AgentActor::new(SessionId::new(), test_config(passthrough_engine()));
         actor.log = EventLog::new(Box::new(RejectOneInput::default()));
+        let mut hooks = HookRegistry::new();
+        hooks.set_input_policy(Arc::new(crate::hooks::SingleInput));
+        actor.config.hooks = Arc::new(hooks);
         let mut events = actor.log.subscribe(SUBSCRIPTION_BUFFER);
         let first = actor
             .accept_input("first".into(), vec![], UserMessageIntent::Normal)
@@ -2546,10 +2639,16 @@ mod tests {
         let mut committed = vec![];
         let mut errors = vec![];
         let mut steps = 0;
-        while ended.len() < 3 {
+        while ended.len() < 2 {
             match next_durable_event(&mut events).await {
-                AgentEvent::AgentTurnStarted { turn_id } => started.push(turn_id),
-                AgentEvent::UserMessageCommitted { message_id, .. } => committed.push(message_id),
+                AgentEvent::AgentTurnStarted {
+                    turn_id,
+                    trigger_message_ids,
+                    ..
+                } => {
+                    started.push(turn_id);
+                    committed.extend(trigger_message_ids);
+                }
                 AgentEvent::ErrorOccurred { details, .. } => errors.push(details.unwrap()),
                 AgentEvent::ModelStepEnded {
                     reason: ModelStepEndReason::Success,
@@ -2562,10 +2661,8 @@ mod tests {
         assert_eq!(ended, started);
         assert_eq!(committed, [first, last]);
         assert_eq!(steps, 2);
-        assert_eq!(
-            errors,
-            [serde_json::json!({"message_id": rejected, "turn_id": started[1]})]
-        );
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0]["message_ids"], serde_json::json!([rejected]));
         assert!(!session.withdraw_pending_input(rejected).await.unwrap());
         session.close().await.unwrap();
     }
@@ -2591,6 +2688,55 @@ mod tests {
         }
 
         EventLog::new(Box::new(FailingStore(InMemoryEventStore::new(), reject)))
+    }
+
+    #[tokio::test]
+    async fn dispatch_failure_consumes_a_batch_only_if_the_failure_is_recorded() {
+        for record_failure in [true, false] {
+            let mut actor = AgentActor::new(SessionId::new(), test_config(passthrough_engine()));
+            actor.log = if record_failure {
+                failing_event_log(|event| matches!(event, AgentEvent::AgentTurnStarted { .. }))
+            } else {
+                failing_event_log(|event| !matches!(event, AgentEvent::MessageAccepted { .. }))
+            };
+            let mut ids = vec![];
+            for text in ["first", "second"] {
+                ids.push(
+                    actor
+                        .accept_input(text.into(), vec![], UserMessageIntent::Normal)
+                        .await
+                        .unwrap(),
+                );
+            }
+            let next = actor
+                .accept_input("next".into(), vec![], UserMessageIntent::Followup)
+                .await
+                .unwrap();
+            let mut events = actor.log.subscribe(SUBSCRIPTION_BUFFER);
+            let mut ctx = crate::actor::test_actor_context();
+            let result = actor.try_dispatch_next_input(&mut ctx).await;
+            assert!(actor.log.messages().is_empty());
+            assert!(matches!(actor.turn, TurnState::Idle));
+            if record_failure {
+                result.unwrap();
+                assert!(matches!(next_durable_event(&mut events).await,
+                    AgentEvent::ErrorOccurred { details: Some(details), .. }
+                        if details["message_ids"] == serde_json::json!(ids)));
+                ids.clear();
+            } else {
+                assert!(matches!(result, Err(AgentSessionError::StoreError(_))));
+            }
+            ids.push(next);
+            assert_eq!(
+                actor
+                    .log
+                    .pending_inputs()
+                    .iter()
+                    .map(|p| p.message_id)
+                    .collect::<Vec<_>>(),
+                ids
+            );
+        }
     }
 
     #[tokio::test]
@@ -2655,7 +2801,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn queued_inputs_run_as_separate_turns() {
+    async fn idle_input_starts_without_waiting_for_later_submissions() {
         let _guard = faux_lock().await;
         clear_faux_responses();
         set_faux_responses(vec![
@@ -2682,7 +2828,10 @@ mod tests {
         }
         clear_faux_responses();
 
-        assert_ne!(turns[0], turns[1], "each input should get its own turn");
+        assert_ne!(
+            turns[0], turns[1],
+            "a running turn cannot absorb a later input"
+        );
         session.close().await.unwrap();
     }
 

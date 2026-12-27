@@ -199,21 +199,22 @@ struct AgentState {
 impl AgentState {
     fn apply_event(&mut self, stored: &StoredEvent) {
         self.conversation.apply_event(stored);
-        self.pending.apply_event(&stored.event);
+        self.pending.apply_event(stored);
     }
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct PendingInput {
-    pub(crate) message_id: MessageId,
-    pub(crate) content: ai::UserContent,
-    pub(crate) intent: UserMessageIntent,
+pub struct PendingInput {
+    pub message_id: MessageId,
+    pub content: ai::UserContent,
+    pub intent: UserMessageIntent,
+    pub accepted_at: chrono::DateTime<chrono::Utc>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DispatchFailure {
-    pub(crate) message_id: MessageId,
+    pub(crate) message_ids: Vec<MessageId>,
     pub(crate) turn_id: TurnId,
 }
 
@@ -225,8 +226,8 @@ struct PendingInputs {
 }
 
 impl PendingInputs {
-    fn apply_event(&mut self, event: &AgentEvent) {
-        let id = match event {
+    fn apply_event(&mut self, stored: &StoredEvent) {
+        match &stored.event {
             AgentEvent::MessageAccepted {
                 message_id,
                 content,
@@ -237,12 +238,20 @@ impl PendingInputs {
                         message_id: *message_id,
                         content: content.clone(),
                         intent: *intent,
+                        accepted_at: stored.timestamp,
                     });
                 }
-                return;
+            }
+            AgentEvent::AgentTurnStarted {
+                trigger_message_ids,
+                ..
+            } => {
+                for &id in trigger_message_ids {
+                    self.remove(id);
+                }
             }
             AgentEvent::UserMessageCommitted { message_id, .. }
-            | AgentEvent::PendingInputWithdrawn { message_id } => *message_id,
+            | AgentEvent::PendingInputWithdrawn { message_id } => self.remove(*message_id),
             AgentEvent::ErrorOccurred {
                 details: Some(details),
                 ..
@@ -250,10 +259,15 @@ impl PendingInputs {
                 let Ok(failure) = DispatchFailure::deserialize(details) else {
                     return;
                 };
-                failure.message_id
+                for id in failure.message_ids {
+                    self.remove(id);
+                }
             }
-            _ => return,
-        };
+            _ => {}
+        }
+    }
+
+    fn remove(&mut self, id: MessageId) {
         self.seen.insert(id);
         if let Some(index) = self.queue.iter().position(|input| input.message_id == id) {
             self.queue.remove(index);
@@ -286,7 +300,8 @@ impl ConversationState {
             } => {
                 self.add_message(Message::Assistant(assistant_message.clone()));
             }
-            AgentEvent::UserMessageCommitted { content, .. } => {
+            AgentEvent::AgentTurnStarted { content, .. }
+            | AgentEvent::UserMessageCommitted { content, .. } => {
                 self.add_message(Message::User(UserMessage {
                     role: UserRole::User,
                     content: content.clone(),

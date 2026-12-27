@@ -1,15 +1,19 @@
 use crate::{
-    ToolResult,
+    PendingInput, ToolResult,
     hooks::{
         AfterToolUseHook, BeforeToolUseHook, ContextHook, ContextPatch, ContextView, HookContext,
-        HookError, InputHook, SessionEndHook, SessionStartHook, ToolCallDecision, ToolResultView,
+        HookError, InputHook, InputPolicy, MergeNearbyInputs, SessionEndHook, SessionStartHook,
+        ToolCallDecision, ToolResultView,
     },
 };
 use ai::{ToolCall, UserContent};
+use knuth_core::ids::MessageId;
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 #[derive(Default)]
 pub struct HookRegistry {
+    input_policy: Option<Arc<dyn InputPolicy>>,
     input_hooks: Vec<Arc<dyn InputHook>>,
     context_hooks: Vec<Arc<dyn ContextHook>>,
     before_tool_use_hooks: Vec<Arc<dyn BeforeToolUseHook>>,
@@ -41,6 +45,29 @@ impl HookRegistry {
             Hook::SessionStart(hook) => self.session_start_hooks.push(hook),
             Hook::SessionEnd(hook) => self.session_end_hooks.push(hook),
         }
+    }
+
+    /// One policy owns both batch selection and content construction.
+    pub fn set_input_policy(&mut self, policy: Arc<dyn InputPolicy>) {
+        self.input_policy = Some(policy);
+    }
+
+    pub(crate) fn prepare_input(
+        &self,
+        queue: &VecDeque<PendingInput>,
+    ) -> Option<(Vec<MessageId>, UserContent)> {
+        let default = MergeNearbyInputs::default();
+        let policy = self.input_policy.as_deref().unwrap_or(&default);
+        let mut pending = queue.iter();
+        let mut batch = vec![pending.next()?];
+        for next in pending {
+            if !policy.include_next(&batch, next) {
+                break;
+            }
+            batch.push(next);
+        }
+        let ids = batch.iter().map(|input| input.message_id).collect();
+        Some((ids, policy.merge(&batch)))
     }
 
     pub async fn context(
@@ -354,6 +381,56 @@ mod tests {
         ) -> Result<BeforeToolUseResult, HookError> {
             std::future::pending::<()>().await;
             unreachable!("pending future resolved")
+        }
+    }
+
+    #[test]
+    fn input_policy_preserves_blocks_and_uses_a_fixed_window() {
+        use ai::{ImageContent, UserContentBlock};
+        use knuth_core::UserMessageIntent::{Followup, Normal, Steer};
+
+        let input = |ms, text: &str| PendingInput {
+            message_id: MessageId::new(),
+            content: UserContent::Text(text.into()),
+            intent: Normal,
+            accepted_at: chrono::DateTime::from_timestamp_millis(ms).unwrap(),
+        };
+        let registry = HookRegistry::new();
+        assert!(registry.prepare_input(&VecDeque::new()).is_none());
+        let mut queue = VecDeque::from([input(0, "a"), input(5000, "b"), input(5001, "c")]);
+        let image = ImageContent {
+            data: "YQ==".into(),
+            mime_type: "image/png".into(),
+        };
+        queue[1].content = UserContent::Blocks(vec![
+            UserContentBlock::Image(image.clone()),
+            UserContentBlock::text("b"),
+        ]);
+        let (ids, content) = registry.prepare_input(&queue).unwrap();
+        assert_eq!(ids, [queue[0].message_id, queue[1].message_id]);
+        let expected = UserContent::Blocks(vec![
+            UserContentBlock::text("a"),
+            UserContentBlock::Image(image),
+            UserContentBlock::text("b"),
+        ]);
+        assert_eq!(
+            serde_json::to_value(content).unwrap(),
+            serde_json::to_value(expected).unwrap()
+        );
+        queue[2] = input(2, "c");
+        for intent in [Followup, Steer] {
+            queue[1] = input(1, "b");
+            queue[1].intent = intent;
+            let (ids, content) = registry.prepare_input(&queue).unwrap();
+            assert_eq!(ids, [queue[0].message_id]);
+            assert!(matches!(content, UserContent::Text(t) if t == "a"));
+            queue[0].intent = intent;
+            queue[1].intent = Normal;
+            assert_eq!(
+                registry.prepare_input(&queue).unwrap().0,
+                [queue[0].message_id]
+            );
+            queue[0].intent = Normal;
         }
     }
 

@@ -6,7 +6,8 @@ use async_trait::async_trait;
 use knuth_core::ids::{HookId, SessionId, ToolInvocationId};
 use tokio_util::sync::CancellationToken;
 
-use crate::{ToolInput, ToolResult};
+use crate::{PendingInput, ToolInput, ToolResult};
+use knuth_core::UserMessageIntent;
 
 #[derive(Debug, Clone)]
 pub struct HookContext {
@@ -24,6 +25,61 @@ pub enum HookError {
     Cancelled,
     #[error("The hook timed out")]
     Timeout,
+}
+
+/// Selects a FIFO prefix and builds the single user message for a turn.
+/// Runs synchronously in the actor. Replay uses the recorded outcome.
+pub trait InputPolicy: Send + Sync {
+    /// The first pending input is always selected. Returning false ends this batch.
+    fn include_next(&self, selected: &[&PendingInput], next: &PendingInput) -> bool;
+
+    /// Receives a nonempty batch in acceptance order.
+    fn merge(&self, inputs: &[&PendingInput]) -> UserContent {
+        if let [only] = inputs {
+            return only.content.clone();
+        }
+        let mut blocks = Vec::new();
+        for input in inputs {
+            match &input.content {
+                UserContent::Text(text) => blocks.push(UserContentBlock::text(text.clone())),
+                UserContent::Blocks(parts) => blocks.extend_from_slice(parts),
+            }
+        }
+        UserContent::Blocks(blocks)
+    }
+}
+
+/// Merge only already queued normal inputs within a fixed window of the first.
+pub struct MergeNearbyInputs {
+    pub window: std::time::Duration,
+}
+
+impl Default for MergeNearbyInputs {
+    fn default() -> Self {
+        Self {
+            window: std::time::Duration::from_secs(5),
+        }
+    }
+}
+
+impl InputPolicy for MergeNearbyInputs {
+    fn include_next(&self, selected: &[&PendingInput], next: &PendingInput) -> bool {
+        let first = selected[0];
+        first.intent == UserMessageIntent::Normal
+            && next.intent == UserMessageIntent::Normal
+            && (next.accepted_at - first.accepted_at)
+                .to_std()
+                .is_ok_and(|elapsed| elapsed <= self.window)
+    }
+}
+
+/// Preserve one turn per input even when several inputs are waiting.
+pub struct SingleInput;
+
+impl InputPolicy for SingleInput {
+    fn include_next(&self, _: &[&PendingInput], _: &PendingInput) -> bool {
+        false
+    }
 }
 
 pub enum InputHookResult {
