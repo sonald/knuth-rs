@@ -1,14 +1,11 @@
 use ai::{Message, ToolResultMessage, ToolResultRole, UserContentBlock, UserMessage, UserRole};
 use knuth_core::{
-    AgentEvent, AgentSubscription, EventStore, EventStoreError, LiveEvent, ModelStepEndReason,
-    SessionEvent, StoredEvent, UserMessageIntent,
+    AgentEvent, AgentSubscription, EventChain, EventStore, EventStoreError, LiveEvent,
+    ModelStepEndReason, SessionEvent, StoredEvent, UserMessageIntent,
     ids::{MessageId, TurnId},
 };
 use serde::Deserialize;
 use std::collections::{HashSet, VecDeque};
-use std::fs::File;
-use std::io::{self, BufRead, BufReader, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 use tracing::debug;
@@ -27,15 +24,6 @@ pub struct EventLog {
     store: Box<dyn EventStore>,
     subscriptions: Vec<mpsc::Sender<SessionEvent>>,
     state: AgentState,
-    history: Option<History>,
-}
-
-// messages.jsonl contains finished conversations from before this in-memory stream.
-#[derive(Debug)]
-struct History {
-    file: File,
-    prefix_len: usize,
-    saved: usize,
 }
 
 impl EventLog {
@@ -44,102 +32,37 @@ impl EventLog {
             store,
             subscriptions: Vec::new(),
             state: AgentState::default(),
-            history: None,
         }
-    }
-
-    /// The first line binds the session to its workspace. Each later line
-    /// contains the model messages from one finished turn.
-    pub(crate) fn open_history(
-        &mut self,
-        dir: &Path,
-        workspace: &Path,
-        resume: bool,
-    ) -> io::Result<()> {
-        let mut options = File::options();
-        options.read(true).write(true).create_new(!resume);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(dir.join("messages.jsonl"))?;
-        file.try_lock()?;
-        if resume {
-            let mut reader = BufReader::new(&file);
-            let mut line = Vec::new();
-            reader.read_until(b'\n', &mut line)?;
-            if !line.ends_with(b"\n") || serde_json::from_slice::<PathBuf>(&line)? != workspace {
-                return Err(io::Error::other("invalid session or different workspace"));
-            }
-            let mut end = line.len() as u64;
-            loop {
-                line.clear();
-                if reader.read_until(b'\n', &mut line)? == 0 {
-                    break;
-                }
-                if !line.ends_with(b"\n") {
-                    // A crash during append can leave an incomplete final turn.
-                    file.set_len(end)?;
-                    file.seek(SeekFrom::Start(end))?;
-                    break;
-                }
-                self.state
-                    .conversation
-                    .messages
-                    .extend(serde_json::from_slice::<Vec<Message>>(&line)?);
-                end += line.len() as u64;
-            }
-        } else {
-            writeln!(file, "{}", serde_json::to_string(workspace)?)?;
-        }
-        let prefix_len = self.messages().len();
-        self.history = Some(History {
-            file,
-            prefix_len,
-            saved: prefix_len,
-        });
-        Ok(())
     }
 
     /// Replay once into a fresh projection. A read failure leaves the live state intact.
     pub(crate) async fn recover(&mut self) -> Result<(), EventStoreError> {
         const PAGE_SIZE: usize = 128;
         let mut state = AgentState::default();
-        if let Some(history) = &self.history {
-            state.conversation.messages = self.messages()[..history.prefix_len].to_vec();
-        }
-        let mut from = 0;
+        let mut chain = EventChain::default();
         loop {
-            let page = self.store.range(from, PAGE_SIZE).await?;
+            let page = self.store.range(chain.next_seq(), PAGE_SIZE).await?;
             if page.is_empty() {
                 break;
             }
             for stored in page {
-                if stored.stream_seq < from {
-                    return Err(EventStoreError::RangeFailed("out-of-order event".into()));
-                }
-                from = stored.stream_seq.checked_add(1).ok_or_else(|| {
-                    EventStoreError::RangeFailed("event sequence overflow".into())
-                })?;
+                chain.verify_next(&stored)?;
                 state.apply_event(&stored);
             }
+        }
+        // A crash can leave the assistant's tool calls without their results.
+        // Never reissue those tools or feed an incomplete exchange to a model.
+        if !state.conversation.unanswered_calls.is_empty() {
+            return Err(EventStoreError::OpenFailed(format!(
+                "incomplete tool results for {:?}; cannot safely resume",
+                state.conversation.unanswered_calls
+            )));
         }
         self.state = state;
         Ok(())
     }
 
     pub async fn commit(&mut self, event: AgentEvent) -> Result<StoredEvent, EventStoreError> {
-        if matches!(event, AgentEvent::AgentTurnEnded { .. })
-            && let Some(History { file, saved, .. }) = &mut self.history
-        {
-            let messages = &self.state.conversation.messages;
-            let mut line = serde_json::to_vec(&messages[*saved..])?;
-            line.push(b'\n');
-            file.write_all(&line)
-                .map_err(|e| EventStoreError::AppendFailed(e.to_string()))?;
-            *saved = messages.len();
-        }
         let stored = self.store.append(event).await?;
         self.state.apply_event(&stored);
         self.notify_subscriptions(SessionEvent::Durable(stored.clone()));
@@ -282,6 +205,7 @@ impl PendingInputs {
 pub(crate) struct ConversationState {
     messages: Vec<Message>,
     system_prompt: String,
+    unanswered_calls: HashSet<String>,
 }
 
 impl ConversationState {
@@ -299,6 +223,11 @@ impl ConversationState {
                 assistant_message: Some(assistant_message),
                 ..
             } => {
+                for block in &assistant_message.content {
+                    if let ai::ContentBlock::ToolCall(call) = block {
+                        self.unanswered_calls.insert(call.id.clone());
+                    }
+                }
                 self.add_message(Message::Assistant(assistant_message.clone()));
             }
             AgentEvent::AgentTurnStarted { content, .. }
@@ -309,6 +238,9 @@ impl ConversationState {
                     timestamp: event.timestamp.timestamp_millis(),
                 }));
             }
+            AgentEvent::ToolExecutionRequested { tool_call_id, .. } => {
+                self.unanswered_calls.insert(tool_call_id.clone());
+            }
             AgentEvent::ToolResultReceived {
                 tool_call_id,
                 tool_name,
@@ -316,6 +248,7 @@ impl ConversationState {
                 content,
                 ..
             } => {
+                self.unanswered_calls.remove(tool_call_id);
                 // Error details go into the content so every provider sees them,
                 // and the flag is set too for providers that carry it natively
                 // (e.g. Anthropic's tool_result.is_error).
@@ -371,52 +304,6 @@ mod tests {
 
     fn mk_log() -> EventLog {
         EventLog::new(Box::new(InMemoryEventStore::new()))
-    }
-
-    #[tokio::test]
-    async fn resume_recovers_finished_turns_and_excludes_concurrent_writers() {
-        let dir = std::env::temp_dir().join(uuid::Uuid::now_v7().to_string());
-        std::fs::create_dir(&dir).unwrap();
-        let mut expected = Vec::new();
-        for turn in 0..3 {
-            let mut log = mk_log();
-            log.open_history(&dir, &dir, turn > 0).unwrap();
-            log.recover().await.unwrap();
-            assert_eq!(
-                serde_json::to_value(log.messages()).unwrap(),
-                serde_json::Value::Array(expected.clone())
-            );
-            assert!(mk_log().open_history(&dir, &dir, true).is_err());
-
-            let user = AgentEvent::UserMessageCommitted {
-                message_id: MessageId::new(),
-                content: ai::UserContent::Blocks(vec![UserContentBlock::text(turn.to_string())]),
-                intent: UserMessageIntent::Normal,
-            };
-            log.commit(user.clone()).await.unwrap();
-            log.commit(AgentEvent::AgentTurnEnded {
-                turn_id: knuth_core::ids::TurnId::new(),
-            })
-            .await
-            .unwrap();
-            expected.push(serde_json::to_value(log.messages().last().unwrap()).unwrap());
-            let path = dir.join("messages.jsonl");
-            let before = std::fs::read(&path).unwrap();
-            log.recover().await.unwrap();
-            assert_eq!(std::fs::read(&path).unwrap(), before);
-            assert_eq!(
-                serde_json::to_value(log.messages()).unwrap(),
-                serde_json::Value::Array(expected.clone())
-            );
-            log.commit(user).await.unwrap();
-            log.history.as_mut().unwrap().file.write_all(b"[").unwrap();
-        }
-        assert!(
-            mk_log()
-                .open_history(&dir, Path::new("elsewhere"), true)
-                .is_err()
-        );
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[derive(Debug, Default)]

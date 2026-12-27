@@ -22,7 +22,7 @@ use ai::{
 };
 use knuth_core::{
     AgentEvent, AgentSubscription, EventStoreError, InMemoryEventStore, LiveEvent,
-    ModelStepEndReason, SessionEndReason, UserMessageIntent,
+    ModelStepEndReason, SessionEndReason, SqliteEventStore, UserMessageIntent,
 };
 use tokio::sync::mpsc::error::SendError;
 use tokio::sync::oneshot;
@@ -241,29 +241,6 @@ pub(crate) struct AgentActor {
 impl Actor for AgentActor {
     type Message = AgentActorMessage;
 
-    async fn on_start(&mut self, ctx: &mut ActorContext<Self::Message>) {
-        if let Err(error) = self.log.recover().await {
-            debug!("Failed to recover agent state: {error}");
-            ctx.shutdown.cancel();
-            return;
-        }
-        match self
-            .log
-            .commit(AgentEvent::SessionStarted {
-                session_id: self.id,
-            })
-            .await
-        {
-            Ok(_) => {
-                debug!("Session started");
-            }
-            Err(e) => {
-                debug!("Failed to start session: {:?}", e);
-                ctx.shutdown.cancel();
-            }
-        }
-    }
-
     async fn handle(
         &mut self,
         message: Self::Message,
@@ -361,13 +338,32 @@ impl Actor for AgentActor {
 
 impl AgentActor {
     pub fn new(session_id: SessionId, config: AgentConfig) -> Self {
-        Self {
-            id: session_id,
+        Self::with_log(
+            session_id,
             config,
-            log: EventLog::new(Box::new(InMemoryEventStore::new())),
+            EventLog::new(Box::new(InMemoryEventStore::new())),
+        )
+    }
+
+    fn with_log(id: SessionId, config: AgentConfig, log: EventLog) -> Self {
+        Self {
+            id,
+            config,
+            log,
             generation: Generation::new(),
             turn: TurnState::Idle,
         }
+    }
+
+    // Complete recovery before spawning: on_stop must never append to a rejected log.
+    async fn initialize(&mut self) -> Result<(), EventStoreError> {
+        self.log.recover().await?;
+        self.log
+            .commit(AgentEvent::SessionStarted {
+                session_id: self.id,
+            })
+            .await?;
+        Ok(())
     }
 
     fn hook_context(
@@ -1272,10 +1268,13 @@ impl AgentSession {
         description: String,
         config: AgentConfig,
     ) -> Self {
-        Self::start(AgentActor::new(id, config), name, description).await
+        Self::start(AgentActor::new(id, config), name, description)
+            .await
+            .expect("a fresh in-memory session has an empty, writable event log")
     }
 
-    /// Start a session with on-disk conversation history. Resume never replays tools.
+    /// Open a session bound to its workspace. Recovery projects the SQLite stream
+    /// without dispatching pending inputs, rerunning hooks, or executing tools.
     pub async fn open(
         id: SessionId,
         name: String,
@@ -1283,23 +1282,30 @@ impl AgentSession {
         config: AgentConfig,
         resume: bool,
     ) -> std::io::Result<Self> {
-        let mut actor = AgentActor::new(id, config);
-        actor
-            .log
-            .open_history(&actor.config.session_dir, &actor.config.workspace, resume)?;
-        Ok(Self::start(actor, name, description).await)
+        let store = SqliteEventStore::open(id, &config.session_dir, &config.workspace, resume)
+            .await
+            .map_err(std::io::Error::other)?;
+        let actor = AgentActor::with_log(id, config, EventLog::new(Box::new(store)));
+        Self::start(actor, name, description)
+            .await
+            .map_err(std::io::Error::other)
     }
 
-    async fn start(actor: AgentActor, name: String, description: String) -> Self {
+    async fn start(
+        mut actor: AgentActor,
+        name: String,
+        description: String,
+    ) -> Result<Self, EventStoreError> {
+        actor.initialize().await?;
         let id = actor.id;
         let runtime = spawn_actor(actor, 100).await;
 
-        Self {
+        Ok(Self {
             id,
             name,
             description,
             runtime,
-        }
+        })
     }
 
     async fn load_images(
@@ -1465,6 +1471,7 @@ fn mime_type_from_path(path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    mod sqlite;
     use super::*;
 
     #[test]
@@ -2428,8 +2435,7 @@ mod tests {
             .map(|p| p.message_id)
             .collect();
         assert_eq!(live_ids, [first, last]);
-        let mut ctx = crate::actor::test_actor_context();
-        actor.on_start(&mut ctx).await;
+        actor.initialize().await.unwrap();
 
         let queue = actor.log.pending_inputs();
         assert_eq!(queue.len(), 2);
@@ -2470,7 +2476,9 @@ mod tests {
             faux_assistant_message(vec![faux_text("first")]),
             faux_assistant_message(vec![faux_text("second")]),
         ]);
-        let mut session = AgentSession::start(actor, "test".into(), String::new()).await;
+        let mut session = AgentSession::start(actor, "test".into(), String::new())
+            .await
+            .unwrap();
         let mut sub = session.subscribe(None).await.unwrap();
         let second_id = session.submit_input("next".into(), vec![]).await.unwrap();
 
@@ -2831,7 +2839,9 @@ mod tests {
             .accept_input("reject".into(), vec![], UserMessageIntent::Normal)
             .await
             .unwrap();
-        let mut session = AgentSession::start(actor, "test".into(), String::new()).await;
+        let mut session = AgentSession::start(actor, "test".into(), String::new())
+            .await
+            .unwrap();
         let last = session.submit_input("last".into(), vec![]).await.unwrap();
 
         let mut started = vec![];
@@ -2947,9 +2957,10 @@ mod tests {
             .accept_input("queued".into(), vec![], UserMessageIntent::Normal)
             .await
             .unwrap();
-        let mut ctx = crate::actor::test_actor_context();
-        actor.on_start(&mut ctx).await;
-        assert!(ctx.shutdown.is_cancelled());
+        assert!(matches!(
+            actor.initialize().await,
+            Err(EventStoreError::RangeFailed(_))
+        ));
         assert_eq!(actor.log.pending_inputs()[0].message_id, id);
     }
 

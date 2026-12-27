@@ -1,0 +1,371 @@
+//! End-to-end checks of the persistent session path, including process loss.
+use super::*;
+use knuth_core::EventStore;
+use std::path::Path;
+
+fn config(dir: &Path) -> AgentConfig {
+    let mut config = test_config(passthrough_engine());
+    config.workspace = dir.to_owned();
+    config.session_dir = dir.to_owned();
+    config
+}
+
+async fn store(dir: &Path, id: SessionId, resume: bool) -> SqliteEventStore {
+    SqliteEventStore::open(id, dir, dir, resume).await.unwrap()
+}
+
+async fn resume(dir: &Path, id: SessionId) -> std::io::Result<AgentSession> {
+    AgentSession::open(id, "test".into(), String::new(), config(dir), true).await
+}
+
+#[tokio::test]
+async fn sqlite_replay_restores_only_pending_inputs_and_one_effective_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let id = SessionId::new();
+    let mut actor = AgentActor::with_log(
+        id,
+        config(path),
+        EventLog::new(Box::new(store(path, id, false).await)),
+    );
+    actor.initialize().await.unwrap();
+    let mut ids = Vec::new();
+    for text in ["M1", "M2", "M3"] {
+        ids.push(
+            actor
+                .accept_input(text.into(), vec![], UserMessageIntent::Normal)
+                .await
+                .unwrap(),
+        );
+    }
+    actor.withdraw_pending_input(ids[1]).await.unwrap();
+    let turn_id = TurnId::new();
+    actor
+        .log
+        .commit(AgentEvent::AgentTurnStarted {
+            turn_id,
+            trigger_message_ids: vec![ids[0], ids[2]],
+            content: UserContent::Text("merged".into()),
+        })
+        .await
+        .unwrap();
+    actor
+        .log
+        .commit(AgentEvent::AgentTurnEnded { turn_id })
+        .await
+        .unwrap();
+    for text in ["M4", "M5", "failed"] {
+        ids.push(
+            actor
+                .accept_input(text.into(), vec![], UserMessageIntent::Normal)
+                .await
+                .unwrap(),
+        );
+    }
+    actor
+        .log
+        .commit(AgentEvent::ErrorOccurred {
+            message: "dispatch".into(),
+            details: Some(serde_json::json!(DispatchFailure {
+                message_ids: vec![ids[5]],
+                turn_id: TurnId::new()
+            })),
+        })
+        .await
+        .unwrap();
+    let accepted_at = actor.log.pending_inputs()[0].accepted_at;
+    drop(actor);
+
+    let mut log = EventLog::new(Box::new(store(path, id, true).await));
+    log.recover().await.unwrap();
+    assert_eq!(log.messages().len(), 1);
+    assert_eq!(user_text(&log.messages()[0]), "merged");
+    assert_eq!(
+        log.pending_inputs()
+            .iter()
+            .map(|p| p.message_id)
+            .collect::<Vec<_>>(),
+        ids[3..5]
+    );
+    assert_eq!(log.pending_inputs()[0].accepted_at, accepted_at);
+    assert!(!path.join("messages.jsonl").exists());
+}
+
+#[tokio::test]
+async fn sqlite_recovery_checks_page_boundary_and_never_appends_on_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let id = SessionId::new();
+    let db = store(path, id, false).await;
+    for i in 0..130 {
+        db.append(AgentEvent::SystemPromptSet {
+            prompt: format!("prompt {i}"),
+        })
+        .await
+        .unwrap();
+    }
+    drop(db);
+    resume(path, id).await.unwrap().close().await.unwrap();
+    let db = rusqlite::Connection::open(path.join("events.sqlite3")).unwrap();
+    let count = || {
+        db.query_row("SELECT COUNT(*) FROM events", [], |r| r.get::<_, i64>(0))
+            .unwrap()
+    };
+    assert_eq!(count(), 132);
+    for (column, replacement, expected) in [
+        ("parent_hash", "'wrong'", "Broken hash chain"),
+        ("hash", "'wrong'", "Invalid event hash"),
+        ("event_type", "'wrong'", "event type mismatch"),
+        ("payload", "x'00'", "Failed to range"),
+        ("seq", "999", "Expected event at seq 128"),
+    ] {
+        let value: rusqlite::types::Value = db
+            .query_row(
+                &format!("SELECT {column} FROM events WHERE seq=128"),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        db.execute(
+            &format!("UPDATE events SET {column}={replacement} WHERE seq=128"),
+            [],
+        )
+        .unwrap();
+        let error = resume(path, id).await.err().expect("corrupt log accepted");
+        assert!(error.to_string().contains(expected), "{error}");
+        assert_eq!(count(), 132);
+        db.execute(
+            &format!("UPDATE events SET {column}=?1 WHERE seq=?2"),
+            rusqlite::params![value, if column == "seq" { 999 } else { 128 }],
+        )
+        .unwrap();
+    }
+    resume(path, id).await.unwrap().close().await.unwrap();
+    assert_eq!(count(), 134);
+}
+
+#[tokio::test]
+async fn sqlite_refused_start_and_acceptance_have_no_visible_side_effects() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let id = SessionId::new();
+    drop(store(path, id, false).await);
+    let db = rusqlite::Connection::open(path.join("events.sqlite3")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER deny_start BEFORE INSERT ON events WHEN NEW.event_type='session.started'
+         BEGIN SELECT RAISE(ABORT, 'start refused'); END;",
+    )
+    .unwrap();
+    assert!(resume(path, id).await.is_err());
+    assert!(
+        store(path, id, true)
+            .await
+            .range(0, 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    db.execute_batch(
+        "DROP TRIGGER deny_start;
+         CREATE TRIGGER deny_input BEFORE INSERT ON events WHEN NEW.event_type='message.accepted'
+         BEGIN SELECT RAISE(ABORT, 'input refused'); END;",
+    )
+    .unwrap();
+    let mut session = resume(path, id).await.unwrap();
+    let mut events = session.subscribe(None).await.unwrap();
+    assert!(matches!(
+        session.submit_input("rejected".into(), vec![]).await,
+        Err(AgentSessionError::StoreError(
+            EventStoreError::AppendFailed(_)
+        ))
+    ));
+    session.close().await.unwrap();
+    assert!(matches!(
+        next_durable_event(&mut events).await,
+        AgentEvent::SessionEnded { .. }
+    ));
+    let log = store(path, id, true).await.range(0, 10).await.unwrap();
+    assert_eq!(log.len(), 2);
+    assert!(matches!(log[0].event, AgentEvent::SessionStarted { .. }));
+    assert!(matches!(log[1].event, AgentEvent::SessionEnded { .. }));
+}
+
+#[tokio::test]
+async fn sqlite_unanswered_tool_call_blocks_resume_until_its_result_exists() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let id = SessionId::new();
+    let db = store(path, id, false).await;
+    let call = dummy_tool_call();
+    let mut message = faux_assistant_message(vec![ContentBlock::ToolCall(call.clone())]);
+    message.usage.cost.total = 0.00003510297500000001;
+    db.append(AgentEvent::ModelStepEnded {
+        step_id: StepId::new(),
+        reason: ModelStepEndReason::ToolUse,
+        assistant_message: Some(message),
+    })
+    .await
+    .unwrap();
+    drop(db);
+    let error = resume(path, id)
+        .await
+        .err()
+        .expect("unpaired call accepted");
+    assert!(
+        error.to_string().contains("incomplete tool results"),
+        "{error}"
+    );
+    let db = store(path, id, true).await;
+    assert_eq!(db.range(0, 10).await.unwrap().len(), 1);
+    db.append(AgentEvent::ToolResultReceived {
+        invocation_id: ToolInvocationId::new(),
+        tool_call_id: call.id,
+        tool_name: call.name,
+        outcome: ToolOutcome::ExecSuccess,
+        content: "result".into(),
+    })
+    .await
+    .unwrap();
+    drop(db);
+    resume(path, id).await.unwrap().close().await.unwrap();
+    let db = store(path, id, true).await;
+    assert_eq!(db.range(0, 10).await.unwrap().len(), 4);
+}
+
+// Run this same test binary as a child. The context hook keeps the first
+// turn active without invoking a model. The parent kills us without Drop.
+#[derive(Default)]
+struct BlockContext(HookId);
+#[async_trait]
+impl crate::hooks::ContextHook for BlockContext {
+    fn id(&self) -> HookId {
+        self.0
+    }
+    async fn transform(
+        &self,
+        _: &HookContext,
+        _: &crate::hooks::ContextView<'_>,
+    ) -> Result<ContextPatch, HookError> {
+        std::future::pending().await
+    }
+}
+
+async fn crash_child(path: &Path, stage: &str) {
+    let id = SessionId::new();
+    let mut config = config(path);
+    let mut hooks = HookRegistry::new();
+    hooks.register(Hook::Context(Arc::new(BlockContext::default())));
+    config.hooks = Arc::new(hooks);
+    let mut session = AgentSession::open(id, "test".into(), String::new(), config, false)
+        .await
+        .unwrap();
+    let mut sub = session.subscribe(None).await.unwrap();
+    let active = session.submit_input("active".into(), vec![]).await.unwrap();
+    while !matches!(
+        next_durable_event(&mut sub).await,
+        AgentEvent::AgentTurnStarted { .. }
+    ) {}
+    let mut pending = None;
+    if stage != "started" {
+        let input = session.submit_input("queued".into(), vec![]).await.unwrap();
+        pending = Some(input);
+        if stage == "withdrawn" {
+            assert!(session.withdraw_pending_input(input).await.unwrap());
+        }
+    }
+    let db = rusqlite::Connection::open(path.join("events.sqlite3")).unwrap();
+    if stage == "transaction" {
+        db.execute_batch("BEGIN IMMEDIATE; UPDATE events SET hash='uncommitted';")
+            .unwrap();
+    }
+    std::fs::write(
+        path.join("snapshot"),
+        serde_json::to_vec(&(id, active, pending)).unwrap(),
+    )
+    .unwrap();
+    std::fs::rename(path.join("snapshot"), path.join("ready")).unwrap();
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    panic!("parent did not terminate child");
+}
+
+#[tokio::test]
+async fn sqlite_crash_recovery() {
+    const STAGE: &str = "KNUTH_SQLITE_CRASH_TEST_STAGE";
+    if let Ok(stage) = std::env::var(STAGE) {
+        crash_child(&std::env::current_dir().unwrap(), &stage).await;
+        return;
+    }
+    for stage in ["started", "accepted", "withdrawn", "transaction"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "harness::tests::sqlite::sqlite_crash_recovery",
+                "--nocapture",
+            ])
+            .env(STAGE, stage)
+            .current_dir(path)
+            .spawn()
+            .unwrap();
+        let ready = path.join("ready");
+        let result = timeout(Duration::from_secs(10), async {
+            while !ready.exists() {
+                assert!(
+                    child.try_wait().unwrap().is_none(),
+                    "child exited at {stage}"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        let locked = SqliteEventStore::open(SessionId::new(), path, path, true).await;
+        child.kill().unwrap();
+        child.wait().unwrap();
+        result.unwrap();
+        assert!(
+            locked
+                .unwrap_err()
+                .to_string()
+                .contains("cannot lock session")
+        );
+        let (id, active, pending): (SessionId, MessageId, Option<MessageId>) =
+            serde_json::from_slice(&std::fs::read(ready).unwrap()).unwrap();
+        let mut session = resume(path, id).await.unwrap();
+        assert!(!session.withdraw_pending_input(active).await.unwrap());
+        if let Some(input) = pending {
+            assert_eq!(
+                session.withdraw_pending_input(input).await.unwrap(),
+                stage != "withdrawn"
+            );
+        }
+        session.close().await.unwrap();
+        let events = store(path, id, true).await.range(0, 20).await.unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e.event, AgentEvent::AgentTurnStarted { .. }))
+                .count(),
+            1
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e.event, AgentEvent::ModelStepStarted { .. }))
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e.event, AgentEvent::SessionEnded { .. }))
+                .count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e.event, AgentEvent::PendingInputWithdrawn { .. }))
+                .count(),
+            usize::from(pending.is_some())
+        );
+    }
+}

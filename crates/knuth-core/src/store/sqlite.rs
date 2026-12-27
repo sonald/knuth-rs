@@ -1,0 +1,378 @@
+//! A single ordered event stream per session directory.
+use super::{AgentEvent, EventStore, EventStoreError, StoredEvent};
+use crate::ids::SessionId;
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use std::fs::File;
+use std::path::Path;
+use std::sync::Arc;
+use tokio::sync::Mutex;
+use uuid::Uuid;
+
+type DbResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+const SCHEMA: &str = "
+CREATE TABLE session (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    session_id BLOB NOT NULL UNIQUE,
+    workspace BLOB NOT NULL,
+    created_at TEXT NOT NULL
+) STRICT;
+CREATE TABLE events (
+    seq INTEGER PRIMARY KEY CHECK (seq >= 0),
+    event_id BLOB NOT NULL UNIQUE,
+    timestamp TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    payload BLOB NOT NULL,
+    parent_hash TEXT,
+    hash TEXT NOT NULL
+) STRICT;";
+
+#[derive(Debug)]
+struct SessionLock(File);
+
+impl Drop for SessionLock {
+    fn drop(&mut self) {
+        // Closing our descriptor alone can leave the lock held by a concurrent
+        // fork until exec. Release it explicitly after the connection closes.
+        if let Err(error) = self.0.unlock() {
+            tracing::warn!("Failed to unlock session: {error}");
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Database {
+    conn: Connection,
+    session_id: SessionId,
+    // SQLite locks transactions. This separate lock covers the whole running
+    // session, including recovery and any outstanding blocking operations.
+    _owner: SessionLock,
+}
+
+/// A session can share this store between producers, but has only one owner.
+#[derive(Debug)]
+pub struct SqliteEventStore {
+    db: Arc<Mutex<Database>>,
+}
+
+impl SqliteEventStore {
+    pub async fn open(
+        session_id: SessionId,
+        dir: &Path,
+        workspace: &Path,
+        resume: bool,
+    ) -> Result<Self, EventStoreError> {
+        let dir = dir.to_owned();
+        let workspace = workspace.to_owned();
+        let db = tokio::task::spawn_blocking(move || {
+            Database::open(session_id, &dir, &workspace, resume)
+        })
+        .await
+        .map_err(|err| EventStoreError::OpenFailed(err.to_string()))?
+        .map_err(|err| EventStoreError::OpenFailed(err.to_string()))?;
+        Ok(Self {
+            db: Arc::new(Mutex::new(db)),
+        })
+    }
+
+    async fn run<T: Send + 'static>(
+        &self,
+        op: impl FnOnce(&mut Database) -> DbResult<T> + Send + 'static,
+    ) -> DbResult<T> {
+        // Queue at the async lock, not on Tokio's blocking thread pool.
+        let mut db = self.db.clone().lock_owned().await;
+        tokio::task::spawn_blocking(move || op(&mut db)).await?
+    }
+}
+
+impl Database {
+    fn open(session_id: SessionId, dir: &Path, workspace: &Path, resume: bool) -> DbResult<Self> {
+        let path = dir.join("events.sqlite3");
+        if resume && !path.try_exists()? {
+            return Err(format!("missing SQLite event log: {}", path.display()).into());
+        }
+        let mut options = File::options();
+        options.read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let owner = options.create(true).open(dir.join("events.lock"))?;
+        owner
+            .try_lock()
+            .map_err(|e| format!("cannot lock session {session_id}: {e}"))?;
+        let owner = SessionLock(owner);
+        if !resume {
+            // Exclusive creation also sets private permissions before SQLite opens it.
+            options.create_new(true).open(&path)?;
+        }
+        let mut conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        let id = session_id.as_uuid().into_bytes();
+        let workspace = workspace.as_os_str().as_encoded_bytes();
+        if resume {
+            let matches: bool = conn.query_row(
+                "SELECT session_id = ?1 AND workspace = ?2 FROM session WHERE singleton = 1",
+                params![id, workspace],
+                |row| row.get(0),
+            )?;
+            if !matches {
+                return Err("invalid session or different workspace".into());
+            }
+        }
+        let journal: String = conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
+        if journal != "wal" {
+            return Err("SQLite WAL unavailable".into());
+        }
+        conn.pragma_update(None, "synchronous", "FULL")?;
+        if !resume {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute_batch(SCHEMA)?;
+            tx.execute(
+                "INSERT INTO session (singleton, session_id, workspace, created_at) VALUES (1, ?1, ?2, ?3)",
+                params![id, workspace, Utc::now().to_rfc3339()],
+            )?;
+            tx.commit()?;
+        }
+        Ok(Self {
+            conn,
+            session_id,
+            _owner: owner,
+        })
+    }
+
+    fn check_session(&self, event: &AgentEvent) -> DbResult<()> {
+        if let AgentEvent::SessionStarted { session_id } = event
+            && *session_id != self.session_id
+        {
+            return Err("event belongs to a different session".into());
+        }
+        Ok(())
+    }
+
+    fn append(&mut self, event: AgentEvent) -> DbResult<StoredEvent> {
+        self.check_session(&event)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tail: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT seq, hash FROM events ORDER BY seq DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let (seq, parent) = match tail {
+            Some((last, hash)) => (
+                last.checked_add(1).ok_or("event sequence overflow")?,
+                Some(hash),
+            ),
+            None => (0, None),
+        };
+        let stored = StoredEvent::with_parent_hash(event, seq.try_into()?, parent)?;
+        tx.execute(
+            "INSERT INTO events (seq, event_id, timestamp, event_type, payload, parent_hash, hash)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                seq,
+                stored.id.as_bytes().as_slice(),
+                stored.timestamp.to_rfc3339(),
+                stored.event.event_type(),
+                serde_json::to_vec(&stored.event)?,
+                stored.parent_hash,
+                stored.hash
+            ],
+        )?;
+        tx.commit()?;
+        Ok(stored)
+    }
+
+    fn range(&self, from: u64, limit: usize) -> DbResult<Vec<StoredEvent>> {
+        let Ok(from) = i64::try_from(from) else {
+            return Ok(Vec::new());
+        };
+        let mut statement = self.conn.prepare_cached(
+            "SELECT seq, event_id, timestamp, event_type, payload, parent_hash, hash
+             FROM events WHERE seq >= ?1 ORDER BY seq LIMIT ?2",
+        )?;
+        let mut rows = statement.query(params![from, i64::try_from(limit).unwrap_or(i64::MAX)])?;
+        let mut page = Vec::new();
+        while let Some(row) = rows.next()? {
+            let stream_seq = row.get(0)?;
+            let event: AgentEvent = serde_json::from_slice(row.get_ref(4)?.as_blob()?)?;
+            self.check_session(&event)?;
+            if event.event_type() != row.get_ref(3)?.as_str()? {
+                return Err(format!("event type mismatch at seq {stream_seq}").into());
+            }
+            page.push(StoredEvent {
+                event,
+                stream_seq,
+                id: Uuid::from_slice(row.get_ref(1)?.as_blob()?)?,
+                timestamp: row.get_ref(2)?.as_str()?.parse::<DateTime<Utc>>()?,
+                parent_hash: row.get(5)?,
+                hash: row.get(6)?,
+            });
+        }
+        Ok(page)
+    }
+}
+
+#[async_trait]
+impl EventStore for SqliteEventStore {
+    async fn append(&self, event: AgentEvent) -> Result<StoredEvent, EventStoreError> {
+        self.run(move |db| db.append(event))
+            .await
+            .map_err(|err| EventStoreError::AppendFailed(err.to_string()))
+    }
+
+    async fn range(
+        &self,
+        from_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<StoredEvent>, EventStoreError> {
+        self.run(move |db| db.range(from_seq, limit))
+            .await
+            .map_err(|err| EventStoreError::RangeFailed(err.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn prompt(text: &str) -> AgentEvent {
+        AgentEvent::SystemPromptSet {
+            prompt: text.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn sqlite_session_is_exclusive_and_bound_to_its_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let id = SessionId::new();
+        let other = SessionId::new();
+        std::fs::write(path.join("messages.jsonl"), "legacy").unwrap();
+        assert!(SqliteEventStore::open(id, path, path, true).await.is_err());
+        assert!(!path.join("events.sqlite3").exists());
+        assert!(!path.join("events.lock").exists());
+        let store = SqliteEventStore::open(id, path, path, false).await.unwrap();
+        assert!(SqliteEventStore::open(id, path, path, true).await.is_err());
+        assert!(
+            store
+                .append(AgentEvent::SessionStarted { session_id: other })
+                .await
+                .is_err()
+        );
+        let first = store.append(prompt("test")).await.unwrap();
+        assert_eq!(first.stream_seq, 0);
+        drop(store);
+        assert!(
+            SqliteEventStore::open(other, path, path, true)
+                .await
+                .is_err()
+        );
+        assert!(
+            SqliteEventStore::open(id, path, Path::new("elsewhere"), true)
+                .await
+                .is_err()
+        );
+        assert!(SqliteEventStore::open(id, path, path, false).await.is_err());
+        let reopened = SqliteEventStore::open(id, path, path, true).await.unwrap();
+        assert_eq!(reopened.range(0, 1).await.unwrap()[0].hash, first.hash);
+        assert_eq!(
+            std::fs::read_to_string(path.join("messages.jsonl")).unwrap(),
+            "legacy"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sqlite_close_releases_lock_even_if_a_child_inherited_the_descriptor() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = SessionId::new();
+        let store = SqliteEventStore::open(id, dir.path(), dir.path(), false)
+            .await
+            .unwrap();
+        // try_clone shares the same open file description, as fork does.
+        let inherited = store.run(|db| Ok(db._owner.0.try_clone()?)).await.unwrap();
+        drop(store);
+        let reopened = SqliteEventStore::open(id, dir.path(), dir.path(), true)
+            .await
+            .unwrap();
+        drop(inherited);
+        assert!(
+            SqliteEventStore::open(id, dir.path(), dir.path(), true)
+                .await
+                .is_err()
+        );
+        drop(reopened);
+    }
+
+    #[tokio::test]
+    async fn sqlite_concurrent_appends_and_reopen_share_one_sequence() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = SessionId::new();
+        let store = Arc::new(
+            SqliteEventStore::open(id, dir.path(), dir.path(), false)
+                .await
+                .unwrap(),
+        );
+        let mut tasks = tokio::task::JoinSet::new();
+        for n in 0..64 {
+            let store = store.clone();
+            tasks.spawn(async move { store.append(prompt(&n.to_string())).await.unwrap() });
+        }
+        let mut committed = tasks.join_all().await;
+        committed.sort_by_key(|e| e.stream_seq);
+        drop(store);
+        let store = SqliteEventStore::open(id, dir.path(), dir.path(), true)
+            .await
+            .unwrap();
+        let next = store.append(prompt("after restart")).await.unwrap();
+        assert_eq!(next.stream_seq, 64);
+        committed.push(next);
+        let events = store.range(0, usize::MAX).await.unwrap();
+        store.verify_hash_chain(&events).await.unwrap();
+        assert_eq!(
+            serde_json::to_vec(&events).unwrap(),
+            serde_json::to_vec(&committed).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn sqlite_failed_insert_rolls_back_without_advancing_the_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteEventStore::open(SessionId::new(), dir.path(), dir.path(), false)
+            .await
+            .unwrap();
+        let first = store.append(prompt("before")).await.unwrap();
+        store
+            .run(|db| {
+                let mode: String = db.conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+                let sync: i32 = db.conn.query_row("PRAGMA synchronous", [], |r| r.get(0))?;
+                assert_eq!((mode.as_str(), sync), ("wal", 2));
+                db.conn.execute_batch(
+                    "CREATE TEMP TRIGGER reject AFTER INSERT ON events
+                BEGIN SELECT RAISE(ABORT, 'test failed insert'); END;",
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            store.append(prompt("failed")).await,
+            Err(EventStoreError::AppendFailed(_))
+        ));
+        assert_eq!(store.range(0, 8).await.unwrap().len(), 1);
+        store
+            .run(|db| Ok(db.conn.execute_batch("DROP TRIGGER reject;")?))
+            .await
+            .unwrap();
+        let after = store.append(prompt("after")).await.unwrap();
+        assert_eq!(after.stream_seq, 1);
+        assert_eq!(after.parent_hash, Some(first.hash));
+    }
+}

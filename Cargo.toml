@@ -19,6 +19,7 @@ large_enum_variant = "allow"
 
 
 [workspace.dependencies]
+rusqlite = { version = "0.37", features = ["bundled"] }
 # Async runtime.
 tokio = { version = "1.52.3", features = [
     "macros",

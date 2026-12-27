@@ -17,6 +17,9 @@ use uuid::Uuid;
 use crate::events::*;
 use crate::live::LiveEvent;
 
+mod sqlite;
+pub use sqlite::SqliteEventStore;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredEvent {
     pub event: AgentEvent,
@@ -62,13 +65,25 @@ impl StoredEvent {
         stream_seq: u64,
         parent_event: Option<&StoredEvent>,
     ) -> Result<Self, EventStoreError> {
+        Self::with_parent_hash(
+            event,
+            stream_seq,
+            parent_event.map(|event| event.hash.clone()),
+        )
+    }
+
+    fn with_parent_hash(
+        event: AgentEvent,
+        stream_seq: u64,
+        parent_hash: Option<String>,
+    ) -> Result<Self, EventStoreError> {
         let mut stored_event = StoredEvent {
             event,
             timestamp: Utc::now(),
             stream_seq,
             id: Uuid::now_v7(),
             hash: "".to_string(),
-            parent_hash: parent_event.map(|event| event.hash.clone()),
+            parent_hash,
         };
 
         stored_event.hash = StoredEventHashInput::from(&stored_event).digest()?;
@@ -161,6 +176,8 @@ impl Stream for AgentSubscription {
 
 #[derive(Debug, thiserror::Error)]
 pub enum EventStoreError {
+    #[error("Failed to open event store: {0}")]
+    OpenFailed(String),
     #[error("Failed to append event: {0}")]
     AppendFailed(String),
     #[error("Failed to range events: {0}")]
@@ -175,28 +192,48 @@ pub trait EventStore: Send + Sync + Debug {
     async fn range(&self, from_seq: u64, limit: usize)
     -> Result<Vec<StoredEvent>, EventStoreError>;
     async fn verify_hash_chain(&self, events: &[StoredEvent]) -> Result<(), EventStoreError> {
-        let mut expected_parent_hash: Option<String> = None;
-
+        let mut chain = EventChain::default();
         for event in events {
-            if event.parent_hash != expected_parent_hash {
-                return Err(EventStoreError::RangeFailed(format!(
-                    "Broken hash chain at seq {}: expected parent {:?}, got {:?}",
-                    event.stream_seq, expected_parent_hash, event.parent_hash,
-                )));
-            }
-
-            let expected_hash = StoredEventHashInput::from(event).digest()?;
-
-            if event.hash != expected_hash {
-                return Err(EventStoreError::RangeFailed(format!(
-                    "Invalid event hash at seq {}: expected {}, got {}",
-                    event.stream_seq, expected_hash, event.hash,
-                )));
-            }
-
-            expected_parent_hash = Some(event.hash.clone());
+            chain.verify_next(event)?;
         }
+        Ok(())
+    }
+}
 
+/// Carries verification state across pages of a session, starting at sequence zero.
+#[derive(Debug, Default)]
+pub struct EventChain {
+    next_seq: u64,
+    parent_hash: Option<String>,
+}
+
+impl EventChain {
+    pub fn next_seq(&self) -> u64 {
+        self.next_seq
+    }
+
+    pub fn verify_next(&mut self, event: &StoredEvent) -> Result<(), EventStoreError> {
+        let seq = event.stream_seq;
+        if seq != self.next_seq {
+            return Err(EventStoreError::RangeFailed(format!(
+                "Expected event at seq {}, got {seq}",
+                self.next_seq
+            )));
+        }
+        if event.parent_hash != self.parent_hash {
+            return Err(EventStoreError::RangeFailed(format!(
+                "Broken hash chain at seq {seq}"
+            )));
+        }
+        if event.hash != StoredEventHashInput::from(event).digest()? {
+            return Err(EventStoreError::RangeFailed(format!(
+                "Invalid event hash at seq {seq}"
+            )));
+        }
+        self.next_seq = seq
+            .checked_add(1)
+            .ok_or_else(|| EventStoreError::RangeFailed("event sequence overflow".into()))?;
+        self.parent_hash = Some(event.hash.clone());
         Ok(())
     }
 }
@@ -263,27 +300,37 @@ mod tests {
 
     #[tokio::test]
     async fn append_builds_a_verifiable_hash_chain() {
-        let store = InMemoryEventStore::new();
-        store
-            .append(AgentEvent::SessionStarted {
-                session_id: SessionId::new(),
-            })
+        let id = SessionId::new();
+        let dir = tempfile::tempdir().unwrap();
+        let sqlite = SqliteEventStore::open(id, dir.path(), dir.path(), false)
             .await
             .unwrap();
-        store
-            .append(AgentEvent::SystemPromptSet {
-                prompt: "be brief".to_string(),
-            })
-            .await
-            .unwrap();
+        for store in [&InMemoryEventStore::new() as &dyn EventStore, &sqlite] {
+            assert!(store.range(0, 1).await.unwrap().is_empty());
+            let first = store
+                .append(AgentEvent::SessionStarted { session_id: id })
+                .await
+                .unwrap();
+            store
+                .append(AgentEvent::SystemPromptSet {
+                    prompt: "be brief".to_string(),
+                })
+                .await
+                .unwrap();
 
-        let events = store.range(0, 16).await.unwrap();
-        store.verify_hash_chain(&events).await.unwrap();
+            let events = store.range(0, 16).await.unwrap();
+            store.verify_hash_chain(&events).await.unwrap();
 
-        assert_eq!(events[0].stream_seq, 0);
-        assert_eq!(events[1].stream_seq, 1);
-        assert_eq!(events[1].parent_hash.as_ref(), Some(&events[0].hash));
-        assert!(events[0].parent_hash.is_none());
+            assert_eq!(events[0].stream_seq, 0);
+            assert_eq!(events[1].stream_seq, 1);
+            assert_eq!(events[1].parent_hash.as_ref(), Some(&events[0].hash));
+            assert!(events[0].parent_hash.is_none());
+            assert_eq!(first.id, events[0].id);
+            assert_eq!(first.timestamp, events[0].timestamp);
+            assert_eq!(store.range(1, 1).await.unwrap()[0].id, events[1].id);
+            assert!(store.range(0, 0).await.unwrap().is_empty());
+            assert!(store.range(2, 8).await.unwrap().is_empty());
+        }
     }
 
     #[tokio::test]

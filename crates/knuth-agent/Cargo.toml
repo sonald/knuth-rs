@@ -23,6 +23,8 @@ base64 = "0.22"
 bitflags = { version = "2.13.1", features = ["serde"] }
 
 [dev-dependencies]
+tempfile = "3"
+rusqlite = { workspace = true }
 uuid = { workspace = true }
 
 [lints]
