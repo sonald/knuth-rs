@@ -216,8 +216,17 @@ async fn build_session(
         workspace,
         session_dir,
     };
-    let mut session = if persist || resume {
-        AgentSession::open(session_id, "test".into(), "test".into(), config, resume)
+    let mut session = if resume {
+        AgentSession::resume_with_required_system_prompt(
+            session_id,
+            "test".into(),
+            "test".into(),
+            config,
+        )
+        .await
+        .with_context(|| format!("resuming session {session_id}"))?
+    } else if persist {
+        AgentSession::open(session_id, "test".into(), "test".into(), config, false)
             .await
             .with_context(|| format!("opening session {session_id}"))?
     } else {
@@ -225,7 +234,9 @@ async fn build_session(
     };
 
     let subscription = session.subscribe(None).await?;
-    session.set_system_prompt(build_system_prompt()).await?;
+    if !resume {
+        session.set_system_prompt(build_system_prompt()).await?;
+    }
     Ok((session, subscription))
 }
 

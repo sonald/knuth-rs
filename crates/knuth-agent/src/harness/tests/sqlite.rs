@@ -18,6 +18,133 @@ async fn resume(dir: &Path, id: SessionId) -> std::io::Result<AgentSession> {
     AgentSession::open(id, "test".into(), String::new(), config(dir), true).await
 }
 
+async fn strict_resume(path: &Path, id: SessionId) -> std::io::Result<AgentSession> {
+    AgentSession::resume_with_required_system_prompt(id, "test".into(), String::new(), config(path))
+        .await
+}
+
+#[tokio::test]
+async fn sqlite_strict_resume_rejects_incomplete_history_before_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let id = SessionId::new();
+    drop(store(path, id, false).await);
+    for expected in [0, 1, 2] {
+        let error = strict_resume(path, id)
+            .await
+            .err()
+            .expect("missing prompt accepted");
+        assert!(error.to_string().contains("no committed system prompt"));
+        let db = store(path, id, true).await;
+        assert_eq!(db.range(0, 10).await.unwrap().len(), expected);
+        match expected {
+            0 => db
+                .append(AgentEvent::SessionStarted { session_id: id })
+                .await
+                .unwrap(),
+            1 => db
+                .append(AgentEvent::SessionEnded {
+                    reason: SessionEndReason::Success,
+                })
+                .await
+                .unwrap(),
+            _ => break,
+        };
+    }
+    // Generic callers may still open the same log without a system prompt.
+    resume(path, id).await.unwrap().close().await.unwrap();
+}
+
+#[tokio::test]
+async fn sqlite_strict_resume_keeps_last_prompt_and_does_not_dispatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let id = SessionId::new();
+    let mut session = AgentSession::open(id, "test".into(), String::new(), config(path), false)
+        .await
+        .unwrap();
+    for prompt in ["P0", "P1", ""] {
+        session.set_system_prompt(prompt.into()).await.unwrap();
+    }
+    session.close().await.unwrap();
+    let pending = MessageId::new();
+    let db = store(path, id, true).await;
+    db.append(AgentEvent::MessageAccepted {
+        message_id: pending,
+        content: UserContent::Text("queued".into()),
+        intent: UserMessageIntent::Normal,
+    })
+    .await
+    .unwrap();
+    drop(db);
+    for _ in 0..2 {
+        strict_resume(path, id)
+            .await
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
+    }
+    let db = store(path, id, true).await;
+    let events = db.range(0, 20).await.unwrap();
+    let prompts: Vec<_> = events
+        .iter()
+        .filter_map(|e| match &e.event {
+            AgentEvent::SystemPromptSet { prompt } => Some(prompt.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(prompts, ["P0", "P1", ""]);
+    assert_eq!(events.len(), 10);
+    for pair in events[6..].chunks_exact(2) {
+        assert!(matches!(pair[0].event, AgentEvent::SessionStarted { .. }));
+        assert!(matches!(pair[1].event, AgentEvent::SessionEnded { .. }));
+    }
+    let mut log = EventLog::new(Box::new(db));
+    log.recover().await.unwrap();
+    assert_eq!(log.committed_system_prompt(), Some(""));
+    assert_eq!(log.pending_inputs()[0].message_id, pending);
+}
+
+#[tokio::test]
+async fn sqlite_prompt_write_failure_is_reported_and_never_ends_in_success() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let id = SessionId::new();
+    let mut session = AgentSession::open(id, "test".into(), String::new(), config(path), false)
+        .await
+        .unwrap();
+    let mut events = session.subscribe(None).await.unwrap();
+    let db = rusqlite::Connection::open(path.join("events.sqlite3")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER deny_prompt BEFORE INSERT ON events WHEN NEW.event_type='system_prompt.set'
+         BEGIN SELECT RAISE(ABORT, 'prompt refused'); END;",
+    )
+    .unwrap();
+    drop(db);
+    assert!(matches!(
+        session.set_system_prompt("P0".into()).await,
+        Err(AgentSessionError::StoreError(EventStoreError::AppendFailed(message)))
+            if message.contains("prompt refused")
+    ));
+    assert!(matches!(
+        next_durable_event(&mut events).await,
+        AgentEvent::SessionEnded {
+            reason: SessionEndReason::Error
+        }
+    ));
+    session.close().await.unwrap();
+    assert!(strict_resume(path, id).await.is_err());
+    let rows = store(path, id, true).await.range(0, 10).await.unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(matches!(
+        rows[1].event,
+        AgentEvent::SessionEnded {
+            reason: SessionEndReason::Error
+        }
+    ));
+}
+
 #[tokio::test]
 async fn sqlite_replay_restores_only_pending_inputs_and_one_effective_message() {
     let dir = tempfile::tempdir().unwrap();
@@ -28,7 +155,7 @@ async fn sqlite_replay_restores_only_pending_inputs_and_one_effective_message() 
         config(path),
         EventLog::new(Box::new(store(path, id, false).await)),
     );
-    actor.initialize().await.unwrap();
+    actor.initialize(OpenMode::Create).await.unwrap();
     let mut ids = Vec::new();
     for text in ["M1", "M2", "M3"] {
         ids.push(

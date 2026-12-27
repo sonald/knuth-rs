@@ -81,7 +81,12 @@ impl EventLog {
     }
 
     pub fn system_prompt(&self) -> &str {
-        &self.state.conversation.system_prompt
+        self.committed_system_prompt().unwrap_or_default()
+    }
+
+    /// An explicitly empty prompt is distinct from a missing SystemPromptSet.
+    pub(crate) fn committed_system_prompt(&self) -> Option<&str> {
+        self.state.conversation.system_prompt.as_deref()
     }
 
     pub fn messages(&self) -> &[Message] {
@@ -204,7 +209,7 @@ impl PendingInputs {
 #[derive(Debug, Default)]
 pub(crate) struct ConversationState {
     messages: Vec<Message>,
-    system_prompt: String,
+    system_prompt: Option<String>,
     unanswered_calls: HashSet<String>,
 }
 
@@ -271,7 +276,7 @@ impl ConversationState {
                 }));
             }
             AgentEvent::SystemPromptSet { prompt } => {
-                self.system_prompt.clone_from(prompt);
+                self.system_prompt = Some(prompt.clone());
             }
             _ => {}
         }
@@ -283,7 +288,7 @@ impl std::fmt::Display for ConversationState {
         write!(
             f,
             "ConversationState (system_prompt: {} chars, {} messages)",
-            self.system_prompt.len(),
+            self.system_prompt.as_deref().map_or(0, str::len),
             self.messages.len()
         )?;
         for (i, message) in self.messages.iter().enumerate() {
@@ -304,6 +309,24 @@ mod tests {
 
     fn mk_log() -> EventLog {
         EventLog::new(Box::new(InMemoryEventStore::new()))
+    }
+
+    #[tokio::test]
+    async fn prompt_presence_and_last_value_survive_replay() {
+        let mut log = mk_log();
+        log.recover().await.unwrap();
+        assert_eq!(log.committed_system_prompt(), None);
+        assert_eq!(log.system_prompt(), "");
+        for prompt in ["P0", "P1", ""] {
+            log.commit(AgentEvent::SystemPromptSet {
+                prompt: prompt.into(),
+            })
+            .await
+            .unwrap();
+            assert_eq!(log.committed_system_prompt(), Some(prompt));
+            log.recover().await.unwrap();
+            assert_eq!(log.committed_system_prompt(), Some(prompt));
+        }
     }
 
     #[derive(Debug, Default)]

@@ -132,7 +132,10 @@ pub enum AgentActorMessage {
 }
 
 pub enum AgentCommand {
-    SetSystemPrompt(String),
+    SetSystemPrompt {
+        prompt: String,
+        reply: oneshot::Sender<Result<(), AgentSessionError>>,
+    },
     SubmitInput {
         intent: UserMessageIntent,
         input: String,
@@ -158,7 +161,7 @@ pub enum AgentCommand {
 impl std::fmt::Display for AgentCommand {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            AgentCommand::SetSystemPrompt(prompt) => write!(f, "SetSystemPrompt({})", prompt),
+            AgentCommand::SetSystemPrompt { .. } => write!(f, "SetSystemPrompt"),
             AgentCommand::SubmitInput { .. } => write!(f, "SubmitInput"),
             AgentCommand::WithdrawPendingInput { message_id, .. } => {
                 write!(f, "WithdrawPendingInput(message_id={})", message_id.short())
@@ -235,6 +238,7 @@ pub(crate) struct AgentActor {
     generation: Generation,
 
     turn: TurnState,
+    end_reason: SessionEndReason,
 }
 
 #[async_trait]
@@ -318,11 +322,10 @@ impl Actor for AgentActor {
     }
 
     async fn on_stop(&mut self, _ctx: &mut ActorContext<Self::Message>) {
-        //TODO: reason comes from handle() break result
         match self
             .log
             .commit(AgentEvent::SessionEnded {
-                reason: SessionEndReason::Success,
+                reason: self.end_reason.clone(),
             })
             .await
         {
@@ -352,12 +355,20 @@ impl AgentActor {
             log,
             generation: Generation::new(),
             turn: TurnState::Idle,
+            end_reason: SessionEndReason::Success,
         }
     }
 
     // Complete recovery before spawning: on_stop must never append to a rejected log.
-    async fn initialize(&mut self) -> Result<(), EventStoreError> {
+    async fn initialize(&mut self, mode: OpenMode) -> Result<(), EventStoreError> {
         self.log.recover().await?;
+        if matches!(mode, OpenMode::ResumeWithRequiredSystemPrompt)
+            && self.log.committed_system_prompt().is_none()
+        {
+            return Err(EventStoreError::OpenFailed(
+                "session initialization incomplete: no committed system prompt".into(),
+            ));
+        }
         self.log
             .commit(AgentEvent::SessionStarted {
                 session_id: self.id,
@@ -420,10 +431,17 @@ impl AgentActor {
                 let _ = reply.send(result);
             }
             AgentCommand::Subscribe { reply, from_seq } => self.subscribe(reply, from_seq).await?,
-            AgentCommand::SetSystemPrompt(prompt) => {
-                self.log
+            AgentCommand::SetSystemPrompt { prompt, reply } => {
+                let result = self
+                    .log
                     .commit(AgentEvent::SystemPromptSet { prompt })
-                    .await?;
+                    .await;
+                if result.is_err() {
+                    // A failed write is fatal even if the caller dropped the receiver.
+                    self.end_reason = SessionEndReason::Error;
+                    ctx.shutdown.cancel();
+                }
+                let _ = reply.send(result.map(|_| ()).map_err(AgentSessionError::from));
             }
             AgentCommand::Interrupt {
                 turn_id,
@@ -1250,6 +1268,13 @@ fn build_message_from_hints(hints: Vec<UserContent>) -> Option<UserContent> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum OpenMode {
+    Create,
+    Resume,
+    ResumeWithRequiredSystemPrompt,
+}
+
 pub struct AgentSession {
     pub id: SessionId,
     pub name: String,
@@ -1268,9 +1293,14 @@ impl AgentSession {
         description: String,
         config: AgentConfig,
     ) -> Self {
-        Self::start(AgentActor::new(id, config), name, description)
-            .await
-            .expect("a fresh in-memory session has an empty, writable event log")
+        Self::start(
+            AgentActor::new(id, config),
+            name,
+            description,
+            OpenMode::Create,
+        )
+        .await
+        .expect("a fresh in-memory session has an empty, writable event log")
     }
 
     /// Open a session bound to its workspace. Recovery projects the SQLite stream
@@ -1282,11 +1312,45 @@ impl AgentSession {
         config: AgentConfig,
         resume: bool,
     ) -> std::io::Result<Self> {
+        let mode = if resume {
+            OpenMode::Resume
+        } else {
+            OpenMode::Create
+        };
+        Self::open_sqlite(id, name, description, config, mode).await
+    }
+
+    /// Require a previously committed prompt before recording a new SessionStarted.
+    /// Recovery never dispatches queued inputs.
+    pub async fn resume_with_required_system_prompt(
+        id: SessionId,
+        name: String,
+        description: String,
+        config: AgentConfig,
+    ) -> std::io::Result<Self> {
+        Self::open_sqlite(
+            id,
+            name,
+            description,
+            config,
+            OpenMode::ResumeWithRequiredSystemPrompt,
+        )
+        .await
+    }
+
+    async fn open_sqlite(
+        id: SessionId,
+        name: String,
+        description: String,
+        config: AgentConfig,
+        mode: OpenMode,
+    ) -> std::io::Result<Self> {
+        let resume = !matches!(mode, OpenMode::Create);
         let store = SqliteEventStore::open(id, &config.session_dir, &config.workspace, resume)
             .await
             .map_err(std::io::Error::other)?;
         let actor = AgentActor::with_log(id, config, EventLog::new(Box::new(store)));
-        Self::start(actor, name, description)
+        Self::start(actor, name, description, mode)
             .await
             .map_err(std::io::Error::other)
     }
@@ -1295,8 +1359,9 @@ impl AgentSession {
         mut actor: AgentActor,
         name: String,
         description: String,
+        mode: OpenMode,
     ) -> Result<Self, EventStoreError> {
-        actor.initialize().await?;
+        actor.initialize(mode).await?;
         let id = actor.id;
         let runtime = spawn_actor(actor, 100).await;
 
@@ -1377,14 +1442,14 @@ impl AgentSession {
             .await?)
     }
 
+    /// Success confirms both append and projection. Losing the reply does not undo a commit.
     pub async fn set_system_prompt(&mut self, prompt: String) -> Result<(), AgentSessionError> {
-        Ok(self
-            .runtime
+        self.runtime
             .handle()
-            .send(AgentActorMessage::Command(AgentCommand::SetSystemPrompt(
-                prompt,
-            )))
-            .await?)
+            .ask(|reply| {
+                AgentActorMessage::Command(AgentCommand::SetSystemPrompt { prompt, reply })
+            })
+            .await?
     }
 
     pub async fn close(self) -> Result<(), AgentSessionError> {
@@ -1940,6 +2005,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn setting_prompt_waits_for_append_and_publication() {
+        use knuth_core::{EventStore, StoredEvent};
+        use tokio::sync::Notify;
+
+        #[derive(Debug, Default)]
+        struct Gate {
+            store: InMemoryEventStore,
+            entered: Arc<Notify>,
+            release: Arc<Notify>,
+        }
+
+        #[async_trait]
+        impl EventStore for Gate {
+            async fn append(&self, event: AgentEvent) -> Result<StoredEvent, EventStoreError> {
+                if matches!(event, AgentEvent::SystemPromptSet { .. }) {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                }
+                self.store.append(event).await
+            }
+
+            async fn range(
+                &self,
+                from: u64,
+                limit: usize,
+            ) -> Result<Vec<StoredEvent>, EventStoreError> {
+                self.store.range(from, limit).await
+            }
+        }
+
+        let gate = Gate::default();
+        let entered = gate.entered.clone();
+        let release = gate.release.clone();
+        let actor = AgentActor::with_log(
+            SessionId::new(),
+            test_config(passthrough_engine()),
+            EventLog::new(Box::new(gate)),
+        );
+        let mut session =
+            AgentSession::start(actor, "test".into(), String::new(), OpenMode::Create)
+                .await
+                .unwrap();
+        let mut sub = session.subscribe(None).await.unwrap();
+        {
+            let mut set = std::pin::pin!(session.set_system_prompt("P0".into()));
+            assert!(futures::poll!(&mut set).is_pending());
+            timeout(Duration::from_secs(5), entered.notified())
+                .await
+                .unwrap();
+            assert!(futures::poll!(&mut set).is_pending());
+            release.notify_one();
+            timeout(Duration::from_secs(5), set).await.unwrap().unwrap();
+        }
+        // EventLog publishes after applying the prompt and before acknowledging.
+        let std::task::Poll::Ready(Some(SessionEvent::Durable(stored))) =
+            futures::poll!(sub.next())
+        else {
+            panic!("prompt was acknowledged before publication");
+        };
+        assert!(matches!(stored.event, AgentEvent::SystemPromptSet { prompt } if prompt == "P0"));
+        session.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn stale_step_completion_is_not_published() {
         let actor = AgentActor::new(SessionId::new(), test_config(passthrough_engine()));
         let runtime = spawn_actor(actor, 8).await;
@@ -1966,10 +2095,14 @@ mod tests {
             .unwrap();
         runtime
             .handle()
-            .send(AgentActorMessage::Command(AgentCommand::SetSystemPrompt(
-                "after stale completion".to_string(),
-            )))
+            .ask(|reply| {
+                AgentActorMessage::Command(AgentCommand::SetSystemPrompt {
+                    prompt: "after stale completion".to_string(),
+                    reply,
+                })
+            })
             .await
+            .unwrap()
             .unwrap();
 
         assert!(matches!(
@@ -2039,10 +2172,14 @@ mod tests {
             .unwrap();
         runtime
             .handle()
-            .send(AgentActorMessage::Command(AgentCommand::SetSystemPrompt(
-                "after stale tool completion".to_string(),
-            )))
+            .ask(|reply| {
+                AgentActorMessage::Command(AgentCommand::SetSystemPrompt {
+                    prompt: "after stale tool completion".to_string(),
+                    reply,
+                })
+            })
             .await
+            .unwrap()
             .unwrap();
 
         let event = next_durable_event(&mut sub).await;
@@ -2435,7 +2572,7 @@ mod tests {
             .map(|p| p.message_id)
             .collect();
         assert_eq!(live_ids, [first, last]);
-        actor.initialize().await.unwrap();
+        actor.initialize(OpenMode::Resume).await.unwrap();
 
         let queue = actor.log.pending_inputs();
         assert_eq!(queue.len(), 2);
@@ -2476,9 +2613,10 @@ mod tests {
             faux_assistant_message(vec![faux_text("first")]),
             faux_assistant_message(vec![faux_text("second")]),
         ]);
-        let mut session = AgentSession::start(actor, "test".into(), String::new())
-            .await
-            .unwrap();
+        let mut session =
+            AgentSession::start(actor, "test".into(), String::new(), OpenMode::Resume)
+                .await
+                .unwrap();
         let mut sub = session.subscribe(None).await.unwrap();
         let second_id = session.submit_input("next".into(), vec![]).await.unwrap();
 
@@ -2839,9 +2977,10 @@ mod tests {
             .accept_input("reject".into(), vec![], UserMessageIntent::Normal)
             .await
             .unwrap();
-        let mut session = AgentSession::start(actor, "test".into(), String::new())
-            .await
-            .unwrap();
+        let mut session =
+            AgentSession::start(actor, "test".into(), String::new(), OpenMode::Resume)
+                .await
+                .unwrap();
         let last = session.submit_input("last".into(), vec![]).await.unwrap();
 
         let mut started = vec![];
@@ -2958,7 +3097,7 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(
-            actor.initialize().await,
+            actor.initialize(OpenMode::Resume).await,
             Err(EventStoreError::RangeFailed(_))
         ));
         assert_eq!(actor.log.pending_inputs()[0].message_id, id);
