@@ -470,15 +470,17 @@ impl AgentActor {
         &mut self,
         ctx: &mut ActorContext<AgentActorMessage>,
     ) -> Result<(), AgentSessionError> {
-        if !matches!(self.turn, TurnState::Idle) {
-            return Ok(());
+        while matches!(self.turn, TurnState::Idle) {
+            let Some(input) = self.pending_input_queue.pop_front() else {
+                break;
+            };
+            self.start_turn_from_input(input, ctx).await?;
+            // A lost mailbox would make every remaining input fail in prepare_context.
+            if ctx.upgrade().is_none() {
+                break;
+            }
         }
-
-        let Some(input) = self.pending_input_queue.pop_front() else {
-            return Ok(());
-        };
-
-        self.start_turn_from_input(input, ctx).await
+        Ok(())
     }
 
     async fn start_turn_from_input(
@@ -491,15 +493,31 @@ impl AgentActor {
         self.log
             .commit(AgentEvent::AgentTurnStarted { turn_id })
             .await?;
-        self.log
-            .commit(AgentEvent::UserMessageCommitted {
-                message_id: input.message_id,
-                content: input.content,
-                intent: input.intent,
-            })
-            .await?;
+        let message_id = input.message_id;
+        let result = async {
+            self.log
+                .commit(AgentEvent::UserMessageCommitted {
+                    message_id,
+                    content: input.content,
+                    intent: input.intent,
+                })
+                .await?;
+            self.continue_step(turn_id, ctx).await
+        }
+        .await;
 
-        self.continue_step(turn_id, ctx).await
+        if let Err(error) = result {
+            self.log
+                .commit(AgentEvent::ErrorOccurred {
+                    message: error.to_string(),
+                    details: Some(
+                        serde_json::json!({ "message_id": message_id, "turn_id": turn_id }),
+                    ),
+                })
+                .await?;
+            self.close_turn_without_dispatch(turn_id).await?;
+        }
+        Ok(())
     }
 
     fn assemble_context(&self) -> ai::Context {
@@ -625,12 +643,19 @@ impl AgentActor {
         turn_id: TurnId,
         ctx: &mut ActorContext<AgentActorMessage>,
     ) -> Result<(), AgentSessionError> {
+        self.close_turn_without_dispatch(turn_id).await?;
+        self.try_dispatch_next_input(ctx).await
+    }
+
+    async fn close_turn_without_dispatch(
+        &mut self,
+        turn_id: TurnId,
+    ) -> Result<(), AgentSessionError> {
         self.log
             .commit(AgentEvent::AgentTurnEnded { turn_id })
             .await?;
-
         self.turn = TurnState::Idle;
-        self.try_dispatch_next_input(ctx).await
+        Ok(())
     }
 
     async fn handle_step_ended(
@@ -2358,11 +2383,10 @@ mod tests {
             next_durable_event(&mut events).await,
             AgentEvent::MessageAccepted { message_id, .. } if message_id == id
         ));
-        assert!(flow.is_break());
-        assert!(matches!(
-            next_durable_event(&mut events).await,
-            AgentEvent::AgentTurnStarted { .. }
-        ));
+        assert!(flow.is_continue());
+        let AgentEvent::AgentTurnStarted { turn_id } = next_durable_event(&mut events).await else {
+            panic!("expected a started turn");
+        };
         assert!(matches!(
             next_durable_event(&mut events).await,
             AgentEvent::UserMessageCommitted { message_id, .. } if message_id == id
@@ -2371,6 +2395,101 @@ mod tests {
             next_durable_event(&mut events).await,
             AgentEvent::ErrorOccurred { message, .. } if message.contains("actor mailbox is gone")
         ));
+        assert!(matches!(
+            next_durable_event(&mut events).await,
+            AgentEvent::AgentTurnEnded { turn_id: ended } if ended == turn_id
+        ));
+        assert!(matches!(actor.turn, TurnState::Idle));
+    }
+
+    #[tokio::test]
+    async fn dispatch_failure_does_not_drain_queue_without_mailbox() {
+        let mut actor = AgentActor::new(SessionId::new(), test_config(passthrough_engine()));
+        actor
+            .accept_input("first".into(), vec![], UserMessageIntent::Normal)
+            .await
+            .unwrap();
+        let next = actor
+            .accept_input("next".into(), vec![], UserMessageIntent::Normal)
+            .await
+            .unwrap();
+        let mut ctx = crate::actor::test_actor_context();
+        actor.try_dispatch_next_input(&mut ctx).await.unwrap();
+
+        assert_eq!(actor.pending_input_queue.len(), 1);
+        assert_eq!(actor.pending_input_queue[0].message_id, next);
+    }
+
+    #[tokio::test]
+    async fn dispatch_failure_skips_only_the_rejected_input() {
+        use knuth_core::{EventStore, StoredEvent};
+
+        #[derive(Debug, Default)]
+        struct RejectOneInput(InMemoryEventStore);
+
+        #[async_trait]
+        impl EventStore for RejectOneInput {
+            async fn append(&self, event: AgentEvent) -> Result<StoredEvent, EventStoreError> {
+                if matches!(&event, AgentEvent::UserMessageCommitted { content, .. }
+                    if content.to_string() == "reject")
+                {
+                    return Err(EventStoreError::AppendFailed("rejected input".into()));
+                }
+                self.0.append(event).await
+            }
+
+            async fn range(
+                &self,
+                from: u64,
+                limit: usize,
+            ) -> Result<Vec<StoredEvent>, EventStoreError> {
+                self.0.range(from, limit).await
+            }
+        }
+
+        let _guard = faux_lock().await;
+        clear_faux_responses();
+        let mut actor = AgentActor::new(SessionId::new(), test_config(passthrough_engine()));
+        actor.log = EventLog::new(Box::new(RejectOneInput::default()));
+        let mut events = actor.log.subscribe(SUBSCRIPTION_BUFFER);
+        let first = actor
+            .accept_input("first".into(), vec![], UserMessageIntent::Normal)
+            .await
+            .unwrap();
+        let rejected = actor
+            .accept_input("reject".into(), vec![], UserMessageIntent::Normal)
+            .await
+            .unwrap();
+        let mut session = AgentSession::start(actor, "test".into(), String::new()).await;
+        let last = session.submit_input("last".into(), vec![]).await.unwrap();
+
+        let mut started = vec![];
+        let mut ended = vec![];
+        let mut committed = vec![];
+        let mut errors = vec![];
+        let mut steps = 0;
+        while ended.len() < 3 {
+            match next_durable_event(&mut events).await {
+                AgentEvent::AgentTurnStarted { turn_id } => started.push(turn_id),
+                AgentEvent::UserMessageCommitted { message_id, .. } => committed.push(message_id),
+                AgentEvent::ErrorOccurred { details, .. } => errors.push(details.unwrap()),
+                AgentEvent::ModelStepEnded {
+                    reason: ModelStepEndReason::Success,
+                    ..
+                } => steps += 1,
+                AgentEvent::AgentTurnEnded { turn_id } => ended.push(turn_id),
+                _ => {}
+            }
+        }
+        assert_eq!(ended, started);
+        assert_eq!(committed, [first, last]);
+        assert_eq!(steps, 2);
+        assert_eq!(
+            errors,
+            [serde_json::json!({"message_id": rejected, "turn_id": started[1]})]
+        );
+        assert!(!session.withdraw_pending_input(rejected).await.unwrap());
+        session.close().await.unwrap();
     }
 
     fn failing_event_log() -> EventLog {
