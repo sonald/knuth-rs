@@ -1,3 +1,5 @@
+mod step_tools;
+
 use ai::{Message, ToolResultMessage, ToolResultRole, UserContentBlock, UserMessage, UserRole};
 use knuth_core::{
     AgentEvent, AgentSubscription, EventChain, EventStore, EventStoreError, LiveEvent,
@@ -37,6 +39,20 @@ impl EventLog {
 
     /// Replay once into a fresh projection. A read failure leaves the live state intact.
     pub(crate) async fn recover(&mut self) -> Result<(), EventStoreError> {
+        let state = self.replay_candidate().await?;
+        // Admission still uses the existing conversation check.
+        if !state.conversation.unanswered_calls.is_empty() {
+            return Err(EventStoreError::OpenFailed(format!(
+                "incomplete tool results for {:?}; cannot safely resume",
+                state.conversation.unanswered_calls
+            )));
+        }
+        self.state = state;
+        Ok(())
+    }
+
+    /// Build evidence even for a log that cannot be opened for execution.
+    pub(crate) async fn replay_candidate(&self) -> Result<AgentState, EventStoreError> {
         const PAGE_SIZE: usize = 128;
         let mut state = AgentState::default();
         let mut chain = EventChain::default();
@@ -50,16 +66,7 @@ impl EventLog {
                 state.apply_event(&stored);
             }
         }
-        // A crash can leave the assistant's tool calls without their results.
-        // Never reissue those tools or feed an incomplete exchange to a model.
-        if !state.conversation.unanswered_calls.is_empty() {
-            return Err(EventStoreError::OpenFailed(format!(
-                "incomplete tool results for {:?}; cannot safely resume",
-                state.conversation.unanswered_calls
-            )));
-        }
-        self.state = state;
-        Ok(())
+        Ok(state)
     }
 
     pub async fn commit(&mut self, event: AgentEvent) -> Result<StoredEvent, EventStoreError> {
@@ -97,6 +104,11 @@ impl EventLog {
         &self.state.conversation
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn step_tools(&self) -> &step_tools::StepToolProgressIndex {
+        &self.state.step_tools
+    }
+
     pub(crate) fn pending_inputs(&self) -> &VecDeque<PendingInput> {
         &self.state.pending.queue
     }
@@ -119,7 +131,8 @@ impl EventLog {
 
 /// All state derived from the session stream. No I/O or runtime handles.
 #[derive(Debug, Default)]
-struct AgentState {
+pub(crate) struct AgentState {
+    pub(crate) step_tools: step_tools::StepToolProgressIndex,
     conversation: ConversationState,
     pending: PendingInputs,
 }
@@ -128,6 +141,9 @@ impl AgentState {
     fn apply_event(&mut self, stored: &StoredEvent) {
         self.conversation.apply_event(stored);
         self.pending.apply_event(stored);
+        // Result evidence refers to the just-appended conversation message.
+        self.step_tools
+            .apply_event(stored, &self.conversation.messages);
     }
 }
 
@@ -416,6 +432,7 @@ mod tests {
             ..Default::default()
         }));
         let id = MessageId::new();
+        let step_id = knuth_core::ids::StepId::new();
         for event in [
             AgentEvent::SystemPromptSet {
                 prompt: "early".into(),
@@ -426,6 +443,7 @@ mod tests {
                 intent: UserMessageIntent::Normal,
             },
             AgentEvent::PendingInputWithdrawn { message_id: id },
+            AgentEvent::ModelStepStarted { step_id },
             AgentEvent::SystemPromptSet {
                 prompt: "latest".into(),
             },
@@ -438,6 +456,7 @@ mod tests {
         ));
         assert!(log.pending_inputs().is_empty());
         assert_eq!(log.system_prompt(), "latest");
+        assert!(log.step_tools().step(step_id).is_some());
     }
 
     #[tokio::test]
