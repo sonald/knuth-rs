@@ -326,10 +326,39 @@ async fn sqlite_unanswered_tool_call_blocks_resume_until_its_result_exists() {
     let call = dummy_tool_call();
     let mut message = faux_assistant_message(vec![ContentBlock::ToolCall(call.clone())]);
     message.usage.cost.total = 0.00003510297500000001;
+    let step_id = StepId::new();
+    let invocation_id = ToolInvocationId::new();
+    db.append(AgentEvent::ModelStepStarted { step_id })
+        .await
+        .unwrap();
     db.append(AgentEvent::ModelStepEnded {
-        step_id: StepId::new(),
+        step_id,
         reason: ModelStepEndReason::ToolUse,
         assistant_message: Some(message),
+    })
+    .await
+    .unwrap();
+    db.append(AgentEvent::ToolCallProposed {
+        step_id,
+        invocation_id,
+        tool_call_id: call.id.clone(),
+        tool_name: call.name.clone(),
+        arguments: call.arguments.clone(),
+    })
+    .await
+    .unwrap();
+    db.append(AgentEvent::ToolExecutionRequested {
+        step_id,
+        invocation_id,
+        tool_call_id: call.id.clone(),
+        tool_name: call.name.clone(),
+        arguments: call.arguments,
+    })
+    .await
+    .unwrap();
+    db.append(AgentEvent::ToolExecutionObserved {
+        invocation_id,
+        tool_call_id: call.id.clone(),
     })
     .await
     .unwrap();
@@ -343,9 +372,9 @@ async fn sqlite_unanswered_tool_call_blocks_resume_until_its_result_exists() {
         "{error}"
     );
     let db = store(path, id, true).await;
-    assert_eq!(db.range(0, 10).await.unwrap().len(), 1);
+    assert_eq!(db.range(0, 10).await.unwrap().len(), 5);
     db.append(AgentEvent::ToolResultReceived {
-        invocation_id: ToolInvocationId::new(),
+        invocation_id,
         tool_call_id: call.id,
         tool_name: call.name,
         outcome: ToolOutcome::ExecSuccess,
@@ -356,7 +385,52 @@ async fn sqlite_unanswered_tool_call_blocks_resume_until_its_result_exists() {
     drop(db);
     resume(path, id).await.unwrap().close().await.unwrap();
     let db = store(path, id, true).await;
-    assert_eq!(db.range(0, 10).await.unwrap().len(), 4);
+    assert_eq!(db.range(0, 10).await.unwrap().len(), 8);
+}
+
+#[tokio::test]
+async fn sqlite_matching_provider_id_cannot_repair_malformed_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let id = SessionId::new();
+    let db = store(path, id, false).await;
+    let call = dummy_tool_call();
+    db.append(AgentEvent::ModelStepEnded {
+        step_id: StepId::new(),
+        reason: ModelStepEndReason::ToolUse,
+        assistant_message: Some(faux_assistant_message(vec![ContentBlock::ToolCall(
+            call.clone(),
+        )])),
+    })
+    .await
+    .unwrap();
+    db.append(AgentEvent::ToolResultReceived {
+        invocation_id: ToolInvocationId::new(),
+        tool_call_id: call.id,
+        tool_name: call.name,
+        outcome: ToolOutcome::ExecSuccess,
+        content: "result".into(),
+    })
+    .await
+    .unwrap();
+    let log = EventLog::new(Box::new(db));
+    let candidate = log.replay_candidate().await.unwrap();
+    assert_eq!(candidate.step_tools.diagnostics.len(), 2);
+    drop(log);
+    let error = resume(path, id)
+        .await
+        .err()
+        .expect("malformed log accepted");
+    assert!(error.to_string().contains("issue=MissingStart"), "{error}");
+    assert_eq!(
+        store(path, id, true)
+            .await
+            .range(0, 10)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
 }
 
 // Run this same test binary as a child. The context hook keeps the first

@@ -1,10 +1,11 @@
-//! Durable tool evidence only. No scheduling decisions or admission checks.
+//! Durable tool evidence and recovery admission. Never schedules or retries tools.
 use ai::{ContentBlock, Message, UserContentBlock};
 use knuth_core::{
     AgentEvent, ModelStepEndReason, StoredEvent, ToolOutcome,
     ids::{StepId, ToolInvocationId},
 };
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 
 type Arguments = serde_json::Map<String, serde_json::Value>;
 
@@ -95,7 +96,7 @@ pub(crate) enum EffectEvidence {
     Unknown,
 }
 
-// These read-only queries have no runtime consumer until a separate admission change.
+// Progress queries are separate from the session-wide recovery check.
 #[cfg_attr(not(test), allow(dead_code))]
 impl StepTools {
     pub(crate) fn expected_count(&self) -> Option<usize> {
@@ -226,7 +227,83 @@ impl CallEvidence {
     }
 }
 
+#[derive(Debug, PartialEq)]
+pub(super) enum ToolRecoveryBlock<'a> {
+    Inconsistent(&'a Diagnostic),
+    MissingResult {
+        step_id: StepId,
+        ordinal: usize,
+        invocation_id: Option<ToolInvocationId>,
+    },
+}
+
+impl fmt::Display for ToolRecoveryBlock<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Inconsistent(d) => {
+                write!(
+                    f,
+                    "inconsistent tool history at seq={} issue={:?}",
+                    d.seq, d.kind
+                )?;
+                if let Some(step) = d.step {
+                    write!(f, " step={step}")?;
+                }
+                if let Some(id) = d.invocation {
+                    write!(f, " invocation={id}")?;
+                }
+            }
+            Self::MissingResult {
+                step_id,
+                ordinal,
+                invocation_id,
+            } => {
+                write!(
+                    f,
+                    "incomplete tool results for step={step_id} ordinal={ordinal}"
+                )?;
+                match invocation_id {
+                    Some(id) => write!(f, " invocation={id}")?,
+                    None => write!(f, " (not yet proposed)")?,
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 impl StepToolProgressIndex {
+    /// Checks only committed tool obligations. An unfinished model step has
+    /// no known obligations yet. Passing this check says nothing about its turn.
+    pub(super) fn check_recovery(&self) -> Result<(), ToolRecoveryBlock<'_>> {
+        // Diagnostics are appended in stream order, including orphan events
+        // without a step and conflicting receipts that must never imply a retry.
+        if let Some(d) = self.diagnostics.first() {
+            return Err(ToolRecoveryBlock::Inconsistent(d));
+        }
+        let missing = self.steps.iter().filter_map(|(&step_id, step)| {
+            let end = step.end.as_ref()?;
+            let ordinal = end.calls.iter().position(|call| {
+                call.expected && (call.proposal.is_none() || call.results.len() != 1)
+            })?;
+            let invocation_id = end.calls[ordinal].proposal.map(|(_, id)| id);
+            Some((
+                end.seq,
+                ToolRecoveryBlock::MissingResult {
+                    step_id,
+                    ordinal,
+                    invocation_id,
+                },
+            ))
+        });
+        // A step end has a unique stream sequence. Keep the earliest missing
+        // position regardless of HashMap iteration order.
+        match missing.min_by_key(|(seq, _)| *seq) {
+            Some((_, block)) => Err(block),
+            None => Ok(()),
+        }
+    }
+
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn step(&self, id: StepId) -> Option<&StepTools> {
         self.steps.get(&id)

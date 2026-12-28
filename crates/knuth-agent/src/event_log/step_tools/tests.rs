@@ -73,7 +73,6 @@ fn new_log() -> EventLog {
 #[tokio::test]
 async fn unknown_empty_suppressed_and_expected_are_distinct() {
     use ModelStepEndReason as Reason;
-    let mut log = new_log();
     for (reason, count, expected) in [
         (Reason::Success, 0, 0),
         (Reason::ToolUse, 0, 0),
@@ -83,8 +82,10 @@ async fn unknown_empty_suppressed_and_expected_are_distinct() {
         (Reason::Length, 2, 2),
         (Reason::ToolUse, 2, 2),
     ] {
+        let mut log = new_log();
         let step_id = StepId::new();
         append(&mut log, [ModelStepStarted { step_id }]).await;
+        log.recover().await.unwrap();
         let s = log.step_tools().step(step_id).unwrap();
         assert_eq!(s.expected_count(), None);
         assert!(s.outstanding().is_none());
@@ -95,8 +96,9 @@ async fn unknown_empty_suppressed_and_expected_are_distinct() {
         assert_eq!(s.end.as_ref().unwrap().calls.len(), count);
         assert!(s.outstanding().unwrap().eq(0..expected));
         assert_eq!(s.results_complete(), Some(expected == 0));
+        assert!(log.step_tools().diagnostics.is_empty());
+        assert_eq!(log.step_tools().check_recovery().is_ok(), expected == 0);
     }
-    assert!(log.step_tools().diagnostics.is_empty());
 }
 
 #[tokio::test]
@@ -188,8 +190,15 @@ async fn receipt_conflicts_keep_both_records_and_leave_the_next_step_alone() {
             append(&mut log, [result(i, ExecSuccess, "ticket-123")]).await;
         }
         append(&mut log, [result(a, outcome, content)]).await;
-        log.recover().await.unwrap();
-        let index = log.step_tools();
+        let live = std::mem::take(&mut log.state);
+        let candidate = log.replay_candidate().await.unwrap();
+        assert_eq!(candidate.step_tools, live.step_tools);
+        let error = log.recover().await.unwrap_err().to_string();
+        assert!(error.contains(&format!("issue={issue:?}")));
+        assert!(!error.contains("ticket-"));
+        assert!(log.step_tools().step(s0).is_none());
+        assert!(log.messages().is_empty());
+        let index = &candidate.step_tools;
         assert_eq!(index.diagnostics.len(), 1);
         assert_eq!(index.diagnostics[0].kind, issue);
         let old = index.step(s0).unwrap();
@@ -250,4 +259,105 @@ async fn ambiguous_or_unbound_ids_never_complete_another_call() {
                 .eq([0])
         );
     }
+}
+
+#[tokio::test]
+async fn recovery_reports_first_missing_position_then_prioritizes_global_diagnostics() {
+    use ToolRecoveryBlock::*;
+    let mut log = new_log();
+    let (a, b) = (ToolInvocationId::new(), ToolInvocationId::new());
+    let (s0, s1) = (StepId::new(), StepId::new());
+    let missing = |ordinal, invocation_id| {
+        Err(MissingResult {
+            step_id: s0,
+            ordinal,
+            invocation_id,
+        })
+    };
+    append(
+        &mut log,
+        [
+            ModelStepStarted { step_id: s0 },
+            end(s0, ModelStepEndReason::Success, 2),
+        ],
+    )
+    .await;
+    assert_eq!(log.step_tools().check_recovery(), missing(0, None));
+    append(&mut log, [propose(s0, a)]).await;
+    assert_eq!(log.step_tools().check_recovery(), missing(0, Some(a)));
+    append(
+        &mut log,
+        [
+            propose(s0, b),
+            result(a, PolicyDenied, "denied"),
+            ModelStepStarted { step_id: s1 },
+            end(s1, ModelStepEndReason::Length, 1),
+        ],
+    )
+    .await;
+    for _ in 0..3 {
+        let candidate = log.replay_candidate().await.unwrap();
+        assert_eq!(candidate.step_tools.check_recovery(), missing(1, Some(b)));
+    }
+    let orphan = ToolInvocationId::new();
+    append(&mut log, [observe(orphan), result(orphan, Error, "orphan")]).await;
+    assert!(matches!(log.step_tools().check_recovery(),
+        Err(Inconsistent(Diagnostic { seq: 7, step: None, invocation: Some(id), kind: Issue::OrphanObservation })) if *id == orphan));
+}
+
+#[tokio::test]
+async fn conflicting_receipts_do_not_change_the_other_position() {
+    let mut log = new_log();
+    let step_id = StepId::new();
+    let (a, b) = (ToolInvocationId::new(), ToolInvocationId::new());
+    append(
+        &mut log,
+        [
+            ModelStepStarted { step_id },
+            end(step_id, ModelStepEndReason::ToolUse, 2),
+            propose(step_id, a),
+            propose(step_id, b),
+            result(a, PolicyDenied, "denied"),
+            result(b, Cancelled, "cancelled"),
+        ],
+    )
+    .await;
+    log.recover().await.unwrap();
+    let before = log.replay_candidate().await.unwrap();
+    append(&mut log, [result(b, Cancelled, "different")]).await;
+    let after = log.replay_candidate().await.unwrap();
+    let old = before
+        .step_tools
+        .step(step_id)
+        .unwrap()
+        .end
+        .as_ref()
+        .unwrap();
+    let new = after
+        .step_tools
+        .step(step_id)
+        .unwrap()
+        .end
+        .as_ref()
+        .unwrap();
+    assert_eq!(old.calls[0], new.calls[0]);
+    assert_eq!(new.calls[1].results.len(), 2);
+    assert!(matches!(
+        after.step_tools.check_recovery(),
+        Err(ToolRecoveryBlock::Inconsistent(Diagnostic {
+            kind: Issue::ContentConflict,
+            ..
+        }))
+    ));
+}
+
+#[tokio::test]
+async fn orphan_result_blocks_recovery_even_without_a_step() {
+    let mut log = new_log();
+    let id = ToolInvocationId::new();
+    append(&mut log, [result(id, ExecSuccess, "private output")]).await;
+    let error = log.recover().await.unwrap_err().to_string();
+    assert!(error.contains("issue=OrphanResult"));
+    assert!(error.contains(&id.to_string()));
+    assert!(!error.contains("private output"));
 }

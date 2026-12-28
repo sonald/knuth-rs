@@ -37,16 +37,13 @@ impl EventLog {
         }
     }
 
-    /// Replay once into a fresh projection. A read failure leaves the live state intact.
+    /// Replay once into a fresh projection. A read or admission failure leaves the live state intact.
     pub(crate) async fn recover(&mut self) -> Result<(), EventStoreError> {
         let state = self.replay_candidate().await?;
-        // Admission still uses the existing conversation check.
-        if !state.conversation.unanswered_calls.is_empty() {
-            return Err(EventStoreError::OpenFailed(format!(
-                "incomplete tool results for {:?}; cannot safely resume",
-                state.conversation.unanswered_calls
-            )));
-        }
+        state
+            .step_tools
+            .check_recovery()
+            .map_err(|block| EventStoreError::OpenFailed(block.to_string()))?;
         self.state = state;
         Ok(())
     }
@@ -226,7 +223,6 @@ impl PendingInputs {
 pub(crate) struct ConversationState {
     messages: Vec<Message>,
     system_prompt: Option<String>,
-    unanswered_calls: HashSet<String>,
 }
 
 impl ConversationState {
@@ -244,11 +240,6 @@ impl ConversationState {
                 assistant_message: Some(assistant_message),
                 ..
             } => {
-                for block in &assistant_message.content {
-                    if let ai::ContentBlock::ToolCall(call) = block {
-                        self.unanswered_calls.insert(call.id.clone());
-                    }
-                }
                 self.add_message(Message::Assistant(assistant_message.clone()));
             }
             AgentEvent::AgentTurnStarted { content, .. }
@@ -259,9 +250,6 @@ impl ConversationState {
                     timestamp: event.timestamp.timestamp_millis(),
                 }));
             }
-            AgentEvent::ToolExecutionRequested { tool_call_id, .. } => {
-                self.unanswered_calls.insert(tool_call_id.clone());
-            }
             AgentEvent::ToolResultReceived {
                 tool_call_id,
                 tool_name,
@@ -269,7 +257,6 @@ impl ConversationState {
                 content,
                 ..
             } => {
-                self.unanswered_calls.remove(tool_call_id);
                 // Error details go into the content so every provider sees them,
                 // and the flag is set too for providers that carry it natively
                 // (e.g. Anthropic's tool_result.is_error).

@@ -4,8 +4,9 @@ use knuth_core::AgentEvent::*;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 type Release = oneshot::Sender<()>;
+type Prepare = oneshot::Sender<Result<ToolCallDecision, HookError>>;
 struct Gates {
-    before: UnboundedSender<(ToolInvocationId, Release)>,
+    before: UnboundedSender<(ToolInvocationId, Prepare)>,
     execute: UnboundedSender<Release>,
     after: UnboundedSender<(ToolInvocationId, Release)>,
 }
@@ -22,9 +23,8 @@ impl BeforeToolUseHook for Gates {
     ) -> Result<BeforeToolUseResult, HookError> {
         let (tx, rx) = oneshot::channel();
         self.before.send((ctx.invocation_id.unwrap(), tx)).unwrap();
-        rx.await.unwrap();
         Ok(BeforeToolUseResult {
-            permission: ToolCallDecision::Allow,
+            permission: rx.await.unwrap()?,
             modified_arguments: None,
             additional_content: None,
         })
@@ -64,6 +64,13 @@ impl AfterToolUseHook for Gates {
     }
 }
 
+async fn wait_for_kill(id: SessionId, ids: &[ToolInvocationId]) -> ! {
+    std::fs::write("snapshot", serde_json::to_vec(&(id, ids)).unwrap()).unwrap();
+    std::fs::rename("snapshot", "ready").unwrap();
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    panic!("parent did not terminate child");
+}
+
 async fn child(path: &Path, same: bool, order: &str) {
     let (before, mut prepare) = unbounded_channel();
     let (execute, mut running) = unbounded_channel();
@@ -83,6 +90,8 @@ async fn child(path: &Path, same: bool, order: &str) {
     let mut session = AgentSession::open(id, "test".into(), String::new(), cfg, false)
         .await
         .unwrap();
+    // Make the tool obligation the only blocker even on strict resume.
+    session.set_system_prompt("test".into()).await.unwrap();
     let mut sub = session.subscribe(None).await.unwrap();
     let call = |id: &str| {
         ContentBlock::ToolCall(ToolCall {
@@ -119,11 +128,36 @@ async fn child(path: &Path, same: bool, order: &str) {
             let (inv, tx) = prepare.recv().await.unwrap();
             waiting.insert(inv, tx);
         }
+        // Short-circuit one Before Hook while the other is still blocked.
+        if let Some((kind, letter)) = plan.split_once('-') {
+            let inv = ids[usize::from(letter == "b")];
+            let (decision, expected) = match kind {
+                "deny" => (
+                    Ok(ToolCallDecision::Deny {
+                        reason: "denied".into(),
+                    }),
+                    ToolOutcome::PolicyDenied,
+                ),
+                "cancel" => (Err(HookError::Cancelled), ToolOutcome::Cancelled),
+                "timeout" => (Err(HookError::Timeout), ToolOutcome::Error),
+                _ => panic!("unknown Before Hook outcome"),
+            };
+            assert!(waiting.remove(&inv).unwrap().send(decision).is_ok());
+            assert!(matches!(next_durable_event(&mut sub).await,
+                ToolResultReceived { invocation_id, outcome, .. } if invocation_id == inv && outcome == expected));
+            wait_for_kill(id, &ids).await;
+        }
         // Admit the identical requests in source order so each execution gate
         // has an independent owner. Neither request needs a test-only argument.
         let mut release = HashMap::new();
         for (letter, inv) in (b'A'..).zip(&ids) {
-            waiting.remove(inv).unwrap().send(()).unwrap();
+            assert!(
+                waiting
+                    .remove(inv)
+                    .unwrap()
+                    .send(Ok(ToolCallDecision::Allow))
+                    .is_ok()
+            );
             release.insert(letter, running.recv().await.unwrap());
             assert!(matches!(next_durable_event(&mut sub).await,
                     ToolExecutionRequested { invocation_id, .. } if invocation_id == *inv));
@@ -142,10 +176,7 @@ async fn child(path: &Path, same: bool, order: &str) {
                 assert!(matches!(next_durable_event(&mut sub).await,
                         ToolResultReceived { invocation_id, .. } if invocation_id == inv));
                 if count == 2 {
-                    std::fs::write("snapshot", serde_json::to_vec(&(id, &ids)).unwrap()).unwrap();
-                    std::fs::rename("snapshot", "ready").unwrap();
-                    tokio::time::sleep(Duration::from_secs(30)).await;
-                    panic!("parent did not terminate child");
+                    wait_for_kill(id, &ids).await;
                 }
             }
         }
@@ -161,7 +192,20 @@ async fn sqlite_crash_between_identical_calls() {
         panic!("missing first receipt");
     }
     for mode in ["same", "different"] {
-        for order in ["AaBb", "ABab", "ABba", "BbAa", "BAba", "BAab"] {
+        for order in [
+            "AaBb",
+            "ABab",
+            "ABba",
+            "BbAa",
+            "BAba",
+            "BAab",
+            "deny-a",
+            "deny-b",
+            "cancel-a",
+            "cancel-b",
+            "timeout-a",
+            "timeout-b",
+        ] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path();
             let mut proc = std::process::Command::new(std::env::current_exe().unwrap())
@@ -199,8 +243,11 @@ async fn sqlite_crash_between_identical_calls() {
                 })
                 .collect();
             assert_eq!(steps.len(), 2);
-            let first = order.find(['a', 'b']).unwrap();
-            let done = usize::from(order.as_bytes()[first] == b'b');
+            let (observed, receipt) = match order.split_once('-') {
+                Some((_, letter)) => ("", letter),
+                None => order.split_at(order.find(['a', 'b']).unwrap()),
+            };
+            let done = usize::from(receipt.starts_with('b'));
             assert!(matches!(history.last().unwrap().event,
                     ToolResultReceived { invocation_id, .. } if invocation_id == ids[done]));
             let log = EventLog::new(Box::new(db));
@@ -213,23 +260,33 @@ async fn sqlite_crash_between_identical_calls() {
             let calls = &s.end.as_ref().unwrap().calls;
             for (j, c) in calls.iter().enumerate() {
                 assert_eq!(c.proposal.unwrap().1, ids[j]);
-                assert!(c.request.is_some());
-                assert_eq!(c.observed.is_some(), order[..first].contains(['A', 'B'][j]));
+                assert_eq!(c.request.is_none(), observed.is_empty());
+                assert_eq!(c.observed.is_some(), observed.contains(['A', 'B'][j]));
                 assert_eq!(c.results.len(), usize::from(j == done));
             }
             assert_eq!(log.replay_candidate().await.unwrap().step_tools, *index);
             drop(log);
-            // Explicitly pin the current provider-ID gate, including its blind spot.
-            match resume(path, id).await {
-                Ok(session) => {
-                    assert_eq!(mode, "same");
-                    session.close().await.unwrap();
-                }
-                Err(e) => {
-                    assert_eq!(mode, "different");
-                    assert!(e.to_string().contains("incomplete tool results"));
-                }
+            // Both public recovery paths must reject before starting the session.
+            let missing = 1 - done;
+            let expected = format!(
+                "incomplete tool results for step={} ordinal={missing} invocation={}",
+                steps[1], ids[missing]
+            );
+            for strict in [false, true] {
+                let opened = if strict {
+                    strict_resume(path, id).await
+                } else {
+                    resume(path, id).await
+                };
+                let error = opened.err().expect("missing result accepted");
+                assert!(
+                    error.to_string().contains(&expected),
+                    "{mode} {order}: {error}"
+                );
             }
+            let after = store(path, id, true).await.range(0, 100).await.unwrap();
+            assert_eq!(after.len(), history.len());
+            assert_eq!(after.last().unwrap().hash, history.last().unwrap().hash);
         }
     }
 }
