@@ -572,3 +572,108 @@ async fn sqlite_crash_recovery() {
 }
 
 mod step_tools;
+
+// Record the current scheduling behavior. A failed turn doesn't establish that
+// the next input's business prerequisites were satisfied.
+#[tokio::test]
+async fn sqlite_anthropic_bad_batch_ends_turn_before_queued_input() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let id = SessionId::new();
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut cfg = config(path);
+    cfg.model.api = Api::known(ai::KnownApi::AnthropicMessages);
+    cfg.model.provider = Provider::from("anthropic");
+    cfg.model.base_url = format!("http://{}", server.local_addr().unwrap());
+    cfg.options.api_key = Some("local-test".into());
+    let mut session = AgentSession::open(id, "test".into(), String::new(), cfg, false)
+        .await
+        .unwrap();
+    session.set_system_prompt("local".into()).await.unwrap();
+    let mut sub = session.subscribe(None).await.unwrap();
+    let m0 = session.submit_input("M0".into(), vec![]).await.unwrap();
+    // Hold back the first HTTP response until M1 is durably queued.
+    let mut socket = timeout(Duration::from_secs(5), server.accept())
+        .await
+        .unwrap()
+        .unwrap()
+        .0;
+    let m1 = session.submit_input("M1".into(), vec![]).await.unwrap();
+    let batch = r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","name":"counter","id":"a","input":{}}}
+
+data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{}"}}
+
+data: {"type":"content_block_stop","index":0}
+
+data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","name":"counter","id":"b","input":{}}}
+
+data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"x\":1"}}
+
+data: {"type":"content_block_stop","index":1}
+
+data: {"type":"message_delta","delta":{"stop_reason":"tool_use"}}
+
+data: {"type":"message_stop"}
+
+"#;
+    let finish = "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n";
+    for (body, trigger) in [(batch, m0), (finish, m1)] {
+        if trigger == m1 {
+            socket = timeout(Duration::from_secs(5), server.accept())
+                .await
+                .unwrap()
+                .unwrap()
+                .0;
+        }
+        let mut buf = [0; 8192];
+        assert!(socket.read(&mut buf).await.unwrap() > 0);
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        socket.write_all(response.as_bytes()).await.unwrap();
+        let mut events = vec![];
+        loop {
+            let event = next_durable_event(&mut sub).await;
+            if let AgentEvent::AgentTurnStarted {
+                trigger_message_ids,
+                ..
+            } = &event
+            {
+                assert_eq!(trigger_message_ids, &[trigger]);
+            }
+            if trigger == m0
+                && let AgentEvent::ModelStepEnded {
+                    reason,
+                    assistant_message,
+                    ..
+                } = &event
+            {
+                assert!(
+                    matches!(reason,ModelStepEndReason::Error(e) if e.contains("complete JSON object"))
+                );
+                assert!(assistant_message.is_none());
+            }
+            if !matches!(event, AgentEvent::MessageAccepted { .. }) {
+                events.push(event.name());
+            }
+            if matches!(event, AgentEvent::AgentTurnEnded { .. }) {
+                break;
+            }
+        }
+        let mut expected = vec!["AgentTurnStarted", "ModelStepStarted", "ModelStepEnded"];
+        if trigger == m0 {
+            expected.push("ErrorOccurred");
+        }
+        expected.push("AgentTurnEnded");
+        assert_eq!(events, expected);
+    }
+    session.close().await.unwrap();
+    EventLog::new(Box::new(store(path, id, true).await))
+        .recover()
+        .await
+        .unwrap();
+}

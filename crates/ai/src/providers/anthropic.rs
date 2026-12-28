@@ -22,7 +22,7 @@
 use async_trait::async_trait;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use crate::api_registry::ApiProvider;
 use crate::models::calculate_usage_cost;
@@ -319,13 +319,12 @@ async fn run(
     }
 
     let mut partial = empty_partial(&model);
-    let mut tool_arg_buffers: HashMap<usize, String> = HashMap::new();
+    let mut state = ResponseState::default();
     sender.push(AssistantMessageEvent::Start {
         partial: partial.clone(),
     });
 
-    let mut sse = SseStream::new(resp.bytes_stream());
-    let mut saw_terminal = false;
+    let mut sse = SseStream::strict(resp.bytes_stream());
     loop {
         if sender.is_closed() {
             return; // consumer dropped — abort silently.
@@ -344,52 +343,84 @@ async fn run(
                 return;
             }
             Ok(ev) => {
-                if !handle_sse(
-                    &ev,
-                    &model,
-                    &mut partial,
-                    &mut tool_arg_buffers,
-                    &mut sender,
-                ) {
-                    saw_terminal = true;
-                    break;
+                // The first terminal resolves stream.result(). Never publish Done and
+                // then try to correct it, or resume parsing after an integrity error.
+                match handle_sse(&ev, &model, &mut partial, &mut state, &mut sender) {
+                    Ok(true) => {}
+                    Ok(false) => return,
+                    Err(reason) => {
+                        push_error(&mut sender, &model, format!("anthropic stream: {reason}"));
+                        return;
+                    }
                 }
             }
         }
     }
 
-    if !saw_terminal {
-        partial.stop_reason = StopReason::Error;
-        partial.error_message = Some("anthropic stream ended before terminal event".into());
-        calculate_usage_cost(&model, &mut partial.usage);
-        sender.push(AssistantMessageEvent::Error {
-            reason: ErrorReason::Error,
-            error: partial,
-        });
-    }
+    partial.stop_reason = StopReason::Error;
+    partial.error_message = Some("anthropic stream ended before terminal event".into());
+    calculate_usage_cost(&model, &mut partial.usage);
+    sender.push(AssistantMessageEvent::Error {
+        reason: ErrorReason::Error,
+        error: partial,
+    });
 }
 
-// ────────────────────────────────────────────────────────────────────────────────────────────
-// SSE → event translation
-// ────────────────────────────────────────────────────────────────────────────────────────────
+// Index by the original content position, including text and thinking blocks.
+// A placeholder input object is never evidence that a call is complete.
+enum Block {
+    OpenText,
+    OpenThinking,
+    OpenRedacted,
+    ClosedOther,
+    InvalidOther,
+    Unsupported,
+    Collecting(String),
+    ClosedTool,
+}
 
-/// Returns `false` after pushing a terminal event so the caller stops draining the stream.
+#[derive(Default)]
+struct ResponseState {
+    saw_message_event: bool,
+    blocks: BTreeMap<usize, Block>,
+    stop_reason: Option<String>,
+}
+
+fn block_index(payload: &Value) -> Result<usize, &'static str> {
+    payload["index"]
+        .as_u64()
+        .and_then(|i| usize::try_from(i).ok())
+        .ok_or("invalid content block index")
+}
+
+/// Ok(false) means a terminal event has already been sent.
 fn handle_sse(
     ev: &crate::utils::sse::SseEvent,
     model: &Model,
     partial: &mut AssistantMessage,
-    tool_arg_buffers: &mut HashMap<usize, String>,
+    state: &mut ResponseState,
     sender: &mut AssistantMessageEventSender,
-) -> bool {
-    let Ok(payload): Result<Value, _> = serde_json::from_str(&ev.data) else {
-        return true;
-    };
-    let kind = ev
-        .event
-        .as_deref()
-        .unwrap_or_else(|| payload.get("type").and_then(|v| v.as_str()).unwrap_or(""));
+) -> Result<bool, &'static str> {
+    let payload: Value = serde_json::from_str(&ev.data).map_err(|_| "invalid SSE data")?;
+    let kind = payload["type"].as_str().ok_or("missing event type")?;
+    if ev.event.as_deref().is_some_and(|event| event != kind) {
+        return Err("conflicting SSE event types");
+    }
+    // Some compatible endpoints omit message_start. Once this response has
+    // begun, a second header must never inherit the previous fragments.
+    if kind == "message_start" && state.saw_message_event {
+        return Err("duplicate or late message_start");
+    }
+    if matches!(
+        kind,
+        "content_block_start" | "content_block_delta" | "content_block_stop"
+    ) && state.stop_reason.is_some()
+    {
+        return Err("content after stop reason");
+    }
     match kind {
         "message_start" => {
+            state.saw_message_event = true;
             if let Some(u) = payload.pointer("/message/usage") {
                 update_usage(&mut partial.usage, u);
             }
@@ -397,16 +428,126 @@ fn handle_sse(
                 partial.response_id = Some(id.to_string());
             }
         }
-        "content_block_start" => on_content_block_start(&payload, partial, sender),
-        "content_block_delta" => {
-            on_content_block_delta(&payload, partial, tool_arg_buffers, sender)
+        "content_block_start" => {
+            state.saw_message_event = true;
+            let idx = block_index(&payload)?;
+            if state.blocks.contains_key(&idx) {
+                return Err("duplicate content block");
+            }
+            // The snapshot is dense. Bound sparse expansion from an untrusted
+            // wire index without imposing an arrival order on independent blocks.
+            if idx > partial.content.len() && idx > model.max_tokens as usize {
+                return Err("content block index exceeds output budget");
+            }
+            let block = &payload["content_block"];
+            state.blocks.insert(
+                idx,
+                match block["type"].as_str().ok_or("missing block type")? {
+                    "tool_use" => {
+                        if block["id"].as_str().is_none_or(str::is_empty)
+                            || block["name"].as_str().is_none_or(str::is_empty)
+                            || block
+                                .get("input")
+                                .is_some_and(|v| !v.as_object().is_some_and(Map::is_empty))
+                        {
+                            return Err("invalid tool start");
+                        }
+                        Block::Collecting(String::new())
+                    }
+                    "text" => Block::OpenText,
+                    "thinking" => Block::OpenThinking,
+                    "redacted_thinking" => Block::OpenRedacted,
+                    _ => Block::Unsupported,
+                },
+            );
+            on_content_block_start(block, idx, partial, sender);
         }
-        "content_block_stop" => on_content_block_stop(&payload, partial, tool_arg_buffers, sender),
+        "content_block_delta" => {
+            let idx = block_index(&payload)?;
+            let delta = &payload["delta"];
+            match (state.blocks.get_mut(&idx), delta["type"].as_str()) {
+                (Some(Block::Collecting(raw)), Some("input_json_delta")) => {
+                    let fragment = delta["partial_json"]
+                        .as_str()
+                        .ok_or("invalid tool argument fragment")?;
+                    raw.push_str(fragment);
+                    sender.push(AssistantMessageEvent::ToolCallDelta {
+                        content_index: idx,
+                        delta: fragment.to_owned(),
+                        partial: partial.clone(),
+                    });
+                }
+                (_, Some("input_json_delta")) => return Err("unexpected tool argument fragment"),
+                (Some(Block::Collecting(_) | Block::ClosedTool), _) => {
+                    return Err("invalid content block delta");
+                }
+                (Some(block), Some(kind)) => {
+                    // A tool may only appear later. Keep violations sticky until
+                    // we know whether this response can dispatch a client tool.
+                    if matches!(
+                        (&*block, kind),
+                        (Block::ClosedOther, _)
+                            | (Block::OpenText, "thinking_delta" | "signature_delta")
+                            | (Block::OpenThinking, "text_delta")
+                            | (
+                                Block::OpenRedacted,
+                                "text_delta" | "thinking_delta" | "signature_delta"
+                            )
+                    ) {
+                        *block = Block::InvalidOther;
+                    }
+                    on_content_block_delta(delta, idx, partial, sender)
+                }
+                _ => return Err("invalid content block delta"),
+            }
+        }
+        "content_block_stop" => {
+            let idx = block_index(&payload)?;
+            let block = state.blocks.get_mut(&idx).ok_or("unknown content block")?;
+            match block {
+                Block::Collecting(raw) => {
+                    let Some(ContentBlock::ToolCall(call)) = partial.content.get_mut(idx) else {
+                        return Err("tool block mismatch");
+                    };
+                    // Never repair truncated arguments or leave the placeholder on failure.
+                    call.arguments = serde_json::from_str::<Map<String, Value>>(raw)
+                        .map_err(|_| "tool arguments must be a complete JSON object")?;
+                    *block = Block::ClosedTool;
+                }
+                Block::ClosedTool => return Err("tool block already closed"),
+                Block::OpenText | Block::OpenThinking | Block::OpenRedacted => {
+                    *block = Block::ClosedOther;
+                }
+                Block::ClosedOther => *block = Block::InvalidOther,
+                Block::InvalidOther | Block::Unsupported => {}
+            }
+            on_content_block_stop(idx, partial, sender);
+        }
         "message_delta" => {
-            if let Some(reason) = payload
+            state.saw_message_event = true;
+            if let Some(raw) = payload
                 .pointer("/delta/stop_reason")
-                .and_then(|v| v.as_str())
+                .filter(|v| !v.is_null())
             {
+                if state
+                    .blocks
+                    .values()
+                    .any(|b| matches!(b, Block::Collecting(_)))
+                {
+                    return Err("stop reason before tool block closed");
+                }
+                let reason = raw.as_str().ok_or("invalid stop reason")?;
+                if reason == "schema_enforcement_failed" {
+                    return Err("schema_enforcement_failed");
+                }
+                if state
+                    .stop_reason
+                    .as_deref()
+                    .is_some_and(|prior| prior != reason)
+                {
+                    return Err("conflicting stop reasons");
+                }
+                state.stop_reason = Some(reason.to_owned());
                 partial.stop_reason = map_stop_reason(reason);
             }
             if let Some(u) = payload.get("usage") {
@@ -423,7 +564,33 @@ fn handle_sse(
                     reason: ErrorReason::Error,
                     error: partial.clone(),
                 });
-                return false;
+                return Ok(false);
+            }
+            let has_tool = state
+                .blocks
+                .values()
+                .any(|b| matches!(b, Block::ClosedTool));
+            // ensure_block may leave temporary empty text slots during
+            // out-of-order delivery. Never publish a placeholder as real text.
+            for (position, (&idx, block)) in state.blocks.iter().enumerate() {
+                if position != idx
+                    || (idx < partial.content.len() && matches!(block, Block::Unsupported))
+                {
+                    return Err("missing content block");
+                }
+                match block {
+                    Block::OpenText | Block::OpenThinking | Block::OpenRedacted if has_tool => {
+                        return Err("unfinished non-tool block in tool batch");
+                    }
+                    Block::InvalidOther if has_tool => {
+                        return Err("invalid non-tool block in tool batch");
+                    }
+                    Block::Collecting(_) => return Err("unfinished tool block"),
+                    Block::ClosedTool if state.stop_reason.as_deref() != Some("tool_use") => {
+                        return Err("tool batch requires a tool_use stop reason");
+                    }
+                    _ => {}
+                }
             }
             let reason = match partial.stop_reason {
                 StopReason::ToolUse => DoneReason::ToolUse,
@@ -434,7 +601,7 @@ fn handle_sse(
                 reason,
                 message: partial.clone(),
             });
-            return false;
+            return Ok(false);
         }
         "error" => {
             let msg = payload
@@ -449,20 +616,19 @@ fn handle_sse(
                 reason: ErrorReason::Error,
                 error: partial.clone(),
             });
-            return false;
+            return Ok(false);
         }
         _ => {}
     }
-    true
+    Ok(true)
 }
 
 fn on_content_block_start(
-    payload: &Value,
+    block: &Value,
+    idx: usize,
     partial: &mut AssistantMessage,
     sender: &mut AssistantMessageEventSender,
 ) {
-    let block = &payload["content_block"];
-    let idx = payload["index"].as_u64().unwrap_or(0) as usize;
     match block["type"].as_str().unwrap_or("") {
         "text" => {
             ensure_block(partial, idx, ContentBlock::text(""));
@@ -521,13 +687,11 @@ fn on_content_block_start(
 }
 
 fn on_content_block_delta(
-    payload: &Value,
+    delta: &Value,
+    idx: usize,
     partial: &mut AssistantMessage,
-    tool_arg_buffers: &mut HashMap<usize, String>,
     sender: &mut AssistantMessageEventSender,
 ) {
-    let idx = payload["index"].as_u64().unwrap_or(0) as usize;
-    let delta = &payload["delta"];
     match delta["type"].as_str().unwrap_or("") {
         "text_delta" => {
             let t = delta["text"].as_str().unwrap_or("").to_string();
@@ -551,15 +715,6 @@ fn on_content_block_delta(
                 partial: partial.clone(),
             });
         }
-        "input_json_delta" => {
-            let t = delta["partial_json"].as_str().unwrap_or("").to_string();
-            tool_arg_buffers.entry(idx).or_default().push_str(&t);
-            sender.push(AssistantMessageEvent::ToolCallDelta {
-                content_index: idx,
-                delta: t,
-                partial: partial.clone(),
-            });
-        }
         "signature_delta" => {
             let sig = delta["signature"].as_str().unwrap_or("").to_string();
             if let Some(ContentBlock::Thinking(tc)) = partial.content.get_mut(idx) {
@@ -573,24 +728,10 @@ fn on_content_block_delta(
 }
 
 fn on_content_block_stop(
-    payload: &Value,
-    partial: &mut AssistantMessage,
-    tool_arg_buffers: &mut HashMap<usize, String>,
+    idx: usize,
+    partial: &AssistantMessage,
     sender: &mut AssistantMessageEventSender,
 ) {
-    let idx = payload["index"].as_u64().unwrap_or(0) as usize;
-    // Tool-call arguments arrive as JSON fragments; assemble + parse on stop. Mirrors the TS
-    // `partial-json` flow.
-    if let Some(ContentBlock::ToolCall(tc)) = partial.content.get_mut(idx) {
-        if let Some(assembled) = tool_arg_buffers.remove(&idx) {
-            if !assembled.is_empty()
-                && let Ok(Value::Object(map)) =
-                    crate::utils::json_parse::parse_partial_json(&assembled)
-            {
-                tc.arguments = map;
-            }
-        }
-    }
     let snapshot = partial.content.get(idx).cloned();
     match snapshot {
         Some(ContentBlock::Text(tc)) => {

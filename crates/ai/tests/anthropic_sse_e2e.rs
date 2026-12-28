@@ -18,7 +18,8 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
 /// Serve one canned HTTP/1.1 response carrying the given SSE body, then exit.
-async fn serve_once(body: &'static str) -> String {
+async fn serve_once(body: impl AsRef<[u8]>) -> String {
+    let body = body.as_ref().to_vec();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -27,11 +28,11 @@ async fn serve_once(body: &'static str) -> String {
         let mut buf = [0u8; 4096];
         let _ = socket.read(&mut buf).await;
         let response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            body.len(),
-            body
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
         );
         socket.write_all(response.as_bytes()).await.unwrap();
+        socket.write_all(&body).await.unwrap();
         socket.flush().await.unwrap();
     });
     format!("http://{addr}")
@@ -394,4 +395,246 @@ async fn abort_cancels_pending_sse_drain() {
     }
 
     assert!(aborted, "expected SSE drain to stop on abort");
+}
+
+#[tokio::test]
+async fn tool_batches_require_complete_objects_and_an_unambiguous_terminal() {
+    use serde_json::json;
+
+    let start = "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"a\",\"name\":\"counter\",\"input\":{}}}\n\n";
+    let delta = |s: &str| {
+        format!(
+            "data: {}\n\n",
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":s}})
+        )
+    };
+    let close = "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n";
+    let reason = |s: &str| {
+        format!(
+            "data: {}\n\n",
+            json!({"type":"message_delta","delta":{"stop_reason":s}})
+        )
+    };
+    let stop = "data: {\"type\":\"message_stop\"}\n\n";
+    let valid = format!("{start}{}{close}", delta("{}"));
+    let second = valid.replace("\"index\":0", "\"index\":1");
+    let oversized = valid.replace("\"index\":0", "\"index\":18446744073709551615");
+    let missing_index = valid.replace("\"index\":0,", "");
+    let end = reason("tool_use");
+    let header = "data: {\"type\":\"message_start\",\"message\":{\"id\":\"A\"}}\n\n";
+    let next = header.replace("\"A\"", "\"B\"");
+    let usage =
+        "data: {\"type\":\"message_delta\",\"delta\":{},\"usage\":{\"output_tokens\":7}}\n\n";
+    let ping = "data: {\"type\":\"ping\"}\n\n";
+    let text = "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\"}}\n\n";
+    let unknown = text.replace("\"text\"", "\"future_block\"");
+    let prefix = delta(r#"{"x":"a"#);
+    let suffix = delta("c\"}");
+    let broken = format!("{start}{prefix}data: !\n\n{suffix}{close}{end}{stop}");
+    let mut bytes = broken.as_bytes().to_vec();
+    bytes[broken.find('!').unwrap()] = 0xff;
+    let opts = StreamOptions {
+        api_key: Some("test-key".into()),
+        ..Default::default()
+    };
+    let ctx = user_ctx("test");
+    for (wire, expected) in [
+        (format!("{valid}{end}{stop}"), StopReason::ToolUse),
+        (
+            format!("{start}{prefix}data:\n\n{suffix}{close}{end}{stop}"),
+            StopReason::Error,
+        ),
+        (
+            format!("{start}{prefix}data\n\n{suffix}{close}{end}{stop}"),
+            StopReason::Error,
+        ),
+        (
+            format!("{valid}{end}{}", stop.trim_end()),
+            StopReason::Error,
+        ),
+        (
+            format!("{valid}{end}{}\n", stop.trim_end()),
+            StopReason::Error,
+        ),
+        (format!("{second}{end}{stop}"), StopReason::Error),
+        (
+            format!("{unknown}{close}{second}{end}{stop}"),
+            StopReason::Error,
+        ),
+        (
+            format!("{text}{close}{second}{end}{stop}"),
+            StopReason::ToolUse,
+        ),
+        (
+            format!("{header}{start}{prefix}{next}{suffix}{close}{end}{stop}"),
+            StopReason::Error,
+        ),
+        (
+            format!("{start}{header}{}{close}{end}{stop}", delta("{}")),
+            StopReason::Error,
+        ),
+        (
+            format!("{start}{}{end}{close}{stop}", delta("{}")),
+            StopReason::Error,
+        ),
+        (format!("{end}{valid}{stop}"), StopReason::Error),
+        (format!("{end}{header}{stop}"), StopReason::Error),
+        (
+            format!("{ping}{header}{valid}{end}{usage}{ping}{stop}"),
+            StopReason::ToolUse,
+        ),
+        (format!("{second}{valid}{end}{stop}"), StopReason::ToolUse),
+        (format!("{oversized}{end}{stop}"), StopReason::Error),
+        (format!("{missing_index}{end}{stop}"), StopReason::Error),
+        (
+            format!("event: ping\n{valid}{end}{stop}"),
+            StopReason::Error,
+        ),
+        (
+            format!("{start}{prefix}{suffix}{close}{end}{stop}"),
+            StopReason::ToolUse,
+        ),
+        (
+            format!("{}{stop}", reason("max_tokens")),
+            StopReason::Length,
+        ),
+        (format!("{start}{close}{end}{stop}"), StopReason::Error),
+        (
+            format!("{start}{prefix}{close}{end}{stop}"),
+            StopReason::Error,
+        ),
+        (
+            format!("{start}{}{close}{end}{stop}", delta("[]")),
+            StopReason::Error,
+        ),
+        (
+            format!("{start}{}{end}{stop}", delta("{}")),
+            StopReason::Error,
+        ),
+        (format!("{start}{valid}{end}{stop}"), StopReason::Error),
+        (format!("{valid}{close}{end}{stop}"), StopReason::Error),
+        (
+            format!("{valid}{}{end}{stop}", delta(" ")),
+            StopReason::Error,
+        ),
+        (format!("{valid}{end}"), StopReason::Error),
+        (format!("{valid}{stop}"), StopReason::Error),
+        (
+            format!("{valid}{}{stop}", reason("max_tokens")),
+            StopReason::Error,
+        ),
+        (
+            format!("{valid}{}{stop}", reason("end_turn")),
+            StopReason::Error,
+        ),
+        (
+            format!("{valid}{}{stop}", reason("future")),
+            StopReason::Error,
+        ),
+        (
+            format!("{valid}{}{end}{stop}", reason("max_tokens")),
+            StopReason::Error,
+        ),
+        (
+            format!("{}{stop}", reason("schema_enforcement_failed")),
+            StopReason::Error,
+        ),
+        (broken, StopReason::Error),
+    ]
+    .into_iter()
+    .map(|(s, r)| (s.into_bytes(), r))
+    .chain([(bytes, StopReason::Error)])
+    {
+        let model = anthropic_model(serve_once(&wire).await);
+        let mut s = stream(&model, &ctx, Some(&opts));
+        let mut terminals = Vec::new();
+        while let Some(event) = s.next().await {
+            match event {
+                AssistantMessageEvent::Done { message, .. } => {
+                    assert_ne!(expected, StopReason::Error);
+                    if wire.starts_with(second.as_bytes()) {
+                        assert_eq!(message.content.len(), 2);
+                        assert!(
+                            message
+                                .content
+                                .iter()
+                                .all(|b| matches!(b, ContentBlock::ToolCall(_)))
+                        );
+                    }
+                    terminals.push(message.stop_reason);
+                }
+                AssistantMessageEvent::Error { error, .. } => {
+                    assert_eq!(expected, StopReason::Error);
+                    terminals.push(error.stop_reason);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(terminals, [expected], "{}", String::from_utf8_lossy(&wire));
+        let model = anthropic_model(serve_once(&wire).await);
+        assert_eq!(
+            stream(&model, &ctx, Some(&opts))
+                .result()
+                .await
+                .unwrap()
+                .stop_reason,
+            expected
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_tool_batch_requires_each_non_tool_block_to_close_exactly_once() {
+    use serde_json::json;
+    let frame = |v: serde_json::Value| format!("data: {v}\n\n");
+    let close = |i| frame(json!({"type":"content_block_stop","index":i}));
+    let tool = frame(json!({"type":"content_block_start","index":1,
+        "content_block":{"type":"tool_use","name":"counter","id":"b","input":{}}}))
+        + &frame(json!({"type":"content_block_delta","index":1,
+            "delta":{"type":"input_json_delta","partial_json":"{}"}}))
+        + &close(1);
+    let end = frame(json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}))
+        + &frame(json!({"type":"message_stop"}));
+    let opts = StreamOptions {
+        api_key: Some("local".into()),
+        ..Default::default()
+    };
+    let ctx = user_ctx("test");
+    let stop = close(0);
+    for kind in ["text", "thinking"] {
+        let start = frame(json!({"type":"content_block_start","index":0,
+            "content_block":{"type":kind,(kind):""}}));
+        let delta = |s| {
+            frame(json!({"type":"content_block_delta","index":0,
+            "delta":{"type":format!("{kind}_delta"),(kind):s}}))
+        };
+        let (a, b, empty) = (delta("a"), delta("b"), delta(""));
+        for (body, expected) in [
+            (format!("{start}{a}{tool}"), None),
+            (format!("{start}{a}{stop}{stop}{tool}"), None),
+            (format!("{tool}{start}{a}{stop}{b}"), None),
+            (format!("{start}{stop}{empty}{stop}{tool}"), None),
+            (format!("{tool}{start}{stop}"), Some("")),
+            (format!("{start}{empty}{stop}{tool}"), Some("")),
+            (format!("{start}{a}{tool}{b}{stop}"), Some("ab")),
+        ] {
+            let model = anthropic_model(serve_once(format!("{body}{end}")).await);
+            let mut events = stream(&model, &ctx, Some(&opts));
+            let mut terminals = 0;
+            while let Some(event) = events.next().await {
+                match event {
+                    AssistantMessageEvent::Done { message, .. } => {
+                        let text = expected.expect("invalid batch reached Done");
+                        assert_eq!(message.stop_reason, StopReason::ToolUse);
+                        assert_eq!(json!(message.content[0]), json!({"type":kind,(kind):text}));
+                        assert!(matches!(message.content[1], ContentBlock::ToolCall(_)));
+                    }
+                    AssistantMessageEvent::Error { .. } => assert!(expected.is_none(), "{body}"),
+                    _ => continue,
+                }
+                terminals += 1;
+            }
+            assert_eq!(terminals, 1, "{body}");
+        }
+    }
 }
