@@ -19,7 +19,9 @@ use crossterm::{
     terminal::{self, BeginSynchronizedUpdate, Clear, ClearType, EndSynchronizedUpdate},
 };
 use futures::StreamExt;
-use knuth_agent::{DispatchFailure, ResumeTranscript, TranscriptEntry, harness::AgentSession};
+use knuth_agent::{
+    DispatchFailure, InputEcho, ResumeTranscript, TranscriptEntry, harness::AgentSession,
+};
 use knuth_core::ids::{MessageId, TurnId};
 use knuth_core::{AgentEvent, AgentSubscription, LiveEvent, SessionEvent};
 use serde::Deserialize;
@@ -650,6 +652,17 @@ impl Screen {
         }
     }
 
+    fn echo_user(&mut self, text: &str) {
+        let mut echo = String::from("\n");
+        for (i, line) in text.lines().enumerate() {
+            echo.push_str(if i == 0 { "› " } else { "  " });
+            echo.push_str(line);
+            echo.push('\n');
+        }
+        echo.push('\n');
+        self.push(&echo, Color::DarkGrey);
+    }
+
     /// Queues `text` for output. ANSI escape sequences (e.g. colors in tool
     /// output) and other control characters are dropped whole so they neither
     /// corrupt the layout nor show up as `[31m` junk.
@@ -887,11 +900,6 @@ struct ToolRow {
     arguments: Map<String, Value>,
 }
 
-struct QueuedInput {
-    id: MessageId,
-    text: String,
-}
-
 struct Turn {
     id: TurnId,
     started: Instant,
@@ -914,7 +922,9 @@ struct App {
     history_file: Option<PathBuf>,
     turn: Option<Turn>,
     // Display only. The actor owns dispatch and determines the turn boundaries.
-    queued: Vec<QueuedInput>,
+    queued: Vec<InputEcho>,
+    // Older than all local submissions. Never preview or target these on Ctrl+C.
+    restored: Vec<InputEcho>,
     exit_armed: bool,
     screen: Screen,
 }
@@ -971,15 +981,10 @@ impl App {
         Action::None
     }
 
-    fn echo_user(&mut self, text: &str) {
-        let mut echo = String::from("\n");
-        for (i, line) in text.lines().enumerate() {
-            echo.push_str(if i == 0 { "› " } else { "  " });
-            echo.push_str(line);
-            echo.push('\n');
+    fn discard_inputs(&mut self, ids: &[MessageId]) {
+        for inputs in [&mut self.restored, &mut self.queued] {
+            inputs.retain(|input| !ids.contains(&input.id));
         }
-        echo.push('\n');
-        self.screen.push(&echo, Color::DarkGrey);
     }
 
     // History goes directly to scrollback, never through live turn/queue handling.
@@ -988,7 +993,7 @@ impl App {
             .push("── Previous conversation ──\n", Color::DarkGrey);
         for entry in transcript.entries {
             match entry {
-                TranscriptEntry::User(text) => self.echo_user(&text),
+                TranscriptEntry::User(text) => self.screen.echo_user(&text),
                 TranscriptEntry::Assistant { text, truncated } => {
                     self.screen.push(&text, Color::Green);
                     self.screen.push("\n", Color::Green);
@@ -1014,12 +1019,10 @@ impl App {
                 }
             }
         }
-        if transcript.pending_count > 0 {
+        self.restored = transcript.pending;
+        if !self.restored.is_empty() {
             self.screen.push(
-                &format!(
-                    "Pending inputs: {} (not started)\n",
-                    transcript.pending_count
-                ),
+                &format!("Pending inputs: {} (not started)\n", self.restored.len()),
                 Color::DarkGrey,
             );
         }
@@ -1040,11 +1043,10 @@ impl App {
                     ..
                 } => {
                     // Echo each original submission exactly once, in acceptance order.
-                    for input in std::mem::take(&mut self.queued) {
-                        if trigger_message_ids.contains(&input.id) {
-                            self.echo_user(&input.text);
-                        } else {
-                            self.queued.push(input);
+                    for inputs in [&mut self.restored, &mut self.queued] {
+                        for input in inputs.extract_if(.., |p| trigger_message_ids.contains(&p.id))
+                        {
+                            self.screen.echo_user(&input.text);
                         }
                     }
                     self.turn = Some(Turn {
@@ -1056,14 +1058,13 @@ impl App {
                     });
                 }
                 AgentEvent::PendingInputWithdrawn { message_id } => {
-                    self.queued.retain(|input| input.id != *message_id);
+                    self.discard_inputs(&[*message_id]);
                 }
                 AgentEvent::ErrorOccurred { message, details } => {
                     if let Some(details) = details
                         && let Ok(failure) = DispatchFailure::deserialize(details)
                     {
-                        self.queued
-                            .retain(|input| !failure.message_ids.contains(&input.id));
+                        self.discard_inputs(&failure.message_ids);
                     }
                     self.screen.push(&format!("{message}\n"), Color::Red);
                 }
@@ -1267,6 +1268,7 @@ pub async fn run(
         history_file,
         turn: None,
         queued: Vec::new(),
+        restored: Vec::new(),
         exit_armed: false,
         screen: Screen::new(),
     };
@@ -1362,7 +1364,7 @@ pub async fn run(
                             outcome = "done";
                             status::report("working");
                         }
-                        app.queued.push(QueuedInput { id, text });
+                        app.queued.push(InputEcho { id, text });
                     }
                 },
             }
@@ -1389,10 +1391,11 @@ mod tests {
             composer: Composer::default(),
             history_file: None,
             turn: None,
+            restored: Vec::new(),
             queued: ids
                 .iter()
                 .enumerate()
-                .map(|(n, &id)| QueuedInput {
+                .map(|(n, &id)| InputEcho {
                     id,
                     text: format!("M{}", n + 1),
                 })
@@ -1422,7 +1425,10 @@ mod tests {
                     summary: "safe\x1b]52;c;secret\x07".into(),
                 },
             ],
-            pending_count: 1,
+            pending: vec![InputEcho {
+                id: MessageId::new(),
+                text: "pending".into(),
+            }],
         });
         let lines: Vec<_> = app
             .screen
@@ -1443,6 +1449,49 @@ mod tests {
         assert!(app.screen.pending.is_empty());
         assert!(!app.busy());
         assert!(app.composer.history.is_empty());
+    }
+
+    #[test]
+    fn restored_echoes_follow_consumption_and_never_become_local_previews() {
+        let [a, b, c, new] = [(); 4].map(|_| MessageId::new());
+        let mut app = queued_app(&[]);
+        app.render_transcript(ResumeTranscript {
+            pending: [a, b, c]
+                .map(|id| InputEcho {
+                    id,
+                    text: "same".into(),
+                })
+                .into(),
+            ..Default::default()
+        });
+        assert!(!app.busy() && app.queued.is_empty());
+        let start = |ids| {
+            durable(AgentEvent::AgentTurnStarted {
+                turn_id: TurnId::new(),
+                trigger_message_ids: ids,
+                content: serde_json::from_value(serde_json::json!("rewritten")).unwrap(),
+            })
+        };
+        app.on_agent_event(&start(vec![a]));
+        assert_eq!(
+            app.restored.iter().map(|p| p.id).collect::<Vec<_>>(),
+            [b, c]
+        );
+        app.queued.push(InputEcho {
+            id: new,
+            text: "new".into(),
+        });
+        let merged = start(vec![b, c, new]);
+        app.on_agent_event(&merged);
+        app.on_agent_event(&merged);
+        assert!(app.restored.is_empty() && app.queued.is_empty());
+        let echoes: Vec<_> = app
+            .screen
+            .committed
+            .iter()
+            .filter_map(|(text, _)| text.strip_prefix("› "))
+            .collect();
+        assert_eq!(echoes, ["same", "same", "same", "new"]);
     }
 
     #[test]
@@ -1481,6 +1530,13 @@ mod tests {
     fn queued_previews_ignore_unrelated_errors_and_remove_failed_batch() {
         let ids = [(); 3].map(|_| MessageId::new());
         let mut app = queued_app(&ids);
+        let [withdrawn, failed] = [(); 2].map(|_| MessageId::new());
+        app.restored = queued_app(&[withdrawn, failed]).queued;
+        app.on_agent_event(&durable(AgentEvent::PendingInputWithdrawn {
+            message_id: withdrawn,
+        }));
+        assert_eq!(app.restored.len(), 1);
+        assert_eq!(app.restored[0].id, failed);
         let error = |details| {
             durable(AgentEvent::ErrorOccurred {
                 message: "error".into(),
@@ -1492,10 +1548,11 @@ mod tests {
         ));
         assert_eq!(app.queued.len(), 3);
         app.on_agent_event(&error(
-            serde_json::json!({"message_ids": &ids[..2], "turn_id": TurnId::new()}),
+            serde_json::json!({"message_ids": [failed,ids[0],ids[1]], "turn_id": TurnId::new()}),
         ));
         assert_eq!(app.queued.len(), 1);
         assert_eq!(app.queued[0].id, ids[2]);
+        assert!(app.restored.is_empty());
         app.on_agent_event(&durable(AgentEvent::PendingInputWithdrawn {
             message_id: ids[2],
         }));

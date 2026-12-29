@@ -2548,7 +2548,9 @@ mod tests {
             history.entries,
             ["a", "b"].map(|s| crate::TranscriptEntry::User(s.into()))
         );
-        assert_eq!(history.pending_count, 1);
+        assert_eq!(history.pending.len(), 1);
+        assert_eq!(history.pending[0].id, ids[2]);
+        assert_eq!(history.pending[0].text, "c");
         assert_eq!(actor.log.pending_inputs()[0].accepted_at, accepted_at);
     }
 

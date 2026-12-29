@@ -4,7 +4,7 @@ mod step_tools;
 mod transcript;
 
 pub use recovery::*;
-pub use transcript::{ResumeTranscript, TranscriptEntry};
+pub use transcript::{InputEcho, ResumeTranscript, TranscriptEntry};
 
 use ai::{Message, ToolResultMessage, ToolResultRole, UserContentBlock, UserMessage, UserRole};
 use knuth_core::{
@@ -61,7 +61,11 @@ impl EventLog {
             .replay_with(|stored, pending| transcript.observe(&stored.event, pending))
             .await?;
         self.install_recovered(state)?;
-        transcript.pending_count = self.pending_inputs().len();
+        transcript.pending = self
+            .pending_inputs()
+            .iter()
+            .map(InputEcho::from_pending)
+            .collect();
         Ok(transcript)
     }
 
@@ -478,7 +482,7 @@ mod tests {
             if with_history {
                 let history = log.recover_with_transcript().await.unwrap();
                 assert!(history.entries.is_empty());
-                assert_eq!(history.pending_count, 1);
+                assert_eq!(history.pending.len(), 1);
             } else {
                 log.recover().await.unwrap();
             }

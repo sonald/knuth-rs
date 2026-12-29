@@ -1,13 +1,19 @@
 //! One-shot display data. Never used as model context or execution state.
 use super::PendingInput;
 use ai::{ContentBlock, UserContent, UserContentBlock};
-use knuth_core::{AgentEvent, ModelStepEndReason, ToolOutcome};
+use knuth_core::{AgentEvent, ModelStepEndReason, ToolOutcome, ids::MessageId};
 use std::collections::VecDeque;
 
 #[derive(Default)]
 pub struct ResumeTranscript {
     pub entries: Vec<TranscriptEntry>,
-    pub pending_count: usize,
+    /// Originals still waiting for a turn, in acceptance order. Not a dispatch queue.
+    pub pending: Vec<InputEcho>,
+}
+
+pub struct InputEcho {
+    pub id: MessageId,
+    pub text: String,
 }
 
 #[derive(Debug, PartialEq)]
@@ -24,6 +30,29 @@ pub enum TranscriptEntry {
     },
 }
 
+fn input_text(content: &UserContent) -> String {
+    match content {
+        UserContent::Text(text) => text.clone(),
+        UserContent::Blocks(blocks) => blocks
+            .iter()
+            .map(|block| match block {
+                UserContentBlock::Text(t) => t.text.as_str(),
+                UserContentBlock::Image(_) => "[image]",
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+    }
+}
+
+impl InputEcho {
+    pub(super) fn from_pending(input: &PendingInput) -> Self {
+        Self {
+            id: input.message_id,
+            text: input_text(&input.content),
+        }
+    }
+}
+
 impl ResumeTranscript {
     pub(super) fn observe(&mut self, event: &AgentEvent, pending: &VecDeque<PendingInput>) {
         match event {
@@ -36,18 +65,8 @@ impl ResumeTranscript {
                     .iter()
                     .filter(|p| trigger_message_ids.contains(&p.message_id))
                 {
-                    let text = match &input.content {
-                        UserContent::Text(text) => text.clone(),
-                        UserContent::Blocks(blocks) => blocks
-                            .iter()
-                            .map(|block| match block {
-                                UserContentBlock::Text(t) => t.text.as_str(),
-                                UserContentBlock::Image(_) => "[image]",
-                            })
-                            .collect::<Vec<_>>()
-                            .join("\n"),
-                    };
-                    self.entries.push(TranscriptEntry::User(text));
+                    self.entries
+                        .push(TranscriptEntry::User(input_text(&input.content)));
                 }
             }
             AgentEvent::ModelStepEnded {
@@ -182,7 +201,7 @@ mod tests {
                 TranscriptEntry::User("same".into()),
             ]
         );
-        assert_eq!(history.pending_count, 0);
+        assert!(history.pending.is_empty());
     }
 
     #[test]
