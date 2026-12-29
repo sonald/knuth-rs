@@ -16,6 +16,8 @@
 //! - GitHub Copilot dynamic headers
 //! - Tool-call id `call|item` normalization across provider handoffs
 
+mod tool_batch;
+
 use async_trait::async_trait;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -275,7 +277,7 @@ pub(crate) async fn consume_responses_sse(
         partial: partial.clone(),
     });
 
-    let mut sse = SseStream::new(resp.bytes_stream());
+    let mut sse = SseStream::strict(resp.bytes_stream());
     loop {
         if sender.is_closed() {
             return;
@@ -320,7 +322,8 @@ struct StreamState {
     output_to_content: HashMap<usize, usize>,
     output_content_to_content: HashMap<(usize, usize), usize>,
     output_message_signatures: HashMap<usize, String>,
-    tool_arg_buffers: HashMap<usize, String>,
+    tools: tool_batch::ToolBatch,
+    created: bool,
     ended_content: HashSet<usize>,
 }
 
@@ -331,21 +334,57 @@ fn handle_event(
     state: &mut StreamState,
     sender: &mut AssistantMessageEventSender,
 ) -> bool {
-    let Ok(payload): Result<Value, _> = serde_json::from_str(&ev.data) else {
-        return true;
-    };
-    let kind = ev
-        .event
-        .as_deref()
-        .or_else(|| payload.get("type").and_then(|v| v.as_str()))
-        .unwrap_or("");
+    match apply_event(ev, model, partial, state, sender) {
+        Ok(more) => more,
+        Err(message) => {
+            push_error(sender, model, message.into());
+            false
+        }
+    }
+}
+
+fn apply_event(
+    ev: &crate::utils::sse::SseEvent,
+    model: &Model,
+    partial: &mut AssistantMessage,
+    state: &mut StreamState,
+    sender: &mut AssistantMessageEventSender,
+) -> Result<bool, &'static str> {
+    let payload: Value =
+        serde_json::from_str(&ev.data).map_err(|_| "invalid Responses SSE payload")?;
+    let kind = payload["type"]
+        .as_str()
+        .ok_or("missing Responses event type")?;
+    if ev.event.as_deref().is_some_and(|e| e != kind) {
+        return Err("conflicting Responses event types");
+    }
+    if let Some(id) = payload.pointer("/response/id").and_then(Value::as_str)
+        && partial
+            .response_id
+            .as_deref()
+            .is_some_and(|current| current != id)
+    {
+        return Err("conflicting response IDs");
+    }
+    if kind == "response.created" {
+        if state.created || !partial.content.is_empty() {
+            return Err("unexpected response.created");
+        }
+        state.created = true;
+    }
     match kind {
         "response.created" | "response.in_progress" => {
             if let Some(id) = payload.pointer("/response/id").and_then(|v| v.as_str()) {
                 partial.response_id = Some(id.to_string());
             }
         }
-        "response.output_item.added" => on_output_item_added(&payload, partial, state, sender),
+        "response.output_item.added" => {
+            state.tools.add(&payload, partial, sender)?;
+            on_output_item_added(&payload, partial, state, sender);
+        }
+        "response.output_item.done" if payload["item"]["type"] == "function_call" => {
+            state.tools.close(&payload, partial, sender)?;
+        }
         "response.output_item.done" => on_output_item_done(&payload, partial, state, sender),
         "response.content_part.added" => on_content_part_added(&payload, partial, state, sender),
         "response.content_part.done" => on_content_part_done(&payload, partial, state, sender),
@@ -357,11 +396,12 @@ fn handle_event(
             on_thinking_delta(&payload, partial, state, sender)
         }
         "response.reasoning_summary_text.done" => on_thinking_done(&payload, partial, state),
-        "response.function_call_arguments.delta" => {
-            on_tool_args_delta(&payload, partial, state, sender)
-        }
-        "response.function_call_arguments.done" => on_tool_args_done(&payload, partial, state),
+        "response.function_call_arguments.delta" => state.tools.delta(&payload, partial, sender)?,
+        "response.function_call_arguments.done" => state.tools.arguments_done(&payload, partial)?,
         "response.completed" => {
+            state
+                .tools
+                .validate(&payload["response"], partial, "completed")?;
             if let Some(u) = payload.pointer("/response/usage") {
                 update_usage(&mut partial.usage, u);
             }
@@ -377,9 +417,12 @@ fn handle_event(
                 reason,
                 message: partial.clone(),
             });
-            return false;
+            return Ok(false);
         }
         "response.incomplete" => {
+            state
+                .tools
+                .validate(&payload["response"], partial, "incomplete")?;
             if let Some(u) = payload.pointer("/response/usage") {
                 update_usage(&mut partial.usage, u);
             }
@@ -389,7 +432,7 @@ fn handle_event(
                 reason: DoneReason::Length,
                 message: partial.clone(),
             });
-            return false;
+            return Ok(false);
         }
         "response.cancelled" => {
             if let Some(u) = payload.pointer("/response/usage") {
@@ -401,7 +444,7 @@ fn handle_event(
                 reason: ErrorReason::Aborted,
                 error: partial.clone(),
             });
-            return false;
+            return Ok(false);
         }
         "response.failed" | "response.error" | "error" => {
             let msg = payload
@@ -417,11 +460,11 @@ fn handle_event(
                 reason: ErrorReason::Error,
                 error: partial.clone(),
             });
-            return false;
+            return Ok(false);
         }
         _ => {}
     }
-    true
+    Ok(true)
 }
 
 fn on_output_item_added(
@@ -449,26 +492,6 @@ fn on_output_item_added(
                 .push(ContentBlock::Thinking(ThinkingContent::default()));
             remember_item_index(item, output_index, idx, state);
             sender.push(AssistantMessageEvent::ThinkingStart {
-                content_index: idx,
-                partial: partial.clone(),
-            });
-        }
-        "function_call" => {
-            let call_id = item["call_id"].as_str().unwrap_or("").to_string();
-            let id = responses_tool_call_id(&call_id, item["id"].as_str());
-            let name = item["name"].as_str().unwrap_or("").to_string();
-            let idx = partial.content.len();
-            partial.content.push(ContentBlock::ToolCall(ToolCall {
-                id,
-                name,
-                arguments: Map::new(),
-                thought_signature: None,
-            }));
-            remember_item_index(item, output_index, idx, state);
-            if let Some(args) = item["arguments"].as_str().filter(|s| !s.is_empty()) {
-                state.tool_arg_buffers.insert(idx, args.to_string());
-            }
-            sender.push(AssistantMessageEvent::ToolCallStart {
                 content_index: idx,
                 partial: partial.clone(),
             });
@@ -524,31 +547,6 @@ fn on_output_item_done(
                 sender.push(AssistantMessageEvent::ThinkingEnd {
                     content_index: idx,
                     content,
-                    partial: partial.clone(),
-                });
-            }
-        }
-        "function_call" => {
-            let Some(idx) = content_index_for_event(payload, state) else {
-                return;
-            };
-            let raw = item["arguments"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string())
-                .or_else(|| state.tool_arg_buffers.remove(&idx))
-                .unwrap_or_default();
-            if let Ok(Value::Object(map)) = crate::utils::json_parse::parse_partial_json(&raw) {
-                if let Some(ContentBlock::ToolCall(tc)) = partial.content.get_mut(idx) {
-                    tc.arguments = map;
-                }
-            }
-            if let Some(ContentBlock::ToolCall(tc)) = partial.content.get(idx).cloned()
-                && state.ended_content.insert(idx)
-            {
-                sender.push(AssistantMessageEvent::ToolCallEnd {
-                    content_index: idx,
-                    tool_call: tc,
                     partial: partial.clone(),
                 });
             }
@@ -917,40 +915,6 @@ fn on_thinking_done(payload: &Value, partial: &mut AssistantMessage, state: &Str
             .unwrap_or_default();
         if let Some(ContentBlock::Thinking(tc)) = partial.content.get_mut(idx) {
             tc.thinking = content;
-        }
-    }
-}
-
-fn on_tool_args_delta(
-    payload: &Value,
-    partial: &mut AssistantMessage,
-    state: &mut StreamState,
-    sender: &mut AssistantMessageEventSender,
-) {
-    let delta = payload["delta"].as_str().unwrap_or("").to_string();
-    if let Some(idx) = content_index_for_event(payload, state) {
-        state
-            .tool_arg_buffers
-            .entry(idx)
-            .or_default()
-            .push_str(&delta);
-        sender.push(AssistantMessageEvent::ToolCallDelta {
-            content_index: idx,
-            delta,
-            partial: partial.clone(),
-        });
-    }
-}
-
-fn on_tool_args_done(payload: &Value, partial: &mut AssistantMessage, state: &mut StreamState) {
-    let Some(idx) = content_index_for_event(payload, state) else {
-        return;
-    };
-    let raw = payload["arguments"].as_str().unwrap_or("");
-    state.tool_arg_buffers.insert(idx, raw.to_string());
-    if let Ok(Value::Object(map)) = crate::utils::json_parse::parse_partial_json(raw) {
-        if let Some(ContentBlock::ToolCall(tc)) = partial.content.get_mut(idx) {
-            tc.arguments = map;
         }
     }
 }
@@ -2676,6 +2640,149 @@ mod tests {
         assert_eq!(input[0]["id"], "fc_1");
     }
 
+    // Exercise the real event consumer through the first terminal, including
+    // the sender's terminal count. All fields except the one under test agree.
+    async fn check_batch(events: Vec<Value>, expected: StopReason) {
+        let model = mk_model();
+        let (mut stream, mut sender) = AssistantMessageEventStream::new();
+        let mut partial = empty_partial(&model);
+        let mut state = StreamState::default();
+        for event in events {
+            let kind = event["type"].as_str().unwrap().to_owned();
+            if !handle_event(
+                &sse_event(&kind, event),
+                &model,
+                &mut partial,
+                &mut state,
+                &mut sender,
+            ) {
+                break;
+            }
+        }
+        drop(sender);
+        let mut terminal = Vec::new();
+        while let Some(ev) = stream.next().await {
+            match ev {
+                AssistantMessageEvent::Error { .. } => terminal.push(StopReason::Error),
+                AssistantMessageEvent::Done { message, .. } => {
+                    assert_ne!(message.stop_reason, StopReason::Error);
+                    terminal.push(message.stop_reason);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(terminal, [expected]);
+    }
+
+    fn function(index: usize, call: &str) -> [Value; 2] {
+        let mut item = json!({"type":"function_call","name":"counter","id":format!("fc_{index}"),"call_id":call,"arguments":""});
+        let start = json!({"type":"response.output_item.added","output_index":index,"item":item});
+        item["arguments"] = json!(r#"{"x":"a"}"#);
+        [
+            start,
+            json!({"type":"response.output_item.done","output_index":index,"item":item}),
+        ]
+    }
+
+    #[tokio::test]
+    async fn omitted_arguments_done_is_distinct_from_invalid_evidence() {
+        let [start, end] = function(0, "a");
+        let delta = json!({"type":"response.function_call_arguments.delta","item_id":"fc_0","output_index":0,"delta":r#"{"x":"a"}"#});
+        let done = json!({"type":"response.completed","response":{"output":[end["item"]]}});
+        check_batch(
+            vec![start.clone(), delta.clone(), end.clone(), done.clone()],
+            StopReason::ToolUse,
+        )
+        .await;
+        for raw in [
+            None,
+            Some(Value::Null),
+            Some(json!(1)),
+            Some(json!({})),
+            Some(json!("")),
+            Some(json!(r#"{"x":"b"}"#)),
+            Some(json!(r#"{"x":"a"}"#)),
+        ] {
+            let mut args = json!({"type":"response.function_call_arguments.done","item_id":"fc_0","output_index":0});
+            if let Some(raw) = raw {
+                args["arguments"] = raw;
+            }
+            let expected = if args["arguments"] == end["item"]["arguments"] {
+                StopReason::ToolUse
+            } else {
+                StopReason::Error
+            };
+            check_batch(
+                vec![
+                    start.clone(),
+                    delta.clone(),
+                    args,
+                    end.clone(),
+                    done.clone(),
+                ],
+                expected,
+            )
+            .await;
+        }
+        let mut bad = delta;
+        bad["delta"] = json!("{");
+        check_batch(vec![start, bad, end, done], StopReason::Error).await;
+    }
+
+    #[tokio::test]
+    async fn tool_batch_checks_identity_snapshot_and_response_completion() {
+        let [a, end] = function(0, "a");
+        let [b, finish] = function(1, "b");
+        let snapshot = json!([end["item"], finish["item"]]);
+        let complete = json!({"type":"response.completed","response":{"output":snapshot}});
+        check_batch(
+            vec![
+                a.clone(),
+                b.clone(),
+                finish.clone(),
+                end.clone(),
+                complete.clone(),
+            ],
+            StopReason::ToolUse,
+        )
+        .await;
+        for (key, value) in [("id", "fc_0"), ("call_id", "a")] {
+            let mut events = vec![
+                a.clone(),
+                b.clone(),
+                finish.clone(),
+                end.clone(),
+                complete.clone(),
+            ];
+            for i in [1, 2] {
+                events[i]["item"][key] = json!(value);
+            }
+            events[4]["response"]["output"][1][key] = json!(value);
+            check_batch(events, StopReason::Error).await;
+        }
+        let mut wrong = end["item"].clone();
+        wrong["arguments"] = json!("{}");
+        for output in [json!([]), json!([wrong]), snapshot] {
+            check_batch(
+                vec![
+                    a.clone(),
+                    end.clone(),
+                    json!({"type":"response.completed","response":{"output":output}}),
+                ],
+                StopReason::Error,
+            )
+            .await;
+        }
+        let incomplete = json!({"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[end["item"],{"type":"message","status":"incomplete"}]}});
+        check_batch(vec![incomplete.clone()], StopReason::Error).await;
+        check_batch(vec![a, end, incomplete], StopReason::Error).await;
+        check_batch(
+            vec![json!({"type":"response.incomplete","response":{"output":[]}})],
+            StopReason::Length,
+        )
+        .await;
+    }
+
     #[test]
     fn tool_argument_deltas_route_by_item_id() {
         let m = mk_model();
@@ -2715,7 +2822,7 @@ mod tests {
                 json!({
                     "type": "response.function_call_arguments.delta",
                     "item_id": "fc_1",
-                    "delta": "{\"x\":",
+                    "delta": "{\"x\":1}",
                 }),
             ),
             &m,
@@ -2729,7 +2836,7 @@ mod tests {
                 json!({
                     "type": "response.function_call_arguments.delta",
                     "item_id": "fc_2",
-                    "delta": "{\"y\":",
+                    "delta": "{\"y\":2}",
                 }),
             ),
             &m,

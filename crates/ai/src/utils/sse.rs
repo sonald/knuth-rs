@@ -27,7 +27,12 @@ pub struct SseStream<S, E = reqwest::Error> {
     upstream_done: bool,
 }
 
-#[cfg(feature = "anthropic")]
+#[cfg(any(
+    feature = "anthropic",
+    feature = "openai-responses",
+    feature = "azure-openai-responses",
+    feature = "openai-codex-responses"
+))]
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum StrictSseError {
     #[error(transparent)]
@@ -41,7 +46,12 @@ impl<S> SseStream<S> {
         Self::with_decoder(inner, None)
     }
 
-    #[cfg(feature = "anthropic")]
+    #[cfg(any(
+        feature = "anthropic",
+        feature = "openai-responses",
+        feature = "azure-openai-responses",
+        feature = "openai-codex-responses"
+    ))]
     pub(crate) fn strict(inner: S) -> SseStream<S, StrictSseError> {
         SseStream::with_decoder(inner, Some(StrictSseError::Utf8))
     }
@@ -187,7 +197,12 @@ mod tests {
         .expect("SSE input is valid")
     }
 
-    #[cfg(feature = "anthropic")]
+    #[cfg(any(
+        feature = "anthropic",
+        feature = "openai-responses",
+        feature = "azure-openai-responses",
+        feature = "openai-codex-responses"
+    ))]
     #[tokio::test]
     async fn strict_utf8_preserves_order_and_all_chunk_boundaries() {
         let data = "data: 工具\n\ndata: ".as_bytes();
@@ -216,7 +231,12 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "anthropic")]
+    #[cfg(any(
+        feature = "anthropic",
+        feature = "openai-responses",
+        feature = "azure-openai-responses",
+        feature = "openai-codex-responses"
+    ))]
     #[tokio::test]
     async fn strict_data_fields_require_a_blank_line_even_at_eof() {
         for (wire, expected) in [

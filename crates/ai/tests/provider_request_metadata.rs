@@ -126,7 +126,7 @@ data: {"type":"response.output_text.done","item_id":"msg_final","output_index":3
 
 data: {"type":"response.output_item.done","output_index":3,"item":{"type":"message","id":"msg_final","phase":"final_answer","content":[{"type":"output_text","text":"finished"}]}}
 
-data: {"type":"response.completed","response":{"id":"resp_round_trip","status":"completed","output":[],"usage":{}}}
+data: {"type":"response.completed","response":{"id":"resp_round_trip","status":"completed","output":[{"type":"reasoning","id":"rs_1","encrypted_content":"encrypted","summary":[{"type":"summary_text","text":"plan"}]},{"type":"message","id":"msg_commentary","phase":"commentary","content":[{"type":"output_text","text":"checking"}]},{"type":"function_call","id":"fc_1","call_id":"call_1","name":"read","arguments":"{\"path\":\"README.md\"}"},{"type":"message","id":"msg_final","phase":"final_answer","content":[{"type":"output_text","text":"finished"}]}],"usage":{}}}
 
 "#;
 
