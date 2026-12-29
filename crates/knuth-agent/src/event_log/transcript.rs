@@ -24,6 +24,8 @@ pub enum TranscriptEntry {
         start_seq: u64,
         originals: Vec<String>,
     },
+    ModelStepCancelled,
+    ModelStepFailed,
     Assistant {
         text: String,
         truncated: bool,
@@ -75,6 +77,15 @@ impl ResumeTranscript {
                         .collect(),
                 });
             }
+            // Keep only the step outcome. Provider errors and partial messages can be sensitive.
+            AgentEvent::ModelStepEnded {
+                reason: ModelStepEndReason::Cancelled,
+                ..
+            } => self.entries.push(TranscriptEntry::ModelStepCancelled),
+            AgentEvent::ModelStepEnded {
+                reason: ModelStepEndReason::Error(_),
+                ..
+            } => self.entries.push(TranscriptEntry::ModelStepFailed),
             AgentEvent::ModelStepEnded {
                 reason:
                     reason @ (ModelStepEndReason::Success
@@ -217,6 +228,41 @@ mod tests {
         );
         assert_eq!(history.unconfirmed_turn_starts, HashSet::from([10]));
         assert!(history.pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn step_notices_ignore_error_details_and_partial_messages() {
+        let mut log = EventLog::new(Box::new(InMemoryEventStore::new()));
+        let secret = "token=private /internal/path\x1b]52;c;payload\x07";
+        for reason in [
+            ModelStepEndReason::Error(secret.into()),
+            ModelStepEndReason::Cancelled,
+        ] {
+            let step_id = StepId::new();
+            log.commit(AgentEvent::ModelStepStarted { step_id })
+                .await
+                .unwrap();
+            log.commit(AgentEvent::ModelStepEnded {
+                step_id,
+                reason,
+                assistant_message: Some(faux_assistant_message(vec![faux_text(secret)])),
+            })
+            .await
+            .unwrap();
+        }
+        log.commit(AgentEvent::ErrorOccurred {
+            message: secret.into(),
+            details: Some(serde_json::json!({"token": secret})),
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            log.recover_with_transcript().await.unwrap().entries,
+            [
+                TranscriptEntry::ModelStepFailed,
+                TranscriptEntry::ModelStepCancelled,
+            ]
+        );
     }
 
     #[test]

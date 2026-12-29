@@ -1012,6 +1012,13 @@ impl App {
                         }
                     }
                 }
+                TranscriptEntry::ModelStepCancelled => {
+                    self.screen
+                        .push("(Model step cancelled)\n", Color::DarkGrey);
+                }
+                TranscriptEntry::ModelStepFailed => {
+                    self.screen.push("(Model step failed)\n", Color::Red);
+                }
                 TranscriptEntry::Assistant { text, truncated } => {
                     self.screen.push(&text, Color::Green);
                     self.screen.push("\n", Color::Green);
@@ -1483,7 +1490,9 @@ mod tests {
         app.render_transcript(ResumeTranscript {
             entries: vec![
                 inputs(4, 2),
+                TranscriptEntry::ModelStepCancelled,
                 inputs(9, 1),
+                TranscriptEntry::ModelStepFailed,
                 inputs(16, 1),
                 TranscriptEntry::Assistant {
                     text: "saved reply".into(),
@@ -1508,7 +1517,9 @@ mod tests {
                 "› same",
                 "› same",
                 marker,
+                "(Model step cancelled)",
                 "› same",
+                "(Model step failed)",
                 "› same",
                 marker,
                 "saved reply",
