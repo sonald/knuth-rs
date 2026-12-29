@@ -1,12 +1,14 @@
 //! One-shot display data. Never used as model context or execution state.
 use super::PendingInput;
 use ai::{ContentBlock, UserContent, UserContentBlock};
-use knuth_core::{AgentEvent, ModelStepEndReason, ToolOutcome, ids::MessageId};
-use std::collections::VecDeque;
+use knuth_core::{AgentEvent, ModelStepEndReason, StoredEvent, ToolOutcome, ids::MessageId};
+use std::collections::{HashSet, VecDeque};
 
 #[derive(Default)]
 pub struct ResumeTranscript {
     pub entries: Vec<TranscriptEntry>,
+    /// Turn start sequences from the admitted execution projection, not retry targets.
+    pub unconfirmed_turn_starts: HashSet<u64>,
     /// Originals still waiting for a turn, in acceptance order. Not a dispatch queue.
     pub pending: Vec<InputEcho>,
 }
@@ -18,7 +20,10 @@ pub struct InputEcho {
 
 #[derive(Debug, PartialEq)]
 pub enum TranscriptEntry {
-    User(String),
+    TurnInputs {
+        start_seq: u64,
+        originals: Vec<String>,
+    },
     Assistant {
         text: String,
         truncated: bool,
@@ -54,20 +59,21 @@ impl InputEcho {
 }
 
 impl ResumeTranscript {
-    pub(super) fn observe(&mut self, event: &AgentEvent, pending: &VecDeque<PendingInput>) {
-        match event {
+    pub(super) fn observe(&mut self, stored: &StoredEvent, pending: &VecDeque<PendingInput>) {
+        match &stored.event {
             AgentEvent::AgentTurnStarted {
                 trigger_message_ids,
                 ..
             } => {
                 // Match the TUI's acceptance order, including repeated identical text.
-                for input in pending
-                    .iter()
-                    .filter(|p| trigger_message_ids.contains(&p.message_id))
-                {
-                    self.entries
-                        .push(TranscriptEntry::User(input_text(&input.content)));
-                }
+                self.entries.push(TranscriptEntry::TurnInputs {
+                    start_seq: stored.stream_seq,
+                    originals: pending
+                        .iter()
+                        .filter(|p| trigger_message_ids.contains(&p.message_id))
+                        .map(|p| input_text(&p.content))
+                        .collect(),
+                });
             }
             AgentEvent::ModelStepEnded {
                 reason:
@@ -157,6 +163,9 @@ mod tests {
         let step_id = StepId::new();
         let first = TurnId::new();
         for event in [
+            AgentEvent::SessionStarted {
+                session_id: knuth_core::ids::SessionId::new(),
+            },
             accept(a, "<system-reminder>mine</system-reminder>"),
             AgentEvent::AgentTurnStarted {
                 turn_id: first,
@@ -192,15 +201,21 @@ mod tests {
         assert_eq!(
             history.entries,
             [
-                TranscriptEntry::User("<system-reminder>mine</system-reminder>".into()),
+                TranscriptEntry::TurnInputs {
+                    start_seq: 2,
+                    originals: vec!["<system-reminder>mine</system-reminder>".into()],
+                },
                 TranscriptEntry::Assistant {
                     text: "reply".into(),
                     truncated: true
                 },
-                TranscriptEntry::User("same".into()),
-                TranscriptEntry::User("same".into()),
+                TranscriptEntry::TurnInputs {
+                    start_seq: 10,
+                    originals: vec!["same".into(), "same".into()],
+                },
             ]
         );
+        assert_eq!(history.unconfirmed_turn_starts, HashSet::from([10]));
         assert!(history.pending.is_empty());
     }
 

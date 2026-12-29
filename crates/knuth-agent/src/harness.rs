@@ -2546,7 +2546,10 @@ mod tests {
         );
         assert_eq!(
             history.entries,
-            ["a", "b"].map(|s| crate::TranscriptEntry::User(s.into()))
+            [crate::TranscriptEntry::TurnInputs {
+                start_seq: 3,
+                originals: vec!["a".into(), "b".into()],
+            }]
         );
         assert_eq!(history.pending.len(), 1);
         assert_eq!(history.pending[0].id, ids[2]);

@@ -58,9 +58,15 @@ impl EventLog {
     ) -> Result<ResumeTranscript, EventStoreError> {
         let mut transcript = ResumeTranscript::default();
         let state = self
-            .replay_with(|stored, pending| transcript.observe(&stored.event, pending))
+            .replay_with(|stored, pending| transcript.observe(stored, pending))
             .await?;
         self.install_recovered(state)?;
+        transcript.unconfirmed_turn_starts = self
+            .state
+            .execution
+            .unresolved_turns()
+            .map(|turn| turn.started)
+            .collect();
         transcript.pending = self
             .pending_inputs()
             .iter()

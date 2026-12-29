@@ -993,7 +993,25 @@ impl App {
             .push("── Previous conversation ──\n", Color::DarkGrey);
         for entry in transcript.entries {
             match entry {
-                TranscriptEntry::User(text) => self.screen.echo_user(&text),
+                TranscriptEntry::TurnInputs {
+                    start_seq,
+                    originals,
+                } => {
+                    for text in &originals {
+                        self.screen.echo_user(text);
+                    }
+                    if transcript.unconfirmed_turn_starts.contains(&start_seq) {
+                        if originals.is_empty() {
+                            self.screen.push(
+                                &format!("(Turn at event #{start_seq}: end unconfirmed)\n"),
+                                Color::DarkYellow,
+                            );
+                        } else {
+                            self.screen
+                                .push("(No confirmed end for this turn)\n", Color::DarkYellow);
+                        }
+                    }
+                }
                 TranscriptEntry::Assistant { text, truncated } => {
                     self.screen.push(&text, Color::Green);
                     self.screen.push("\n", Color::Green);
@@ -1414,7 +1432,10 @@ mod tests {
         let mut app = queued_app(&[]);
         app.render_transcript(ResumeTranscript {
             entries: vec![
-                TranscriptEntry::User("one".into()),
+                TranscriptEntry::TurnInputs {
+                    start_seq: 7,
+                    originals: vec!["one".into()],
+                },
                 TranscriptEntry::Assistant {
                     text: "two".into(),
                     truncated: true,
@@ -1425,6 +1446,7 @@ mod tests {
                     summary: "safe\x1b]52;c;secret\x07".into(),
                 },
             ],
+            unconfirmed_turn_starts: Default::default(),
             pending: vec![InputEcho {
                 id: MessageId::new(),
                 text: "pending".into(),
@@ -1449,6 +1471,51 @@ mod tests {
         assert!(app.screen.pending.is_empty());
         assert!(!app.busy());
         assert!(app.composer.history.is_empty());
+    }
+
+    #[test]
+    fn unconfirmed_turns_are_marked_once_after_their_own_originals() {
+        let mut app = queued_app(&[]);
+        let inputs = |start_seq, count| TranscriptEntry::TurnInputs {
+            start_seq,
+            originals: vec!["same".into(); count],
+        };
+        app.render_transcript(ResumeTranscript {
+            entries: vec![
+                inputs(4, 2),
+                inputs(9, 1),
+                inputs(16, 1),
+                TranscriptEntry::Assistant {
+                    text: "saved reply".into(),
+                    truncated: false,
+                },
+            ],
+            unconfirmed_turn_starts: [4, 16].into(),
+            ..Default::default()
+        });
+        let lines: Vec<_> = app
+            .screen
+            .committed
+            .iter()
+            .map(|(text, _)| text.as_str())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let marker = "(No confirmed end for this turn)";
+        assert_eq!(
+            lines,
+            [
+                "── Previous conversation ──",
+                "› same",
+                "› same",
+                marker,
+                "› same",
+                "› same",
+                marker,
+                "saved reply",
+                "── Resumed ──"
+            ]
+        );
+        assert!(!app.busy());
     }
 
     #[test]

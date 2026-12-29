@@ -175,7 +175,11 @@ async fn sqlite_cross_page_end_evidence_survives_late_result() {
     );
     // Inject a late receipt through the store. The blocked candidate is never installed.
     log.store.append(batch.pop().unwrap()).await.unwrap();
-    log.recover().await.unwrap();
+    let history = log.recover_with_transcript().await.unwrap();
+    assert_eq!(history.unconfirmed_turn_starts, HashSet::from([124]));
+    assert!(
+        matches!(history.entries.last(), Some(crate::TranscriptEntry::Tool { summary, .. }) if summary == "result")
+    );
     assert_eq!(
         log.state.step_tools.step(a).unwrap().results_complete(),
         Some(true)
