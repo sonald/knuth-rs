@@ -1209,7 +1209,7 @@ pub async fn run(
     session: &mut AgentSession,
     subscription: &mut AgentSubscription,
     settings: &UserSettings,
-    resumable: bool,
+    osc_resume_reported: bool,
 ) -> Result<()> {
     let history_file = crate::config::default_history_file().ok();
     let mut app = App {
@@ -1295,7 +1295,7 @@ pub async fn run(
                         let _ = app.screen.finish();
                         restore_terminal(guard.enhanced); // exit() skips Drop
                         status::report("idle");
-                        if resumable { crate::clear_resume(); }
+                        if osc_resume_reported { crate::clear_resume(); }
                         std::process::exit(130);
                     }
                     let ids = app.queued.iter().map(|input| input.id).collect();

@@ -172,11 +172,26 @@ fn build_system_prompt() -> String {
     system_prompt
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SessionMode {
+    CreateInMemory,
+    CreatePersistent,
+    Resume(SessionId),
+}
+
+impl SessionMode {
+    fn for_chat(resume: Option<uuid::Uuid>, interactive: bool) -> Self {
+        match resume {
+            Some(id) => Self::Resume(id.into()),
+            None if interactive => Self::CreatePersistent,
+            None => Self::CreateInMemory,
+        }
+    }
+}
+
 async fn build_session(
     user_settings: &UserSettings,
-    session_id: SessionId,
-    persist: bool,
-    resume: bool,
+    mode: SessionMode,
 ) -> Result<(AgentSession, AgentSubscription)> {
     let workspace = std::env::current_dir().context("failed to determine current directory")?;
 
@@ -189,11 +204,17 @@ async fn build_session(
         policy_engine.register(Arc::new(skill_tool));
     }
 
+    let session_id = match mode {
+        SessionMode::Resume(id) => id,
+        SessionMode::CreatePersistent | SessionMode::CreateInMemory => SessionId::new(),
+    };
     let session_dir = default_config_dir()?
         .join("sessions")
         .join(session_id.to_string());
-    if !resume {
-        tokio::fs::create_dir_all(&session_dir).await?;
+    if !matches!(mode, SessionMode::Resume(_)) {
+        tokio::fs::create_dir_all(&session_dir)
+            .await
+            .with_context(|| format!("creating directory for session {session_id}"))?;
     }
 
     let offload_config: OffloadConfig = user_settings.base.hook_config("output_offload");
@@ -216,26 +237,31 @@ async fn build_session(
         workspace,
         session_dir,
     };
-    let mut session = if resume {
-        AgentSession::resume_with_required_system_prompt(
+    let mut session = match mode {
+        SessionMode::Resume(_) => AgentSession::resume_with_required_system_prompt(
             session_id,
             "test".into(),
             "test".into(),
             config,
         )
         .await
-        .with_context(|| format!("resuming session {session_id}"))?
-    } else if persist {
-        AgentSession::open(session_id, "test".into(), "test".into(), config, false)
-            .await
-            .with_context(|| format!("opening session {session_id}"))?
-    } else {
-        AgentSession::build_with_id(session_id, "test".into(), "test".into(), config).await
+        .with_context(|| format!("resuming session {session_id}"))?,
+        SessionMode::CreatePersistent => {
+            AgentSession::open(session_id, "test".into(), "test".into(), config, false)
+                .await
+                .with_context(|| format!("opening session {session_id}"))?
+        }
+        SessionMode::CreateInMemory => {
+            AgentSession::build_with_id(session_id, "test".into(), "test".into(), config).await
+        }
     };
 
     let subscription = session.subscribe(None).await?;
-    if !resume {
-        session.set_system_prompt(build_system_prompt()).await?;
+    if !matches!(mode, SessionMode::Resume(_)) {
+        session
+            .set_system_prompt(build_system_prompt())
+            .await
+            .with_context(|| format!("initializing system prompt for session {session_id}"))?;
     }
     Ok((session, subscription))
 }
@@ -442,7 +468,7 @@ async fn run_turn(
 
 async fn oneshot(input: String, images: Vec<String>, user_settings: UserSettings) -> Result<()> {
     let (mut session, mut subscription) =
-        build_session(&user_settings, SessionId::new(), false, false).await?;
+        build_session(&user_settings, SessionMode::CreateInMemory).await?;
 
     session.submit_input(input, images).await?;
     run_turn(&mut session, &mut subscription, user_settings.output_style).await?;
@@ -518,16 +544,12 @@ async fn chat_loop(
     style: Option<OutputStyle>,
 ) -> Result<()> {
     let interactive = io::stdin().is_terminal() && io::stdout().is_terminal();
-    let id = resume.map(SessionId::from).unwrap_or_default();
-    let report = if interactive {
-        resume_report(id, model, config, style)
-    } else {
-        None
-    };
-    let (mut session, mut subscription) =
-        build_session(&user_settings, id, report.is_some(), resume.is_some()).await?;
+    let mode = SessionMode::for_chat(resume, interactive);
+    let (mut session, mut subscription) = build_session(&user_settings, mode).await?;
 
     if interactive {
+        // OSC 7577 advertises an initialized session; it never selects its storage.
+        let report = resume_report(session.id, model, config, style);
         if let Some(sequence) = &report {
             emit_resume(sequence);
         }
@@ -645,6 +667,25 @@ mod tests {
     use clap::Parser;
     use knuth_core::ids::StepId;
     use std::path::Path;
+
+    #[test]
+    fn chat_persists_interactive_sessions_and_resumes_in_either_mode() {
+        assert_eq!(
+            SessionMode::for_chat(None, true),
+            SessionMode::CreatePersistent
+        );
+        assert_eq!(
+            SessionMode::for_chat(None, false),
+            SessionMode::CreateInMemory
+        );
+        let id = SessionId::new();
+        for interactive in [true, false] {
+            assert_eq!(
+                SessionMode::for_chat(Some(id.as_uuid()), interactive),
+                SessionMode::Resume(id)
+            );
+        }
+    }
 
     #[test]
     fn parses_config_path() {
