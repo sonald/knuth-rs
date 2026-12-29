@@ -20,6 +20,7 @@ use knuth_core::{AgentEvent, AgentSubscription, LiveEvent, SessionEvent};
 
 mod config;
 mod output;
+mod pipe;
 mod sessions;
 mod status;
 mod tui;
@@ -27,7 +28,7 @@ mod tui;
 use knuth_kit::hooks::{OffloadConfig, OutputOffloadHook, RepeatedToolCallWarning, ToolCountHook};
 
 use config::UserSettings;
-use knuth_core::ids::SessionId;
+use knuth_core::ids::{MessageId, SessionId};
 use knuth_kit::config::{build_user_guidance, default_config_dir};
 use knuth_kit::policy::DefaultPolicyEngine;
 use knuth_kit::skill::{SkillSet, SkillTool};
@@ -449,12 +450,14 @@ impl Drop for CliRenderer {
 async fn run_turn(
     session: &mut AgentSession,
     subscription: &mut AgentSubscription,
+    pipe_input: Option<MessageId>,
     output_style: OutputStyle,
 ) -> Result<()> {
     status::report("working");
     let mut outcome = "done";
     let mut cancel_requested = false;
     let mut renderer = CliRenderer::new(output_style);
+    let mut pipe_turn = pipe_input.map(pipe::PipeTurn::new);
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
@@ -471,6 +474,9 @@ async fn run_turn(
                 let Some(event) = maybe_event else {
                     anyhow::bail!("event stream closed unexpectedly");
                 };
+                if let Some(target) = &mut pipe_turn && !target.includes(&event)? {
+                    continue;
+                }
                 status::observe(&event, &mut outcome);
                 renderer.render(&event);
                 if matches!(
@@ -491,7 +497,13 @@ async fn oneshot(input: String, images: Vec<String>, user_settings: UserSettings
         build_session(&user_settings, SessionMode::CreateInMemory).await?;
 
     session.submit_input(input, images).await?;
-    run_turn(&mut session, &mut subscription, user_settings.output_style).await?;
+    run_turn(
+        &mut session,
+        &mut subscription,
+        None,
+        user_settings.output_style,
+    )
+    .await?;
 
     session.close().await?;
     Ok(())
@@ -591,8 +603,14 @@ async fn chat_loop(
             if line.trim().is_empty() {
                 continue;
             }
-            session.submit_input(line, vec![]).await?;
-            run_turn(&mut session, &mut subscription, user_settings.output_style).await?;
+            let id = session.submit_input(line, vec![]).await?;
+            run_turn(
+                &mut session,
+                &mut subscription,
+                Some(id),
+                user_settings.output_style,
+            )
+            .await?;
         }
     }
 
