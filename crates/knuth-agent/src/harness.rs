@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::ToolResult;
-use crate::event_log::DispatchFailure;
+use crate::event_log::{DispatchFailure, ResumeTranscript};
 use crate::hooks::{
     AfterToolUseData, BeforeToolUseData, ContextEditData, ContextPatch, ContextView, HookContext,
     HookError, HookRegistry, ToolCallDecision,
@@ -362,6 +362,10 @@ impl AgentActor {
     // Complete recovery before spawning: on_stop must never append to a rejected log.
     async fn initialize(&mut self, mode: OpenMode) -> Result<(), EventStoreError> {
         self.log.recover().await?;
+        self.finish_initialization(mode).await
+    }
+
+    async fn finish_initialization(&mut self, mode: OpenMode) -> Result<(), EventStoreError> {
         if matches!(mode, OpenMode::ResumeWithRequiredSystemPrompt)
             && self.log.committed_system_prompt().is_none()
         {
@@ -1338,6 +1342,44 @@ impl AgentSession {
         .await
     }
 
+    /// Strictly resume with the verified history and a subscription to subsequent events.
+    /// The snapshot is never published into the bounded live channel.
+    pub async fn resume_with_transcript(
+        id: SessionId,
+        name: String,
+        description: String,
+        config: AgentConfig,
+    ) -> std::io::Result<(Self, AgentSubscription, ResumeTranscript)> {
+        let mut actor = Self::sqlite_actor(id, config, true).await?;
+        let transcript = actor
+            .log
+            .recover_with_transcript()
+            .await
+            .map_err(std::io::Error::other)?;
+        actor
+            .finish_initialization(OpenMode::ResumeWithRequiredSystemPrompt)
+            .await
+            .map_err(std::io::Error::other)?;
+        let subscription = actor.log.subscribe(SUBSCRIPTION_BUFFER);
+        let session = Self::spawn_initialized(actor, name, description).await;
+        Ok((session, subscription, transcript))
+    }
+
+    async fn sqlite_actor(
+        id: SessionId,
+        config: AgentConfig,
+        resume: bool,
+    ) -> std::io::Result<AgentActor> {
+        let store = SqliteEventStore::open(id, &config.session_dir, &config.workspace, resume)
+            .await
+            .map_err(std::io::Error::other)?;
+        Ok(AgentActor::with_log(
+            id,
+            config,
+            EventLog::new(Box::new(store)),
+        ))
+    }
+
     async fn open_sqlite(
         id: SessionId,
         name: String,
@@ -1346,10 +1388,7 @@ impl AgentSession {
         mode: OpenMode,
     ) -> std::io::Result<Self> {
         let resume = !matches!(mode, OpenMode::Create);
-        let store = SqliteEventStore::open(id, &config.session_dir, &config.workspace, resume)
-            .await
-            .map_err(std::io::Error::other)?;
-        let actor = AgentActor::with_log(id, config, EventLog::new(Box::new(store)));
+        let actor = Self::sqlite_actor(id, config, resume).await?;
         Self::start(actor, name, description, mode)
             .await
             .map_err(std::io::Error::other)
@@ -1362,15 +1401,19 @@ impl AgentSession {
         mode: OpenMode,
     ) -> Result<Self, EventStoreError> {
         actor.initialize(mode).await?;
+        Ok(Self::spawn_initialized(actor, name, description).await)
+    }
+
+    async fn spawn_initialized(actor: AgentActor, name: String, description: String) -> Self {
         let id = actor.id;
         let runtime = spawn_actor(actor, 100).await;
 
-        Ok(Self {
+        Self {
             id,
             name,
             description,
             runtime,
-        })
+        }
     }
 
     async fn load_images(
@@ -2495,8 +2538,17 @@ mod tests {
         check(&actor.log);
         let accepted_at = actor.log.pending_inputs()[0].accepted_at;
         actor.config.hooks = Arc::new(HookRegistry::new());
-        actor.log.recover().await.unwrap();
+        let history = actor.log.recover_with_transcript().await.unwrap();
         check(&actor.log);
+        assert_eq!(
+            user_text(&actor.assemble_context().messages[0]),
+            "rewritten"
+        );
+        assert_eq!(
+            history.entries,
+            ["a", "b"].map(|s| crate::TranscriptEntry::User(s.into()))
+        );
+        assert_eq!(history.pending_count, 1);
         assert_eq!(actor.log.pending_inputs()[0].accepted_at, accepted_at);
     }
 

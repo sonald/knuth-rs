@@ -109,7 +109,7 @@ pub async fn inspect_recovery(
     let mut seen = HashSet::new();
     let mut step_ids = Vec::new();
     let state = log
-        .replay_with(|stored| {
+        .replay_with(|stored, _| {
             last_seq = Some(stored.stream_seq);
             match &stored.event {
                 AgentEvent::ModelStepStarted { step_id }

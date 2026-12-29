@@ -19,7 +19,7 @@ use crossterm::{
     terminal::{self, BeginSynchronizedUpdate, Clear, ClearType, EndSynchronizedUpdate},
 };
 use futures::StreamExt;
-use knuth_agent::{DispatchFailure, harness::AgentSession};
+use knuth_agent::{DispatchFailure, ResumeTranscript, TranscriptEntry, harness::AgentSession};
 use knuth_core::ids::{MessageId, TurnId};
 use knuth_core::{AgentEvent, AgentSubscription, LiveEvent, SessionEvent};
 use serde::Deserialize;
@@ -982,6 +982,50 @@ impl App {
         self.screen.push(&echo, Color::DarkGrey);
     }
 
+    // History goes directly to scrollback, never through live turn/queue handling.
+    fn render_transcript(&mut self, transcript: ResumeTranscript) {
+        self.screen
+            .push("── Previous conversation ──\n", Color::DarkGrey);
+        for entry in transcript.entries {
+            match entry {
+                TranscriptEntry::User(text) => self.echo_user(&text),
+                TranscriptEntry::Assistant { text, truncated } => {
+                    self.screen.push(&text, Color::Green);
+                    self.screen.push("\n", Color::Green);
+                    if truncated {
+                        self.screen.push("(truncated)\n", Color::DarkGrey);
+                    }
+                }
+                TranscriptEntry::Tool {
+                    name,
+                    outcome,
+                    summary,
+                } => {
+                    let color = if outcome.is_success() {
+                        Color::Cyan
+                    } else {
+                        Color::Red
+                    };
+                    self.screen
+                        .push(&format!("* {name} [{outcome:?}]\n"), color);
+                    for line in summary.lines() {
+                        self.screen.push(&format!("  {line}\n"), color);
+                    }
+                }
+            }
+        }
+        if transcript.pending_count > 0 {
+            self.screen.push(
+                &format!(
+                    "Pending inputs: {} (not started)\n",
+                    transcript.pending_count
+                ),
+                Color::DarkGrey,
+            );
+        }
+        self.screen.push("── Resumed ──\n", Color::DarkGrey);
+    }
+
     fn busy(&self) -> bool {
         self.turn.is_some() || !self.queued.is_empty()
     }
@@ -1209,6 +1253,7 @@ pub async fn run(
     session: &mut AgentSession,
     subscription: &mut AgentSubscription,
     settings: &UserSettings,
+    transcript: Option<ResumeTranscript>,
     osc_resume_reported: bool,
 ) -> Result<()> {
     let history_file = crate::config::default_history_file().ok();
@@ -1230,6 +1275,10 @@ pub async fn run(
         .unwrap_or_default();
     app.screen
         .push(&format!("knuth · {} · {cwd}\n", app.model), Color::DarkGrey);
+
+    if let Some(history) = transcript {
+        app.render_transcript(history);
+    }
 
     let guard = TermGuard::enter()?;
     status::report("idle");
@@ -1355,6 +1404,45 @@ mod tests {
 
     fn durable(event: AgentEvent) -> SessionEvent {
         SessionEvent::Durable(knuth_core::StoredEvent::new(event, 0, None).unwrap())
+    }
+
+    #[test]
+    fn history_is_scrollback_only_and_leaves_the_input_region_idle() {
+        let mut app = queued_app(&[]);
+        app.render_transcript(ResumeTranscript {
+            entries: vec![
+                TranscriptEntry::User("one".into()),
+                TranscriptEntry::Assistant {
+                    text: "two".into(),
+                    truncated: true,
+                },
+                TranscriptEntry::Tool {
+                    name: "read_file".into(),
+                    outcome: knuth_core::ToolOutcome::PolicyDenied,
+                    summary: "safe\x1b]52;c;secret\x07".into(),
+                },
+            ],
+            pending_count: 1,
+        });
+        let lines: Vec<_> = app
+            .screen
+            .committed
+            .iter()
+            .map(|(s, _)| s.as_str())
+            .collect();
+        assert!(lines.windows(7).any(|w| w
+            == [
+                "› one",
+                "",
+                "two",
+                "(truncated)",
+                "* read_file [PolicyDenied]",
+                "  safe",
+                "Pending inputs: 1 (not started)"
+            ]));
+        assert!(app.screen.pending.is_empty());
+        assert!(!app.busy());
+        assert!(app.composer.history.is_empty());
     }
 
     #[test]

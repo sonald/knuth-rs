@@ -38,6 +38,11 @@ async fn sqlite_tool_admission_does_not_establish_prompt_readiness() {
     let report = crate::inspect_recovery(id, path, path).await.unwrap();
     assert_eq!(report.last_seq, Some(0));
     assert_eq!(report.tool_admission, crate::ToolAdmission::Allowed);
+    assert!(
+        AgentSession::resume_with_transcript(id, "test".into(), String::new(), config(path))
+            .await
+            .is_err()
+    );
     let err = strict_resume(path, id)
         .await
         .err()

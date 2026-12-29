@@ -1,8 +1,10 @@
 pub(crate) mod execution;
 mod recovery;
 mod step_tools;
+mod transcript;
 
 pub use recovery::*;
+pub use transcript::{ResumeTranscript, TranscriptEntry};
 
 use ai::{Message, ToolResultMessage, ToolResultRole, UserContentBlock, UserMessage, UserRole};
 use knuth_core::{
@@ -48,6 +50,22 @@ impl EventLog {
     /// Replay once into a fresh projection. A read or admission failure leaves the live state intact.
     pub(crate) async fn recover(&mut self) -> Result<(), EventStoreError> {
         let state = self.replay_candidate().await?;
+        self.install_recovered(state)
+    }
+
+    pub(crate) async fn recover_with_transcript(
+        &mut self,
+    ) -> Result<ResumeTranscript, EventStoreError> {
+        let mut transcript = ResumeTranscript::default();
+        let state = self
+            .replay_with(|stored, pending| transcript.observe(&stored.event, pending))
+            .await?;
+        self.install_recovered(state)?;
+        transcript.pending_count = self.pending_inputs().len();
+        Ok(transcript)
+    }
+
+    fn install_recovered(&mut self, state: AgentState) -> Result<(), EventStoreError> {
         state
             .step_tools
             .check_recovery()
@@ -58,13 +76,13 @@ impl EventLog {
 
     /// Build evidence even for a log that cannot be opened for execution.
     pub(crate) async fn replay_candidate(&self) -> Result<AgentState, EventStoreError> {
-        self.replay_with(|_| {}).await
+        self.replay_with(|_, _| {}).await
     }
 
     // Inspection also needs the positions of receipts rejected by the protocol reducer.
     async fn replay_with(
         &self,
-        mut observe: impl FnMut(&StoredEvent),
+        mut observe: impl FnMut(&StoredEvent, &VecDeque<PendingInput>),
     ) -> Result<AgentState, EventStoreError> {
         const PAGE_SIZE: usize = 128;
         let mut state = AgentState::default();
@@ -76,7 +94,8 @@ impl EventLog {
             }
             for stored in page {
                 chain.verify_next(&stored)?;
-                observe(&stored);
+                // The turn start consumes its original inputs during apply_event.
+                observe(&stored, &state.pending.queue);
                 state.apply_event(&stored);
             }
         }
@@ -346,7 +365,7 @@ mod tests {
         let live = &log.state;
         let mut tail = None;
         let replay = log
-            .replay_with(|e| tail = Some(e.stream_seq))
+            .replay_with(|e, _| tail = Some(e.stream_seq))
             .await
             .unwrap();
         assert_eq!(tail, Some(seq));
@@ -455,8 +474,14 @@ mod tests {
         assert_eq!(live.pending.queue.len(), 1);
         assert_eq!(live.pending.queue[0].message_id, pending);
         let mut sub = log.subscribe(4);
-        for _ in 0..2 {
-            log.recover().await.unwrap();
+        for with_history in [false, true] {
+            if with_history {
+                let history = log.recover_with_transcript().await.unwrap();
+                assert!(history.entries.is_empty());
+                assert_eq!(history.pending_count, 1);
+            } else {
+                log.recover().await.unwrap();
+            }
             assert_eq!(*reads.lock().unwrap(), [0, 2, 4, 5]);
             reads.lock().unwrap().clear();
             assert_eq!(log.system_prompt(), "brief");

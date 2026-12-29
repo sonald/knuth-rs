@@ -11,6 +11,7 @@ use std::{
 
 use futures::StreamExt;
 use knuth_agent::{
+    ResumeTranscript,
     harness::{AgentConfig, AgentSession},
     hooks::HookRegistry,
 };
@@ -177,13 +178,16 @@ fn build_system_prompt() -> String {
 enum SessionMode {
     CreateInMemory,
     CreatePersistent,
-    Resume(SessionId),
+    Resume { id: SessionId, interactive: bool },
 }
 
 impl SessionMode {
     fn for_chat(resume: Option<uuid::Uuid>, interactive: bool) -> Self {
         match resume {
-            Some(id) => Self::Resume(id.into()),
+            Some(id) => Self::Resume {
+                id: id.into(),
+                interactive,
+            },
             None if interactive => Self::CreatePersistent,
             None => Self::CreateInMemory,
         }
@@ -193,7 +197,7 @@ impl SessionMode {
 async fn build_session(
     user_settings: &UserSettings,
     mode: SessionMode,
-) -> Result<(AgentSession, AgentSubscription)> {
+) -> Result<(AgentSession, AgentSubscription, Option<ResumeTranscript>)> {
     let workspace = std::env::current_dir().context("failed to determine current directory")?;
 
     let skills = SkillSet::discover(&workspace);
@@ -206,13 +210,13 @@ async fn build_session(
     }
 
     let session_id = match mode {
-        SessionMode::Resume(id) => id,
+        SessionMode::Resume { id, .. } => id,
         SessionMode::CreatePersistent | SessionMode::CreateInMemory => SessionId::new(),
     };
     let session_dir = default_config_dir()?
         .join("sessions")
         .join(session_id.to_string());
-    if !matches!(mode, SessionMode::Resume(_)) {
+    if !matches!(mode, SessionMode::Resume { .. }) {
         tokio::fs::create_dir_all(&session_dir)
             .await
             .with_context(|| format!("creating directory for session {session_id}"))?;
@@ -239,7 +243,22 @@ async fn build_session(
         session_dir,
     };
     let mut session = match mode {
-        SessionMode::Resume(_) => AgentSession::resume_with_required_system_prompt(
+        SessionMode::Resume {
+            interactive: true, ..
+        } => {
+            let (session, subscription, transcript) = AgentSession::resume_with_transcript(
+                session_id,
+                "test".into(),
+                "test".into(),
+                config,
+            )
+            .await
+            .with_context(|| format!("resuming session {session_id}"))?;
+            return Ok((session, subscription, Some(transcript)));
+        }
+        SessionMode::Resume {
+            interactive: false, ..
+        } => AgentSession::resume_with_required_system_prompt(
             session_id,
             "test".into(),
             "test".into(),
@@ -258,13 +277,13 @@ async fn build_session(
     };
 
     let subscription = session.subscribe(None).await?;
-    if !matches!(mode, SessionMode::Resume(_)) {
+    if !matches!(mode, SessionMode::Resume { .. }) {
         session
             .set_system_prompt(build_system_prompt())
             .await
             .with_context(|| format!("initializing system prompt for session {session_id}"))?;
     }
-    Ok((session, subscription))
+    Ok((session, subscription, None))
 }
 
 struct InFlightTool {
@@ -468,7 +487,7 @@ async fn run_turn(
 }
 
 async fn oneshot(input: String, images: Vec<String>, user_settings: UserSettings) -> Result<()> {
-    let (mut session, mut subscription) =
+    let (mut session, mut subscription, _) =
         build_session(&user_settings, SessionMode::CreateInMemory).await?;
 
     session.submit_input(input, images).await?;
@@ -546,7 +565,7 @@ async fn chat_loop(
 ) -> Result<()> {
     let interactive = io::stdin().is_terminal() && io::stdout().is_terminal();
     let mode = SessionMode::for_chat(resume, interactive);
-    let (mut session, mut subscription) = build_session(&user_settings, mode).await?;
+    let (mut session, mut subscription, transcript) = build_session(&user_settings, mode).await?;
 
     if interactive {
         // OSC 7577 advertises an initialized session; it never selects its storage.
@@ -558,6 +577,7 @@ async fn chat_loop(
             &mut session,
             &mut subscription,
             &user_settings,
+            transcript,
             report.is_some(),
         )
         .await?;
@@ -683,7 +703,7 @@ mod tests {
         for interactive in [true, false] {
             assert_eq!(
                 SessionMode::for_chat(Some(id.as_uuid()), interactive),
-                SessionMode::Resume(id)
+                SessionMode::Resume { id, interactive }
             );
         }
     }
