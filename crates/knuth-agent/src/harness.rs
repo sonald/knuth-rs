@@ -1536,6 +1536,7 @@ fn mime_type_from_path(path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    mod execution;
     mod sqlite;
     use super::*;
 

@@ -1,3 +1,4 @@
+pub(crate) mod execution;
 mod step_tools;
 
 use ai::{Message, ToolResultMessage, ToolResultRole, UserContentBlock, UserMessage, UserRole};
@@ -130,6 +131,7 @@ impl EventLog {
 #[derive(Debug, Default)]
 pub(crate) struct AgentState {
     pub(crate) step_tools: step_tools::StepToolProgressIndex,
+    pub(crate) execution: execution::ExecutionProgress,
     conversation: ConversationState,
     pending: PendingInputs,
 }
@@ -141,6 +143,7 @@ impl AgentState {
         // Result evidence refers to the just-appended conversation message.
         self.step_tools
             .apply_event(stored, &self.conversation.messages);
+        self.execution.apply_event(stored, &self.step_tools);
     }
 }
 
