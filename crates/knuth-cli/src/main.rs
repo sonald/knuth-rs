@@ -19,6 +19,7 @@ use knuth_core::{AgentEvent, AgentSubscription, LiveEvent, SessionEvent};
 
 mod config;
 mod output;
+mod sessions;
 mod status;
 mod tui;
 
@@ -77,7 +78,12 @@ enum Commands {
         images: Option<Vec<String>>,
     },
 
-    Sessions {},
+    /// List saved work in the current directory, most recent first.
+    Sessions {
+        /// Show the first accepted input on one line (64 Unicode characters, then …).
+        #[arg(long)]
+        preview: bool,
+    },
 }
 
 #[tokio::main]
@@ -122,15 +128,10 @@ async fn main() -> Result<()> {
                 }
             }
         }
-        Commands::Sessions {} => {
-            list_sessions().await?;
+        Commands::Sessions { preview } => {
+            sessions::list_sessions(preview).await?;
         }
     }
-    Ok(())
-}
-
-async fn list_sessions() -> Result<()> {
-    println!("Sessions: empty");
     Ok(())
 }
 

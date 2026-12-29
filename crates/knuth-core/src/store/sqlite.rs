@@ -1,6 +1,7 @@
 //! A single ordered event stream per session directory.
 use super::{AgentEvent, EventStore, EventStoreError, StoredEvent};
 use crate::ids::SessionId;
+use ai::{UserContent, UserContentBlock};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
@@ -57,7 +58,70 @@ pub struct SqliteEventStore {
     db: Arc<Mutex<Database>>,
 }
 
+/// Discovery metadata only. A listed session may still fail replay or admission.
+pub struct SessionSummary {
+    pub last_activity: DateTime<Utc>,
+    /// Optional raw text. A failed preview does not invalidate the listing metadata.
+    /// Sanitize before displaying on a terminal.
+    pub first_input: Result<Option<String>, EventStoreError>,
+}
+
 impl SqliteEventStore {
+    /// Read a committed snapshot without acquiring the running session's owner lock.
+    pub async fn read_summary(
+        session_id: SessionId,
+        dir: &Path,
+        workspace: &Path,
+        preview: bool,
+    ) -> Result<Option<SessionSummary>, EventStoreError> {
+        let path = dir.join("events.sqlite3");
+        let workspace = workspace.to_owned();
+        tokio::task::spawn_blocking(move || -> DbResult<_> {
+            if !path.try_exists()? {
+                return Ok(None);
+            }
+            let mut conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            let tx = conn.transaction()?;
+            let (same_id, same_workspace): (bool, bool) = tx.query_row(
+                "SELECT session_id = ?1, workspace = ?2 FROM session WHERE singleton = 1",
+                params![
+                    session_id.as_uuid().into_bytes(),
+                    workspace.as_os_str().as_encoded_bytes()
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            if !same_workspace {
+                return Ok(None);
+            }
+            if !same_id {
+                return Err("session ID does not match directory".into());
+            }
+            let Some(timestamp) = tx
+                .query_row(
+                    "SELECT timestamp FROM events
+                     WHERE event_type NOT IN ('session.started', 'session.ended', 'system_prompt.set')
+                     ORDER BY seq DESC LIMIT 1",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+            else {
+                return Ok(None);
+            };
+            Ok(Some(SessionSummary {
+                last_activity: timestamp.parse()?,
+                first_input: if preview {
+                    first_input(&tx).map_err(|e| EventStoreError::RangeFailed(e.to_string()))
+                } else {
+                    Ok(None)
+                },
+            }))
+        })
+        .await
+        .map_err(|err| EventStoreError::OpenFailed(err.to_string()))?
+        .map_err(|err| EventStoreError::OpenFailed(err.to_string()))
+    }
+
     pub async fn open(
         session_id: SessionId,
         dir: &Path,
@@ -85,6 +149,34 @@ impl SqliteEventStore {
         let mut db = self.db.clone().lock_owned().await;
         tokio::task::spawn_blocking(move || op(&mut db)).await?
     }
+}
+
+fn first_input(conn: &Connection) -> DbResult<Option<String>> {
+    // Turn content can be merged or rewritten. UserMessageCommitted also carries hook hints.
+    let mut stmt = conn.prepare(
+        "SELECT payload FROM events WHERE event_type = 'message.accepted' ORDER BY seq LIMIT 1",
+    )?;
+    let mut rows = stmt.query([])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let event =
+        serde_json::from_slice(row.get_ref(0)?.as_blob()?).map_err(|_| "invalid accepted input")?;
+    let AgentEvent::MessageAccepted { content, .. } = event else {
+        return Err("accepted input event type mismatch".into());
+    };
+    let text = match content {
+        UserContent::Text(text) => text,
+        UserContent::Blocks(blocks) => blocks
+            .into_iter()
+            .filter_map(|block| match block {
+                UserContentBlock::Text(t) => Some(t.text),
+                UserContentBlock::Image(_) => None,
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+    };
+    Ok(Some(text))
 }
 
 impl Database {
@@ -246,6 +338,76 @@ mod tests {
         AgentEvent::SystemPromptSet {
             prompt: text.into(),
         }
+    }
+
+    #[tokio::test]
+    async fn discovery_reads_live_work_without_changing_the_store() {
+        use crate::{SessionEndReason, UserMessageIntent, ids::MessageId};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let id = SessionId::new();
+        let summary = |preview| SqliteEventStore::read_summary(id, path, path, preview);
+        assert!(summary(true).await.unwrap().is_none());
+        assert_eq!(path.read_dir().unwrap().count(), 0);
+        let db = SqliteEventStore::open(id, path, path, false).await.unwrap();
+        db.append(AgentEvent::SessionStarted { session_id: id })
+            .await
+            .unwrap();
+        db.append(prompt("private")).await.unwrap();
+        assert!(summary(true).await.unwrap().is_none());
+
+        let input = |text: &str| AgentEvent::MessageAccepted {
+            message_id: MessageId::new(),
+            content: UserContent::Text(text.into()),
+            intent: UserMessageIntent::Normal,
+        };
+        let first = db.append(input("first")).await.unwrap();
+        let metadata = summary(false).await.unwrap().unwrap();
+        assert_eq!(metadata.last_activity, first.timestamp);
+        assert!(metadata.first_input.unwrap().is_none());
+        assert!(
+            SqliteEventStore::read_summary(id, path, Path::new("other"), true)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            SqliteEventStore::read_summary(SessionId::new(), path, path, true)
+                .await
+                .is_err()
+        );
+
+        let second = db.append(input("second")).await.unwrap();
+        assert_eq!(second.stream_seq, first.stream_seq + 1);
+        db.append(AgentEvent::SessionEnded {
+            reason: SessionEndReason::Success,
+        })
+        .await
+        .unwrap();
+        let saved = summary(true).await.unwrap().unwrap();
+        assert_eq!(saved.last_activity, second.timestamp);
+        assert_eq!(saved.first_input.unwrap().as_deref(), Some("first"));
+
+        // Malformed content should affect only the opt-in preview, never row membership.
+        db.run(move |db| {
+            db.conn.execute(
+                "UPDATE events SET payload = X'FF' WHERE seq = ?1",
+                [first.stream_seq],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(
+            summary(false)
+                .await
+                .unwrap()
+                .unwrap()
+                .first_input
+                .unwrap()
+                .is_none()
+        );
+        assert!(summary(true).await.unwrap().unwrap().first_input.is_err());
     }
 
     #[tokio::test]

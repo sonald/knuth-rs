@@ -18,7 +18,7 @@ use crate::events::*;
 use crate::live::LiveEvent;
 
 mod sqlite;
-pub use sqlite::SqliteEventStore;
+pub use sqlite::{SessionSummary, SqliteEventStore};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredEvent {
