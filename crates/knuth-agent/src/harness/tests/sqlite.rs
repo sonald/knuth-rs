@@ -24,6 +24,43 @@ async fn strict_resume(path: &Path, id: SessionId) -> std::io::Result<AgentSessi
 }
 
 #[tokio::test]
+async fn sqlite_tool_admission_does_not_establish_prompt_readiness() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let id = SessionId::new();
+    let mut actor = AgentActor::with_log(
+        id,
+        config(path),
+        EventLog::new(Box::new(store(path, id, false).await)),
+    );
+    actor.initialize(OpenMode::Create).await.unwrap();
+    drop(actor); // Stop at SessionStarted, without a prompt or an on_stop event.
+    let report = crate::inspect_recovery(id, path, path).await.unwrap();
+    assert_eq!(report.last_seq, Some(0));
+    assert_eq!(report.tool_admission, crate::ToolAdmission::Allowed);
+    let err = strict_resume(path, id)
+        .await
+        .err()
+        .expect("missing prompt accepted");
+    assert!(err.to_string().contains("no committed system prompt"));
+    assert_eq!(
+        store(path, id, true)
+            .await
+            .range(0, 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    resume(path, id).await.unwrap().close().await.unwrap();
+    let events = store(path, id, true).await.range(0, 10).await.unwrap();
+    assert_eq!(events.len(), 3);
+    assert!(matches!(events[0].event, AgentEvent::SessionStarted { .. }));
+    assert!(matches!(events[1].event, AgentEvent::SessionStarted { .. }));
+    assert!(matches!(events[2].event, AgentEvent::SessionEnded { .. }));
+}
+
+#[tokio::test]
 async fn sqlite_strict_resume_rejects_incomplete_history_before_start() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path();

@@ -55,16 +55,16 @@ pub(crate) struct Receipt {
     pub(crate) message_index: usize,
 }
 
-#[derive(Debug, PartialEq)]
-pub(crate) struct Diagnostic {
-    pub(crate) seq: u64,
-    pub(crate) step: Option<StepId>,
-    pub(crate) invocation: Option<ToolInvocationId>,
-    pub(crate) kind: Issue,
+#[derive(Debug, Clone, PartialEq)]
+pub struct Diagnostic {
+    pub seq: u64,
+    pub step: Option<StepId>,
+    pub invocation: Option<ToolInvocationId>,
+    pub kind: Issue,
 }
 
-#[derive(Debug, PartialEq)]
-pub(crate) enum Issue {
+#[derive(Debug, Clone, PartialEq)]
+pub enum Issue {
     RepeatedStart,
     MissingStart,
     RepeatedEnd,
@@ -91,7 +91,7 @@ pub(crate) enum Issue {
 }
 
 #[derive(Debug, PartialEq)]
-pub(crate) enum EffectEvidence {
+pub enum EffectEvidence {
     NoExecutionRequest,
     Unknown,
 }

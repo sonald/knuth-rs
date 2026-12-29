@@ -1,5 +1,8 @@
 pub(crate) mod execution;
+mod recovery;
 mod step_tools;
+
+pub use recovery::*;
 
 use ai::{Message, ToolResultMessage, ToolResultRole, UserContentBlock, UserMessage, UserRole};
 use knuth_core::{
@@ -27,6 +30,8 @@ pub struct EventLog {
     store: Box<dyn EventStore>,
     subscriptions: Vec<mpsc::Sender<SessionEvent>>,
     state: AgentState,
+    #[cfg(test)]
+    pub(crate) checked_prefixes: Option<mpsc::UnboundedSender<(u64, usize, bool)>>,
 }
 
 impl EventLog {
@@ -35,6 +40,8 @@ impl EventLog {
             store,
             subscriptions: Vec::new(),
             state: AgentState::default(),
+            #[cfg(test)]
+            checked_prefixes: None,
         }
     }
 
@@ -51,6 +58,14 @@ impl EventLog {
 
     /// Build evidence even for a log that cannot be opened for execution.
     pub(crate) async fn replay_candidate(&self) -> Result<AgentState, EventStoreError> {
+        self.replay_with(|_| {}).await
+    }
+
+    // Inspection also needs the positions of receipts rejected by the protocol reducer.
+    async fn replay_with(
+        &self,
+        mut observe: impl FnMut(&StoredEvent),
+    ) -> Result<AgentState, EventStoreError> {
         const PAGE_SIZE: usize = 128;
         let mut state = AgentState::default();
         let mut chain = EventChain::default();
@@ -61,6 +76,7 @@ impl EventLog {
             }
             for stored in page {
                 chain.verify_next(&stored)?;
+                observe(&stored);
                 state.apply_event(&stored);
             }
         }
@@ -70,6 +86,12 @@ impl EventLog {
     pub async fn commit(&mut self, event: AgentEvent) -> Result<StoredEvent, EventStoreError> {
         let stored = self.store.append(event).await?;
         self.state.apply_event(&stored);
+        #[cfg(test)]
+        if let Some(checked) = &self.checked_prefixes {
+            checked
+                .send(tests::check_prefix(self, stored.stream_seq).await)
+                .unwrap();
+        }
         self.notify_subscriptions(SessionEvent::Durable(stored.clone()));
         Ok(stored)
     }
@@ -315,6 +337,43 @@ mod tests {
 
     fn mk_log() -> EventLog {
         EventLog::new(Box::new(InMemoryEventStore::new()))
+    }
+
+    pub(super) async fn check_prefix(log: &EventLog, seq: u64) -> (u64, usize, bool) {
+        use serde_json::to_value;
+
+        // The sole writer is still in commit, after apply. Verify the tail as well.
+        let live = &log.state;
+        let mut tail = None;
+        let replay = log
+            .replay_with(|e| tail = Some(e.stream_seq))
+            .await
+            .unwrap();
+        assert_eq!(tail, Some(seq));
+        assert_eq!(
+            live.conversation.system_prompt,
+            replay.conversation.system_prompt
+        );
+        assert_eq!(
+            to_value(&live.conversation.messages).unwrap(),
+            to_value(&replay.conversation.messages).unwrap()
+        );
+        assert_eq!(live.pending.seen, replay.pending.seen);
+        assert_eq!(live.pending.queue.len(), replay.pending.queue.len());
+        for (a, b) in live.pending.queue.iter().zip(&replay.pending.queue) {
+            assert_eq!(a.message_id, b.message_id);
+            assert_eq!(a.intent, b.intent);
+            assert_eq!(a.accepted_at, b.accepted_at);
+            assert_eq!(to_value(&a.content).unwrap(), to_value(&b.content).unwrap());
+        }
+        assert_eq!(live.step_tools, replay.step_tools);
+        assert_eq!(live.execution, replay.execution);
+        // Observe what reopening would do, without applying the gate to live work.
+        (
+            seq,
+            live.pending.queue.len(),
+            replay.step_tools.check_recovery().is_ok(),
+        )
     }
 
     #[tokio::test]

@@ -33,25 +33,25 @@ enum State {
 }
 
 #[derive(Debug, PartialEq)]
-pub(crate) struct TurnProgress {
-    pub(crate) id: TurnId,
-    pub(crate) interval: Option<u64>,
-    pub(crate) started: u64,
-    pub(crate) inputs: Vec<MessageId>,
-    pub(crate) steps: Vec<StepId>,
-    pub(crate) dispatch_failure: Option<u64>,
-    pub(crate) end: Option<(u64, EndAssessment)>,
+pub struct TurnProgress {
+    pub id: TurnId,
+    pub interval: Option<u64>,
+    pub started: u64,
+    pub inputs: Vec<MessageId>,
+    pub steps: Vec<StepId>,
+    pub dispatch_failure: Option<u64>,
+    pub end: Option<(u64, EndAssessment)>,
 }
 
 #[derive(Debug, PartialEq)]
-pub(crate) enum EndAssessment {
+pub enum EndAssessment {
     Satisfied,
     Premature,
     Indeterminate,
 }
 
 #[derive(Debug, PartialEq)]
-pub(crate) enum Issue {
+pub enum Issue {
     OutsideInterval(TurnId),
     RepeatedTurn(TurnId),
     Overlap(TurnId, TurnId),
@@ -65,7 +65,7 @@ pub(crate) enum Issue {
 
 /// Snapshot at a transition. Current obligations always come from step_tools.
 #[derive(Debug, PartialEq)]
-pub(crate) enum Barrier {
+pub enum Barrier {
     Unfinished,
     NoCalls,
     Outstanding(Vec<usize>),

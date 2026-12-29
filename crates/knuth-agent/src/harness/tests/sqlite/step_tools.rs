@@ -1,7 +1,75 @@
-//! Crash after the first receipt. The second worker stays blocked until process loss.
+//! Compare live and replayed tool evidence, including a crash after the first receipt.
 use super::*;
+use crate::{EffectEvidence, ReceiptStatus, ToolAdmission, inspect_recovery};
 use knuth_core::AgentEvent::*;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+
+#[tokio::test]
+async fn sqlite_create_matches_fresh_replay_at_every_applied_prefix() {
+    let _guard = faux_lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let id = SessionId::new();
+    let engine = Arc::new(EchoArgsEngine::new());
+    let mut cfg = config(path);
+    cfg.policy_engine = engine.clone();
+    let mut log = EventLog::new(Box::new(store(path, id, false).await));
+    let (tx, mut checked) = unbounded_channel();
+    log.checked_prefixes = Some(tx);
+    let actor = AgentActor::with_log(id, cfg, log);
+    let mut session = AgentSession::start(actor, "test".into(), String::new(), OpenMode::Create)
+        .await
+        .unwrap();
+    session.set_system_prompt("P0".into()).await.unwrap();
+    let mut sub = session.subscribe(None).await.unwrap();
+    set_faux_responses(vec![
+        faux_assistant_message(vec![
+            faux_tool_call("a", Map::new()),
+            faux_tool_call("b", Map::new()),
+        ]),
+        faux_assistant_message(vec![faux_text("done")]),
+    ]);
+    let input = session.submit_input("M0".into(), vec![]).await.unwrap();
+    while !matches!(next_durable_event(&mut sub).await, AgentTurnEnded { .. }) {}
+    session.close().await.unwrap();
+    clear_faux_responses();
+
+    let history = store(path, id, true).await.range(0, 100).await.unwrap();
+    let mut results = 0;
+    for e in &history {
+        let (seq, pending, admissible) = checked.try_recv().unwrap();
+        assert_eq!(seq, e.stream_seq);
+        assert_eq!(
+            pending,
+            usize::from(matches!(e.event, MessageAccepted { .. }))
+        );
+        if matches!(e.event, ToolResultReceived { .. }) {
+            results += 1;
+            assert_eq!(admissible, results == 2);
+        }
+        eprintln!(
+            "matched prefix {seq} {} pending={pending} tool_gate={admissible}",
+            e.event.name()
+        );
+    }
+    assert!(checked.is_closed() && checked.is_empty());
+    assert!(matches!(history[0].event, SessionStarted { .. }));
+    assert!(matches!(&history[1].event, SystemPromptSet { prompt } if prompt == "P0"));
+    assert!(matches!(history[2].event, MessageAccepted { message_id, .. } if message_id == input));
+    assert!(
+        matches!(&history[3].event, AgentTurnStarted { trigger_message_ids, .. } if trigger_message_ids == &[input])
+    );
+    assert!(matches!(history.last().unwrap().event, SessionEnded { .. }));
+    assert_eq!(results, 2);
+    assert_eq!(engine.executed.lock().unwrap().len(), 2);
+    let report = inspect_recovery(id, path, path).await.unwrap();
+    assert_eq!(report.tool_admission, ToolAdmission::Allowed);
+    assert!(report.pending_inputs.is_empty());
+    assert!(report.unresolved_turn_starts.is_empty());
+    assert_eq!(report.steps.len(), 2);
+    assert_eq!(report.steps[0].expected, Some(2));
+    assert_eq!(report.steps[1].expected, Some(0));
+}
 
 type Release = oneshot::Sender<()>;
 type Prepare = oneshot::Sender<Result<ToolCallDecision, HookError>>;
@@ -127,6 +195,12 @@ async fn child(path: &Path, same: bool, order: &str) {
         for _ in 0..count {
             let (inv, tx) = prepare.recv().await.unwrap();
             waiting.insert(inv, tx);
+        }
+        if count == 2 {
+            // Both hooks are blocked, so the next input must remain in the inbox.
+            let pending = session.submit_input("M1".into(), vec![]).await.unwrap();
+            assert!(matches!(next_durable_event(&mut sub).await,
+                MessageAccepted { message_id, .. } if message_id == pending));
         }
         // Short-circuit one Before Hook while the other is still blocked.
         if let Some((kind, letter)) = plan.split_once('-') {
@@ -268,6 +342,57 @@ async fn sqlite_crash_between_identical_calls() {
             drop(log);
             // Both public recovery paths must reject before starting the session.
             let missing = 1 - done;
+            let report = inspect_recovery(id, path, path).await.unwrap();
+            let pending = history
+                .iter()
+                .rev()
+                .find_map(|e| match &e.event {
+                    MessageAccepted { message_id, .. } => Some(*message_id),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(report.pending_inputs, [pending]);
+            assert_eq!(report, inspect_recovery(id, path, path).await.unwrap());
+            assert_eq!(report.last_seq, Some(history.last().unwrap().stream_seq));
+            assert_eq!(
+                report.tool_admission,
+                ToolAdmission::MissingResult {
+                    step_id: steps[1],
+                    ordinal: missing,
+                    invocation_id: Some(ids[missing]),
+                }
+            );
+            assert_eq!(report.steps.len(), 2);
+            assert_eq!(report.steps[1].step_id, steps[1]);
+            assert_eq!(report.unresolved_turn_starts, [report.turns[0].started]);
+            assert!(report.tool_diagnostics.is_empty());
+            assert_eq!(report.steps[1].calls.len(), 2);
+            for (j, c) in report.steps[1].calls.iter().enumerate() {
+                assert_eq!(c.ordinal, j);
+                assert_eq!(
+                    c.provider_id,
+                    if mode == "same" || j == 0 { "X" } else { "Y" }
+                );
+                assert_eq!(c.proposal, calls[j].proposal);
+                assert_eq!(c.requested, calls[j].request.as_ref().map(|r| r.0));
+                assert_eq!(c.observed, calls[j].observed);
+                assert_eq!(
+                    c.effect,
+                    if observed.is_empty() {
+                        EffectEvidence::NoExecutionRequest
+                    } else {
+                        EffectEvidence::Unknown
+                    }
+                );
+                if j == done {
+                    let last = report.receipts.last().unwrap();
+                    assert_eq!(c.receipt, ReceiptStatus::Valid { seq: last.seq });
+                    assert_eq!(last.invocation_id, ids[j]);
+                    assert_eq!(last.outcome, calls[j].results[0].outcome);
+                } else {
+                    assert_eq!(c.receipt, ReceiptStatus::Missing);
+                }
+            }
             let expected = format!(
                 "incomplete tool results for step={} ordinal={missing} invocation={}",
                 steps[1], ids[missing]
@@ -287,6 +412,13 @@ async fn sqlite_crash_between_identical_calls() {
             let after = store(path, id, true).await.range(0, 100).await.unwrap();
             assert_eq!(after.len(), history.len());
             assert_eq!(after.last().unwrap().hash, history.last().unwrap().hash);
+            let owing = &report.steps[1].calls[missing];
+            eprintln!(
+                "{mode} {order}: missing={missing} requested={:?} observed={:?} pending={} unchanged",
+                owing.requested,
+                owing.observed,
+                report.pending_inputs.len()
+            );
         }
     }
 }
