@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::sync::Arc;
 
 use ai::Tool;
 use async_trait::async_trait;
@@ -6,6 +7,7 @@ use encoding_rs::{Encoding, GB18030, UTF_8, UTF_16BE, UTF_16LE};
 use knuth_core::ToolOutcome;
 use once_cell::sync::Lazy;
 use tokio::fs;
+use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::{ToolCapabilities, ToolDescription, ToolError};
@@ -107,6 +109,67 @@ impl AgentTool for ReadFileTool {
     }
 }
 
+// The default registry supplies one lock for both mutations. Keep the standalone
+// tool constructors usable without introducing a process-wide lock.
+struct FileMutation {
+    tool: &'static dyn AgentTool,
+    lock: Arc<Mutex<()>>,
+    apply: fn(&ToolInput, &CancellationToken) -> Result<ToolResult, ToolError>,
+}
+
+fn cancelled() -> ToolResult {
+    ToolResult {
+        outcome: ToolOutcome::Cancelled,
+        content: "File modification cancelled".into(),
+    }
+}
+
+#[async_trait]
+impl AgentTool for FileMutation {
+    fn schema(&self) -> &Tool {
+        self.tool.schema()
+    }
+
+    fn description(&self) -> ToolDescription {
+        self.tool.description()
+    }
+
+    async fn execute(
+        &self,
+        input: ToolInput,
+        cancel: CancellationToken,
+    ) -> Result<ToolResult, ToolError> {
+        let apply = self.apply;
+        run_mutation(self.lock.clone(), cancel, move |token| apply(&input, token)).await
+    }
+}
+
+async fn run_mutation(
+    lock: Arc<Mutex<()>>,
+    cancel: CancellationToken,
+    apply: impl FnOnce(&CancellationToken) -> Result<ToolResult, ToolError> + Send + 'static,
+) -> Result<ToolResult, ToolError> {
+    let guard = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Ok(cancelled()),
+        guard = lock.lock_owned() => guard,
+    };
+    // If the caller goes away before the write, cancel just this operation.
+    let cancel = cancel.child_token();
+    let _on_drop = cancel.clone().drop_guard();
+    // Dropping the waiter cannot stop blocking I/O. The worker owns the
+    // guard until the actual read/modify/write finishes.
+    tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        if cancel.is_cancelled() {
+            return Ok(cancelled());
+        }
+        apply(&cancel)
+    })
+    .await
+    .map_err(|error| ToolError::Message(error.to_string()))?
+}
+
 pub struct WriteFileTool {}
 
 #[async_trait]
@@ -128,21 +191,36 @@ impl AgentTool for WriteFileTool {
         input: ToolInput,
         cancel_token: CancellationToken,
     ) -> Result<ToolResult, ToolError> {
-        let path = required_string(&input, "path")?;
-        let content = required_string_allow_empty(&input, "content")?;
+        Self::with_lock(Arc::default())
+            .execute(input, cancel_token)
+            .await
+    }
+}
 
-        tokio::select! {
-            _ = cancel_token.cancelled() => return Ok(ToolResult {
-                outcome: ToolOutcome::Cancelled,
-                content: "File write cancelled".to_string(),
-            }),
-            result = async {
-                if let Some(parent) = Path::new(path).parent().filter(|parent| !parent.as_os_str().is_empty()) {
-                    fs::create_dir_all(parent).await?;
-                }
-                fs::write(path, content).await
-            } => result.map_err(|error| ToolError::Message(error.to_string()))?,
+impl WriteFileTool {
+    pub(super) fn with_lock(lock: Arc<Mutex<()>>) -> impl AgentTool {
+        FileMutation {
+            tool: &Self {},
+            lock,
+            apply: Self::apply,
         }
+    }
+
+    fn apply(input: &ToolInput, cancel: &CancellationToken) -> Result<ToolResult, ToolError> {
+        let path = required_string(input, "path")?;
+        let content = required_string_allow_empty(input, "content")?;
+
+        if let Some(parent) = Path::new(path)
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| ToolError::Message(error.to_string()))?;
+        }
+        if cancel.is_cancelled() {
+            return Ok(cancelled());
+        }
+        std::fs::write(path, content).map_err(|error| ToolError::Message(error.to_string()))?;
         Ok(ToolResult {
             outcome: ToolOutcome::ExecSuccess,
             content: format!("Wrote {path}"),
@@ -171,9 +249,25 @@ impl AgentTool for EditFileTool {
         input: ToolInput,
         cancel_token: CancellationToken,
     ) -> Result<ToolResult, ToolError> {
-        let path = required_string(&input, "path")?;
-        let old_string = required_string(&input, "old_string")?;
-        let new_string = required_string_allow_empty(&input, "new_string")?;
+        Self::with_lock(Arc::default())
+            .execute(input, cancel_token)
+            .await
+    }
+}
+
+impl EditFileTool {
+    pub(super) fn with_lock(lock: Arc<Mutex<()>>) -> impl AgentTool {
+        FileMutation {
+            tool: &Self {},
+            lock,
+            apply: Self::apply,
+        }
+    }
+
+    fn apply(input: &ToolInput, cancel: &CancellationToken) -> Result<ToolResult, ToolError> {
+        let path = required_string(input, "path")?;
+        let old_string = required_string(input, "old_string")?;
+        let new_string = required_string_allow_empty(input, "new_string")?;
         if old_string == new_string {
             return Ok(ToolResult {
                 outcome: ToolOutcome::Error,
@@ -186,13 +280,7 @@ impl AgentTool for EditFileTool {
             })
         })?;
 
-        let raw = tokio::select! {
-            _ = cancel_token.cancelled() => return Ok(ToolResult {
-                outcome: ToolOutcome::Cancelled,
-                content: "File edit cancelled".to_string(),
-            }),
-            result = fs::read(path) => result.map_err(|error| ToolError::Message(error.to_string()))?,
-        };
+        let raw = std::fs::read(path).map_err(|error| ToolError::Message(error.to_string()))?;
         let (text, encoding) = decode_text(&raw)?;
         let count = text.matches(old_string).count();
         if count == 0 {
@@ -216,13 +304,10 @@ impl AgentTool for EditFileTool {
             text.replacen(old_string, new_string, 1)
         };
         let encoded = encode_text(&edited, encoding)?;
-        tokio::select! {
-            _ = cancel_token.cancelled() => return Ok(ToolResult {
-                outcome: ToolOutcome::Cancelled,
-                content: "File edit cancelled".to_string(),
-            }),
-            result = fs::write(path, encoded) => result.map_err(|error| ToolError::Message(error.to_string()))?,
+        if cancel.is_cancelled() {
+            return Ok(cancelled());
         }
+        std::fs::write(path, encoded).map_err(|error| ToolError::Message(error.to_string()))?;
         Ok(ToolResult {
             outcome: ToolOutcome::ExecSuccess,
             content: format!(
@@ -366,6 +451,7 @@ static EDIT_FILE_SCHEMA: Lazy<Tool> = Lazy::new(|| Tool {
 
 #[cfg(test)]
 mod tests {
+    mod mutations;
     use super::*;
     use serde_json::json;
     use uuid::Uuid;

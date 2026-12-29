@@ -184,8 +184,9 @@ impl AgentToolRegistry {
     pub fn load_default(&mut self) -> &mut Self {
         self.register(Arc::new(BashTool {}));
         self.register(Arc::new(ReadFileTool {}));
-        self.register(Arc::new(WriteFileTool {}));
-        self.register(Arc::new(EditFileTool {}));
+        let mutations = Arc::default();
+        self.register(Arc::new(WriteFileTool::with_lock(Arc::clone(&mutations))));
+        self.register(Arc::new(EditFileTool::with_lock(mutations)));
         self.register(Arc::new(PythonTool {}));
         self
     }

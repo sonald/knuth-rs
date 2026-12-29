@@ -719,3 +719,77 @@ data: {"type":"message_stop"}
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn sqlite_same_step_edits_preserve_both_acknowledged_changes() {
+    let _guard = faux_lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let file = path.join("settings.txt");
+    std::fs::write(&file, "timeout=30 retries=2").unwrap();
+    let edit = |old: &str, new: &str| {
+        faux_tool_call(
+            "edit_file",
+            Map::from_iter([
+                ("path".into(), serde_json::json!(file)),
+                ("old_string".into(), old.into()),
+                ("new_string".into(), new.into()),
+            ]),
+        )
+    };
+    set_faux_responses(vec![
+        faux_assistant_message(vec![edit("30", "60"), edit("2", "5")]),
+        faux_assistant_message(vec![faux_text("done")]),
+    ]);
+    let id = SessionId::new();
+    let mut session = AgentSession::open(id, "test".into(), String::new(), config(path), false)
+        .await
+        .unwrap();
+    session.set_system_prompt("local".into()).await.unwrap();
+    let mut sub = session.subscribe(None).await.unwrap();
+    session
+        .submit_input("change both settings".into(), vec![])
+        .await
+        .unwrap();
+    while !matches!(
+        next_durable_event(&mut sub).await,
+        AgentEvent::AgentTurnEnded { .. }
+    ) {}
+    session.close().await.unwrap();
+    clear_faux_responses();
+
+    let events = store(path, id, true).await.range(0, 100).await.unwrap();
+    let mut steps = HashSet::new();
+    let mut proposed = HashSet::new();
+    let mut receipts = HashSet::new();
+    for event in events {
+        match event.event {
+            AgentEvent::ToolCallProposed {
+                step_id,
+                invocation_id,
+                ..
+            } => {
+                steps.insert(step_id);
+                proposed.insert(invocation_id);
+            }
+            AgentEvent::ToolResultReceived {
+                invocation_id,
+                outcome,
+                tool_name,
+                ..
+            } => {
+                assert_eq!(tool_name, "edit_file");
+                assert_eq!(outcome, ToolOutcome::ExecSuccess);
+                assert!(receipts.insert(invocation_id));
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(steps.len(), 1);
+    assert_eq!(proposed.len(), 2);
+    assert_eq!(proposed, receipts);
+    assert_eq!(
+        std::fs::read_to_string(file).unwrap(),
+        "timeout=60 retries=5"
+    );
+}
