@@ -4,9 +4,9 @@
 
 ## 当前事项
 
-- **基线**　F3 `0e4a221` 已验收。
-- **已批准范围**　F4 Bash 实时执行体验。已实现双路有界采集、取消、进程回收、Actor 进度和客户端展示。用 `git log -1 --format=%H --grep="^Show live Bash progress"` 定位完成提交。直查远端 work 历史包含它即已发布，F4 授权结束。
-- **下一步**　F4 后重评长上下文、模型调用失败后的继续和权限交互，尚未授权实施。11B 和 12D-2 暂缓，11B-1 已否决。
+- **基线**　F4 `24bc532` 已推送。
+- **已批准范围**　F4 定向复核及修正排空期间取消遗漏的进程组。用 `git log -1 --format=%H --grep="^Keep Bash process groups"` 定位修正提交。直查远端 work 历史包含它即已发布，F4 授权结束。
+- **下一步**　F5 工具权限交互仍是提案，尚未授权实施。长上下文、模型调用失败后的继续为候选。11B 和 12D-2 暂缓，11B-1 已否决。
 - **后续文件工具候选**　超长单行超过读取上限时获取版本，长行 diff 裁剪时保留实际变化位置。本轮只记录。
 
 只在这里简记当前范围、进度和下一步。用户确认才算已批准，部分实施要注明缺口。已提交只说明有本地提交，已推送需远端证据。历史批准不延伸到新任务，后续功能或语义变化随同一提交更新相关条目，不追加逐轮日志。
@@ -29,7 +29,7 @@
 | P4A TUI 文件写入参数预览 | `8d5a6f5` | `preview` |
 | F2 目录、文件模式与内容搜索 | `9542511` | `exploration` |
 | F3 读取版本、受保护的修改、成功 diff | `d170177`、`0a46535`、`0e4a221` | `versioned_reads`、`tools::fs`、`reliable_edits`、`sqlite_after_write`、`file_diff_only` |
-| F4 Bash 实时执行 | `32147c2`、`8575a55`、见当前事项 | `tools::bash`、`tool_progress`、`bash_progress`、`bash_rows` |
+| F4 Bash 实时执行 | `32147c2`、`8575a55`、`24bc532`，取消修正见当前事项 | `tools::bash`、`tool_progress`、`bash_progress`、`bash_rows` |
 
 ## 证据及限制
 
@@ -47,3 +47,4 @@
 - **F4 基线实测。** `0e4a221` 本地 SSE 驱动真实 PTY。脚本向 stdout、stderr 各写一段无换行文本并等待放行，600 ms 后仍只有 Running，放行后两路输出才出现在退出码 7 的回执中。
 - **F4 工具与进度，已实测。** `32147c2` 双路各约 2 MB、无换行、控制字符、跨块 UTF-8、忽略 TERM 的后代及继承管道。进度测试见 [bash_progress](../crates/knuth-kit/tests/bash_progress.rs) 和 `tool_progress`。同 Step 重复调用 ID 由 InvocationId 区分，Faux 根据真实错误回执补齐 fixture。慢订阅者收到全部三条回执，恢复未重跑。ReadOnly 和 AcceptEdits 无执行、无输出预览。
 - **F4 展示，已实测。** 本地 SSE、真实 CLI 与 SQLite 对照。放行前 PTY 能看到中文 stdout 和 stderr，静默命令显示运行计时，拒绝时无运行行。双路持续输出时 Ctrl+C 到中断提示一次约 0.21 秒，只有一条 Cancelled 回执。重定向 stdout 放行前为空，终端 stderr 有进度。退出码 7 的最终结果在实时和恢复各显示一次，重开只增加会话开关事件。工作区 440 项通过。
+- **F4 定向复核，Linux 实测。** `24bc532` 在外壳已回收、后代仍持管道时取消，返回 Cancelled 后同组后代仍写出标记。修正后 `cancel_during_pipe_drain_after_leader_exit` 通过。仓库外跟踪两种退出时序均见组 TERM、约 200 ms 后组 KILL、回收组长，未写出标记。Faux 双路洪峰一次 2,054 次有效读取，订阅端 40 个快照，退出码 17 和 stderr 末尾原因进入回执。慢订阅恢复后收到新快照和前后两轮回执。后处理期间取消只保留取消提示，已写文件仍在。

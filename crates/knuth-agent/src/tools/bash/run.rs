@@ -1,6 +1,8 @@
 use super::output::Output;
 use crate::{ToolError, ToolResult};
 use knuth_core::ToolOutcome;
+#[cfg(unix)]
+use rustix::process::{Pid, Signal, kill_process_group};
 use std::{io, process::Stdio, time::Duration};
 use tokio::{
     io::AsyncReadExt,
@@ -13,11 +15,38 @@ struct Process(Child);
 
 impl Process {
     #[cfg(unix)]
-    fn signal(&self, signal: nix::sys::signal::Signal) {
-        use nix::{sys::signal::killpg, unistd::Pid};
-        if let Some(id) = self.0.id() {
-            let _ = killpg(Pid::from_raw(id as i32), signal);
+    fn pid(&self) -> Option<Pid> {
+        Pid::from_raw(self.0.id()? as i32)
+    }
+
+    #[cfg(unix)]
+    fn signal(&self, signal: Signal) {
+        if let Some(pid) = self.pid() {
+            let _ = kill_process_group(pid, signal);
         }
+    }
+
+    // A descendant may keep a pipe open. Observe exit without reaping the
+    // leader so cancellation can still safely signal its group during drain.
+    fn exited(&mut self) -> io::Result<bool> {
+        #[cfg(all(
+            unix,
+            not(any(
+                target_os = "openbsd",
+                target_os = "redox",
+                target_os = "cygwin",
+                target_os = "horizon"
+            ))
+        ))]
+        if let Some(pid) = self.pid() {
+            use rustix::process::{WaitId, WaitIdOptions as W, waitid};
+            return match waitid(WaitId::Pid(pid), W::EXITED | W::NOWAIT | W::NOHANG) {
+                Ok(status) => Ok(status.is_some()),
+                Err(rustix::io::Errno::INTR) => Ok(false),
+                Err(e) => Err(e.into()),
+            };
+        }
+        Ok(self.0.try_wait()?.is_some())
     }
 
     async fn stop(&mut self) -> io::Result<()> {
@@ -26,12 +55,11 @@ impl Process {
         }
         #[cfg(unix)]
         {
-            use nix::sys::signal::Signal;
-            self.signal(Signal::SIGTERM);
+            self.signal(Signal::TERM);
             // Keep the leader unreaped until the last group signal. It pins the PGID
             // even if the shell exits while a descendant ignores SIGTERM.
             time::sleep(Duration::from_millis(200)).await;
-            self.signal(Signal::SIGKILL);
+            self.signal(Signal::KILL);
         }
         let _ = self.0.start_kill();
         self.0.wait().await?;
@@ -43,7 +71,7 @@ impl Drop for Process {
     fn drop(&mut self) {
         // Future dropped during execution or during the grace period.
         #[cfg(unix)]
-        self.signal(nix::sys::signal::Signal::SIGKILL);
+        self.signal(Signal::KILL);
         // kill_on_drop also covers the direct child on non-Unix platforms.
     }
 }
@@ -80,7 +108,6 @@ pub(super) async fn run(
     let (mut out, mut err) = (Output::default(), Output::default());
     let (mut a, mut b) = ([0; 8192], [0; 8192]);
     let (mut out_open, mut err_open) = (true, true);
-    let mut status = None;
     // First tick confirms a real spawn even for silent commands. Refresh an
     // idle snapshot slowly so a dropped first update need not hide the tool.
     let mut dirty = true;
@@ -88,20 +115,18 @@ pub(super) async fn run(
     let mut tick = time::interval(Duration::from_millis(100));
     tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     tick.tick().await;
-    let mut drain_until = Instant::now();
-    while status.is_none() || out_open || err_open {
+    let mut drain_until = None;
+    let status = loop {
         if cancel.is_cancelled() {
             process.stop().await.map_err(io_error)?;
             return Ok(cancelled());
         }
         tokio::select! {
             _ = cancel.cancelled() => continue,
-            result = process.0.wait(), if status.is_none() => {
-                status = Some(result.map_err(io_error)?);
-                // A background process can inherit the pipes past the shell's exit.
-                drain_until = Instant::now() + Duration::from_millis(500);
+            result = process.0.wait(), if !out_open && !err_open => break result.map_err(io_error)?,
+            _ = time::sleep_until(drain_until.unwrap_or_else(Instant::now)), if drain_until.is_some() => {
+                break process.0.wait().await.map_err(io_error)?;
             }
-            _ = time::sleep_until(drain_until), if status.is_some() => break,
             count = stdout.read(&mut a), if out_open => {
                 let n = count.map_err(io_error)?;
                 out_open = n != 0;
@@ -115,6 +140,9 @@ pub(super) async fn run(
                 dirty |= err_open;
             }
             _ = tick.tick() => {
+                if (out_open || err_open) && drain_until.is_none() && process.exited().map_err(io_error)? {
+                    drain_until = Some(Instant::now() + Duration::from_millis(500));
+                }
                 if dirty || Instant::now() >= refresh {
                     preview(format!("stdout: {}\nstderr: {}", out.preview(), err.preview()));
                     dirty = false;
@@ -122,8 +150,7 @@ pub(super) async fn run(
                 }
             }
         }
-    }
-    let status = status.unwrap();
+    };
     let incomplete = if out_open || err_open {
         " [output incomplete: pipe still open]"
     } else {
@@ -204,11 +231,30 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn cancel_reaps_leader_and_stops_term_ignoring_descendant() {
-        use nix::{errno::Errno, sys::signal::kill, unistd::Pid};
+        check_cancel("wait").await;
+    }
+
+    #[cfg(all(
+        unix,
+        not(any(
+            target_os = "openbsd",
+            target_os = "redox",
+            target_os = "cygwin",
+            target_os = "horizon"
+        ))
+    ))]
+    #[tokio::test]
+    async fn cancel_during_pipe_drain_after_leader_exit() {
+        check_cancel("exit 0").await;
+    }
+
+    #[cfg(unix)]
+    async fn check_cancel(ending: &str) {
+        use rustix::{io::Errno, process::test_kill_process};
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("should-not-run");
         let command = format!(
-            "(trap '' TERM; printf ready; sleep .8; touch '{}') & echo $$; wait",
+            "echo $$; (trap '' TERM; printf ready; sleep .8; touch '{}') & {ending}",
             marker.display()
         );
         let token = CancellationToken::new();
@@ -219,7 +265,7 @@ mod tests {
                 if text.contains("ready") {
                     let pid: String = text.chars().filter(char::is_ascii_digit).collect();
                     if let Ok(id) = pid.parse::<i32>() {
-                        leader = Some(Pid::from_raw(id));
+                        leader = Pid::from_raw(id);
                         token.cancel();
                     }
                 }
@@ -229,9 +275,9 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(result.outcome, ToolOutcome::Cancelled);
-        assert_eq!(kill(leader.unwrap(), None), Err(Errno::ESRCH));
+        assert_eq!(test_kill_process(leader.unwrap()), Err(Errno::SRCH));
         time::sleep(Duration::from_millis(850)).await;
-        assert!(!marker.exists());
+        assert!(!marker.exists(), "descendant survived {ending}");
     }
 
     #[tokio::test]
