@@ -4,9 +4,9 @@
 
 ## 当前事项
 
-- **基线**　F4 `6f7e600` 已验收。
-- **已批准范围**　F5 工具权限交互。策略 `b277a86`、交互与非交互客户端已实现。用 `git log -1 --format=%H --grep="^Review Bash and Python"` 定位完成提交。直查远端 work 历史包含它即已发布，F5 授权结束。
-- **下一步**　长上下文与模型失败后继续均待评审，未授权新功能。11B 和 12D-2 暂缓，11B-1 已否决。
+- **基线**　F5 `71d6e22` 已完成。
+- **本批范围**　一次补齐低风险日常功能。已实现 grep 选项，后续为本地会话信息、命令与项目路径补全、查找历史会话。权限、执行调度与持久化语义不变。
+- **下一步**　差异化方向另行讨论。F6 长上下文未启动，模型失败后继续仍是候选。11B 和 12D-2 暂缓，11B-1 已否决。
 - **后续文件工具候选**　超长单行超过读取上限时获取版本，长行 diff 裁剪时保留实际变化位置。本轮只记录。
 
 只在这里简记当前范围、进度和下一步。用户确认才算已批准，部分实施要注明缺口。已提交只说明有本地提交，已推送需远端证据。历史批准不延伸到新任务，后续功能或语义变化随同一提交更新相关条目，不追加逐轮日志。
@@ -30,7 +30,7 @@
 | F2 目录、文件模式与内容搜索 | `9542511` | `exploration` |
 | F3 读取版本、受保护的修改、成功 diff | `d170177`、`0a46535`、`0e4a221` | `versioned_reads`、`tools::fs`、`reliable_edits`、`sqlite_after_write`、`file_diff_only` |
 | F4 Bash 实时执行 | `32147c2`、`8575a55`、`24bc532`、`6f7e600` | `tools::bash`、`tool_progress`、`bash_progress`、`bash_rows` |
-| F5 一次性命令授权 | `b277a86`、见当前事项 | `command_approval`、`ask_fails_closed`、`approval_requires`、`ask_python` |
+| F5 一次性命令授权 | `b277a86`、`71d6e22` | `command_approval`、`ask_fails_closed`、`approval_requires`、`ask_python` |
 
 ## 证据及限制
 

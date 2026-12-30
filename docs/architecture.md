@@ -36,7 +36,7 @@ SDK 使用 `PolicyContext::default()` 构造上下文，Actor 填入调用身份
 
 - `list_dir` 按名称列出一层，含隐藏和被忽略的名称，区分 dir、file、symlink、other。递归搜索按名称排序后深度优先，不跟随遇到的链接，拒绝把链接作为直接搜索根。显式路径的父组件仍由系统解析。
 - `glob` 的 pattern 不带 `/` 时匹配任意深度文件名，带 `/` 时匹配相对搜索根的路径，`**` 可跨目录。递归遵循 .ignore 和 .gitignore（含上级，无需 Git 仓库），关闭全局 Git 忽略和 info/exclude，默认跳过隐藏项、target、node_modules。显式指定根可单独探索。
-- `grep` 的 pattern 默认区分大小写、按字面量逐行匹配，`regex=true` 启用 Rust 正则。用 path 指定目录或单文件，glob 进一步限制范围。每个命中行返回首个匹配附近最多 240 字节的片段（另加省略号），把结果的 path、line 直接传给 read_file 的 path、offset。行号从 1 开始，读取范围仍受 32 KiB 限制。
+- `grep` 的 pattern 默认区分大小写、按字面量逐行匹配，`regex=true` 启用 Rust 正则。用 path 指定目录或单文件，glob 进一步限制范围。字面量与正则均支持 `ignore_case`。设 `context=1..3` 额外返回每个命中的 before/after 数组，按原文顺序每行最多 120 字节，分页仍按命中行计数。只需定位文件时用 `files_only=true`，每个路径仅返回一次，按文件分页，不能同时请求前后文。每个命中行返回首个匹配附近最多 240 字节的片段（另加省略号），把结果的 path、line 直接传给 read_file 的 path、offset。行号从 1 开始，读取范围仍受 32 KiB 限制。
 - 模式各限 1,024 字节。每页最多 50 条、4,000 字节（含 JSON，适配默认输出 Hook）。有 next_offset 就以同参数更新 offset 重查，目录变化可能导致重复或漏项。每次最多处理 20,000 个过滤后的子项（单目录排序仍需枚举该层），grep 扫描预算为 32 MiB，跳过超过 1 MiB、含 NUL 或非 UTF-8 的文件。incomplete 提示预算耗尽或跳过内容，缩小目录或 glob 后重查，不能据空页断言无匹配。取消时丢弃部分结果，阻塞任务在遍历项和行间检查，不能打断系统调用或目录排序。
 - 复用 Policy、回执和重放，无索引或持久游标。只有重扫成本实际妨碍日常定位时才重评。
 

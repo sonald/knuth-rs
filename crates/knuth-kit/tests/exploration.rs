@@ -74,11 +74,12 @@ impl ContextHook for Explore {
                 );
                 call(
                     "grep",
-                    json!({"path":root,"pattern":"Invalid session token","glob":"*.rs"}),
+                    json!({"path":root,"pattern":"invalid session token","glob":"*.rs","ignore_case":true,"context":2}),
                 )
             }
             4 => {
                 let hit = &rows()[0];
+                assert_eq!(hit["before"], json!(["// login", ""]));
                 call(
                     "read_file",
                     json!({"path":hit["path"],"offset":hit["line"],"limit":1}),
@@ -93,12 +94,16 @@ impl ContextHook for Explore {
                     .split('(')
                     .next()
                     .unwrap();
-                call("grep", json!({"path":root,"pattern":symbol}))
+                call(
+                    "grep",
+                    json!({"path":root,"pattern":symbol,"files_only":true}),
+                )
             }
             6 => {
                 let hits = rows();
                 let hits = hits.as_array().unwrap();
                 assert_eq!(hits.len(), 2);
+                assert!(hits.iter().all(|row| row.get("line").is_none()));
                 assert_ne!(hits[0]["path"], hits[1]["path"]);
                 faux_text("located")
             }

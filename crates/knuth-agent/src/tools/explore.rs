@@ -1,5 +1,6 @@
 //! Stateless read-only queries. One ordered walk and result format for all three tools.
 use std::{
+    collections::VecDeque,
     fs,
     io::Read,
     path::{Path, PathBuf},
@@ -72,6 +73,11 @@ pub(super) fn register(registry: &mut AgentToolRegistry) {
                 "Directory or file, defaults to current directory.".into();
             properties["glob"] = json!({"type":"string","minLength":1});
             properties["regex"] = json!({"type":"boolean","default":false});
+            properties["ignore_case"] = json!({"type":"boolean","default":false});
+            properties["context"] = json!({"type":"integer","minimum":0,"maximum":3,"default":0,
+                "description":"Nearby lines on each side of each match, as before and after arrays in file order."});
+            properties["files_only"] = json!({"type":"boolean","default":false,
+                "description":"Only paths, once per matching file. Requires context=0."});
         }
         description.push_str(" No symlink traversal. JSON results, up to 50 rows or 4000 bytes. Repeat with offset=next_offset for more. If incomplete, narrow path or pattern.");
         let schema = Tool {
@@ -227,17 +233,46 @@ fn file_pattern(pattern: &str) -> Result<GlobMatcher, ToolError> {
         .map_err(|e| ToolError::ArgumentError(e.to_string()))
 }
 
-fn line_pattern(input: &ToolInput) -> Result<Regex, ToolError> {
-    let pattern = required_string(input, "pattern")?;
-    let pattern = match input.get("regex").map(Value::as_bool) {
-        None | Some(Some(false)) => regex::escape(pattern),
-        Some(Some(true)) => pattern.to_owned(),
-        Some(None) => return Err(ToolError::ArgumentError("regex must be a boolean".into())),
+struct Grep {
+    re: Regex,
+    context: usize,
+    files_only: bool,
+}
+
+fn grep_options(input: &ToolInput) -> Result<Grep, ToolError> {
+    let flag = |key: &str| match input.get(key) {
+        None => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        _ => Err(ToolError::ArgumentError(format!("{key} must be a boolean"))),
     };
-    RegexBuilder::new(&pattern)
+    let context = match input.get("context") {
+        None => 0,
+        Some(v) => v.as_u64().filter(|n| *n <= 3).ok_or_else(|| {
+            ToolError::ArgumentError("context must be an integer from 0 to 3".into())
+        })? as usize,
+    };
+    let files_only = flag("files_only")?;
+    if files_only && context != 0 {
+        return Err(ToolError::ArgumentError(
+            "files_only requires context=0".into(),
+        ));
+    }
+    let pattern = required_string(input, "pattern")?;
+    let pattern = if flag("regex")? {
+        pattern.to_owned()
+    } else {
+        regex::escape(pattern)
+    };
+    let re = RegexBuilder::new(&pattern)
+        .case_insensitive(flag("ignore_case")?)
         .size_limit(1024 * 1024)
         .build()
-        .map_err(|e| ToolError::ArgumentError(e.to_string()))
+        .map_err(|e| ToolError::ArgumentError(e.to_string()))?;
+    Ok(Grep {
+        re,
+        context,
+        files_only,
+    })
 }
 
 fn search(
@@ -283,8 +318,8 @@ fn search(
         }
         _ => None,
     };
-    let lines = (kind == Kind::Grep)
-        .then(|| line_pattern(input))
+    let grep = (kind == Kind::Grep)
+        .then(|| grep_options(input))
         .transpose()?;
     let mut remaining = MAX_SCAN;
     let mut walk = WalkBuilder::new(&root);
@@ -353,8 +388,8 @@ fn search(
         if files.as_ref().is_some_and(|g| !g.is_match(relative)) {
             continue;
         }
-        if let Some(re) = &lines {
-            if !grep_file(path, re, &mut page, &mut remaining, cancel)? {
+        if let Some(query) = &grep {
+            if !grep_file(path, query, &mut page, &mut remaining, cancel)? {
                 break;
             }
         } else if !page.push(json!({"path":path})) {
@@ -370,7 +405,7 @@ fn search(
 
 fn grep_file(
     path: &str,
-    re: &Regex,
+    query: &Grep,
     page: &mut Page,
     remaining: &mut usize,
     cancel: &CancellationToken,
@@ -399,11 +434,18 @@ fn grep_file(
         page.skipped += 1;
         return Ok(true);
     };
-    for (i, line) in text.lines().enumerate() {
+    // Keep borrowed lines, not an index of the entire file. Look ahead
+    // without consuming adjacent matches or changing the pagination unit.
+    let mut before = VecDeque::with_capacity(query.context);
+    let mut lines = text.lines().enumerate();
+    while let Some((i, line)) = lines.next() {
         if cancel.is_cancelled() {
             return Ok(false);
         }
-        if let Some(m) = re.find(line) {
+        if let Some(m) = query.re.find(line) {
+            if query.files_only {
+                return Ok(page.push(json!({"path":path})));
+            }
             let start = line.ceil_char_boundary(m.start().saturating_sub(80));
             let end = line.floor_char_boundary(start + 240);
             let snippet = format!(
@@ -412,12 +454,38 @@ fn grep_file(
                 &line[start..end],
                 if end < line.len() { "…" } else { "" }
             );
-            if !page.push(json!({"path":path,"line":i+1,"snippet":snippet})) {
+            let mut hit = json!({"path":path,"line":i+1,"snippet":snippet});
+            if query.context > 0 {
+                hit["before"] = Value::Array(before.iter().copied().map(context_line).collect());
+                hit["after"] = Value::Array(
+                    lines
+                        .clone()
+                        .take(query.context)
+                        .map(|(_, s)| context_line(s))
+                        .collect(),
+                );
+            }
+            if !page.push(hit) {
                 return Ok(false);
             }
         }
+        if query.context > 0 {
+            if before.len() == query.context {
+                before.pop_front();
+            }
+            before.push_back(line);
+        }
     }
     Ok(true)
+}
+
+fn context_line(line: &str) -> Value {
+    let end = line.floor_char_boundary(120);
+    if end == line.len() {
+        line.into()
+    } else {
+        format!("{}…", &line[..end]).into()
+    }
 }
 
 #[cfg(test)]

@@ -164,7 +164,7 @@ fn exploration_distinguishes_skipped_files_and_exhaustion_from_no_match() {
     assert!(
         !grep_file(
             dir.join("nul").to_str().unwrap(),
-            &Regex::new("foo").unwrap(),
+            &grep_options(json!({"pattern":"foo"}).as_object().unwrap()).unwrap(),
             &mut page,
             &mut 2,
             &CancellationToken::new()
@@ -182,6 +182,10 @@ async fn exploration_rejects_bad_queries_and_honors_cancellation() {
         ("glob", json!({"pattern":"["})),
         ("grep", json!({"pattern":"(","regex":true})),
         ("grep", json!({"pattern":"x","glob":""})),
+        ("grep", json!({"pattern":"x","files_only":true,"context":1})),
+        ("grep", json!({"pattern":"x","context":4})),
+        ("grep", json!({"pattern":"x","context":-1})),
+        ("grep", json!({"pattern":"x","ignore_case":"true"})),
         ("list_dir", json!({"offset":0})),
         ("list_dir", json!({"limit":MAX_RESULTS+1})),
     ] {
@@ -245,4 +249,55 @@ async fn exploration_cancels_an_in_flight_scan_without_partial_success() {
     assert!(futures::poll!(&mut scan).is_pending());
     token.cancel();
     assert_eq!(scan.await.unwrap().outcome, ToolOutcome::Cancelled);
+}
+
+#[test]
+fn grep_context_is_bounded_and_pages_by_match() {
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("登录.rs");
+    fs::write(
+        &path,
+        format!("LOGIN()\r\n{}\r\nlogin()\r\nend", "例".repeat(140)),
+    )
+    .unwrap();
+    let first = run(
+        Kind::Grep,
+        json!({"path":path,"pattern":"login()","ignore_case":true,"context":2,"limit":1}),
+    );
+    let hit = &first["results"][0];
+    assert_eq!(hit["line"], 1);
+    assert_eq!(hit["before"], json!([]));
+    assert_eq!(hit["after"][1], "login()");
+    assert!(hit["after"][0].as_str().unwrap().ends_with('…'));
+    assert_eq!(first["next_offset"], 2);
+    let second = run(
+        Kind::Grep,
+        json!({"path":path,"pattern":"^login","ignore_case":true,"regex":true,"context":2,"offset":2}),
+    );
+    let hit = &second["results"][0];
+    assert_eq!(hit["line"], 3);
+    assert_eq!(hit["before"][0], "LOGIN()");
+    assert_eq!(hit["after"], json!(["end"]));
+    assert!(second["next_offset"].is_null());
+    let ordinary = run(Kind::Grep, json!({"path":path,"pattern":"login()"}));
+    assert_eq!(
+        ordinary["results"],
+        json!([{"path":path,"line":3,"snippet":"login()"}])
+    );
+}
+
+#[test]
+fn grep_files_only_returns_each_path_once_across_pages() {
+    let tmp = tempdir().unwrap();
+    for file in ["a.rs", "b.rs", "other.c"] {
+        fs::write(tmp.path().join(file), "hit\nhit\nhit").unwrap();
+    }
+    let mut args =
+        json!({"path":tmp.path(),"pattern":"hit","glob":"*.rs","files_only":true,"limit":1});
+    for name in ["a.rs", "b.rs"] {
+        let page = run(Kind::Grep, args.clone());
+        assert_eq!(page["results"], json!([{"path":tmp.path().join(name)}]));
+        args["offset"] = page["next_offset"].clone();
+    }
+    assert!(args["offset"].is_null());
 }
