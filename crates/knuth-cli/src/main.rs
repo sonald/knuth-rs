@@ -30,9 +30,10 @@ use knuth_kit::hooks::{OffloadConfig, OutputOffloadHook, RepeatedToolCallWarning
 use config::UserSettings;
 use knuth_core::ids::{MessageId, SessionId};
 use knuth_kit::config::{build_user_guidance, default_config_dir};
-use knuth_kit::policy::DefaultPolicyEngine;
+use knuth_kit::policy::{CommandApproval, DefaultPolicyEngine, PolicyMode};
 use knuth_kit::skill::{SkillSet, SkillTool};
 use output::{OutputStyle, format_tool_finished, format_tool_running};
+use tokio::sync::mpsc::Receiver;
 
 use clap::{Parser, Subcommand};
 use crossterm::style::Stylize;
@@ -198,7 +199,12 @@ impl SessionMode {
 async fn build_session(
     user_settings: &UserSettings,
     mode: SessionMode,
-) -> Result<(AgentSession, AgentSubscription, Option<ResumeTranscript>)> {
+) -> Result<(
+    AgentSession,
+    AgentSubscription,
+    Option<ResumeTranscript>,
+    Option<Receiver<CommandApproval>>,
+)> {
     let workspace = std::env::current_dir().context("failed to determine current directory")?;
 
     let skills = SkillSet::discover(&workspace);
@@ -206,6 +212,16 @@ async fn build_session(
 
     let mut policy_engine =
         DefaultPolicyEngine::with_default_tools(user_settings.base.policy_mode.clone());
+    let interactive = matches!(
+        mode,
+        SessionMode::CreatePersistent
+            | SessionMode::Resume {
+                interactive: true,
+                ..
+            }
+    );
+    let approvals = (interactive && matches!(user_settings.base.policy_mode, PolicyMode::Ask))
+        .then(|| policy_engine.command_approvals());
     if let Some(skill_tool) = SkillTool::new(skills) {
         policy_engine.register(Arc::new(skill_tool));
     }
@@ -255,7 +271,7 @@ async fn build_session(
             )
             .await
             .with_context(|| format!("resuming session {session_id}"))?;
-            return Ok((session, subscription, Some(transcript)));
+            return Ok((session, subscription, Some(transcript), approvals));
         }
         SessionMode::Resume {
             interactive: false, ..
@@ -284,7 +300,7 @@ async fn build_session(
             .await
             .with_context(|| format!("initializing system prompt for session {session_id}"))?;
     }
-    Ok((session, subscription, None))
+    Ok((session, subscription, None, approvals))
 }
 
 struct InFlightTool {
@@ -298,6 +314,7 @@ struct BashSpinner {
 }
 
 struct CliRenderer {
+    ask: bool,
     progress: MultiProgress,
     thinking: Option<ProgressBar>,
     thinking_content: String,
@@ -311,8 +328,9 @@ struct CliRenderer {
 const THINKING_PREVIEW_CHARS: usize = 60;
 
 impl CliRenderer {
-    fn new(style: OutputStyle) -> Self {
+    fn new(style: OutputStyle, ask: bool) -> Self {
         Self {
+            ask,
             progress: MultiProgress::new(),
             thinking: None,
             thinking_content: String::new(),
@@ -387,7 +405,7 @@ impl CliRenderer {
                 arguments,
                 ..
             } => {
-                if tool_name == "bash" {
+                if output::waits_for_receipt(self.ask, tool_name) {
                     return;
                 }
                 let message = format_tool_running(self.style, tool_name, arguments);
@@ -405,7 +423,7 @@ impl CliRenderer {
                 result,
                 ..
             } => {
-                if tool_name == "bash" {
+                if output::waits_for_receipt(self.ask, tool_name) {
                     return;
                 }
                 let arguments = self.tools.remove(tool_call_id).map(|tool| {
@@ -455,7 +473,7 @@ impl CliRenderer {
         }
     }
 
-    /// Only the durable outcome can finalize Bash or file changes.
+    /// Only the durable outcome can finalize a reviewed command or file change.
     fn render_durable(&mut self, event: &AgentEvent) {
         match event {
             AgentEvent::ToolExecutionRequested {
@@ -484,7 +502,7 @@ impl CliRenderer {
                     bar.finish_and_clear();
                 }
                 if let Some(summary) =
-                    knuth_agent::committed_tool_summary(*invocation_id, tool_name, outcome, content)
+                    output::receipt_summary(self.ask, *invocation_id, tool_name, outcome, content)
                 {
                     let block = format!("* {tool_name} [{outcome:?}]\n{summary}\n");
                     self.print(if outcome.is_success() {
@@ -495,7 +513,7 @@ impl CliRenderer {
                 }
             }
             AgentEvent::ErrorOccurred { message, details } => {
-                if output::redundant_tool_error(details) {
+                if output::redundant_tool_error(self.ask, details) {
                     return;
                 }
                 self.progress
@@ -529,12 +547,15 @@ async fn run_turn(
     session: &mut AgentSession,
     subscription: &mut AgentSubscription,
     pipe_input: Option<MessageId>,
-    output_style: OutputStyle,
+    settings: &UserSettings,
 ) -> Result<()> {
     status::report("working");
     let mut outcome = "done";
     let mut cancel_requested = false;
-    let mut renderer = CliRenderer::new(output_style);
+    let mut renderer = CliRenderer::new(
+        settings.output_style,
+        matches!(settings.base.policy_mode, PolicyMode::Ask),
+    );
     let mut pipe_turn = pipe_input.map(pipe::PipeTurn::new);
     loop {
         tokio::select! {
@@ -571,17 +592,11 @@ async fn run_turn(
 }
 
 async fn oneshot(input: String, images: Vec<String>, user_settings: UserSettings) -> Result<()> {
-    let (mut session, mut subscription, _) =
+    let (mut session, mut subscription, _, _) =
         build_session(&user_settings, SessionMode::CreateInMemory).await?;
 
     session.submit_input(input, images).await?;
-    run_turn(
-        &mut session,
-        &mut subscription,
-        None,
-        user_settings.output_style,
-    )
-    .await?;
+    run_turn(&mut session, &mut subscription, None, &user_settings).await?;
 
     session.close().await?;
     Ok(())
@@ -655,7 +670,8 @@ async fn chat_loop(
 ) -> Result<()> {
     let interactive = io::stdin().is_terminal() && io::stdout().is_terminal();
     let mode = SessionMode::for_chat(resume, interactive);
-    let (mut session, mut subscription, transcript) = build_session(&user_settings, mode).await?;
+    let (mut session, mut subscription, transcript, approvals) =
+        build_session(&user_settings, mode).await?;
 
     if interactive {
         // OSC 7577 advertises an initialized session; it never selects its storage.
@@ -669,6 +685,7 @@ async fn chat_loop(
             &user_settings,
             transcript,
             report.is_some(),
+            approvals,
         )
         .await?;
         if report.is_some() {
@@ -682,13 +699,7 @@ async fn chat_loop(
                 continue;
             }
             let id = session.submit_input(line, vec![]).await?;
-            run_turn(
-                &mut session,
-                &mut subscription,
-                Some(id),
-                user_settings.output_style,
-            )
-            .await?;
+            run_turn(&mut session, &mut subscription, Some(id), &user_settings).await?;
         }
     }
 
@@ -865,7 +876,7 @@ mod tests {
 
     #[test]
     fn renderer_tracks_thinking_and_tool_lifetimes() {
-        let mut renderer = CliRenderer::new(OutputStyle::Default);
+        let mut renderer = CliRenderer::new(OutputStyle::Default, false);
         let step_id = StepId::new();
 
         renderer.render_live(&LiveEvent::AssistantMessageThinkingStarted {

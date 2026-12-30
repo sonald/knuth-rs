@@ -31,6 +31,10 @@ use unicode_width::UnicodeWidthChar;
 use crate::config::UserSettings;
 use crate::output::{OutputStyle, format_tool_finished, format_tool_running};
 use crate::status;
+use knuth_kit::policy::CommandApproval;
+use tokio::sync::mpsc::Receiver;
+mod approval;
+use approval::{Choice, Review};
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const MAX_INPUT_ROWS: usize = 10;
@@ -926,6 +930,8 @@ enum Action {
 }
 
 struct App {
+    ask: bool,
+    review: Option<(CommandApproval, Review)>,
     style: OutputStyle,
     model: String,
     composer: Composer,
@@ -940,7 +946,55 @@ struct App {
 }
 
 impl App {
+    // Approval requests travel independently of the event stream. Wait for
+    // the matching turn before displaying or accepting an answer.
+    fn reviewing(&self) -> bool {
+        self.review.as_ref().is_some_and(|(req, _)| {
+            self.turn
+                .as_ref()
+                .is_some_and(|turn| turn.id == req.key().turn_id && !turn.cancel_requested)
+        })
+    }
+
+    fn review_key(&mut self, key: KeyEvent) -> Action {
+        let Some((_, prompt)) = &mut self.review else {
+            return Action::None;
+        };
+        match prompt.key(key) {
+            Choice::Wait => Action::None,
+            Choice::Interrupt => Action::Cancel,
+            Choice::Answer(allow) => {
+                let (req, _) = self.review.take().unwrap();
+                let id = req.key().invocation_id;
+                let name = req.call().name.clone();
+                if req.respond(allow) && allow {
+                    self.screen.push(
+                        &format!("Allowed once · {name} {}\n", id.short()),
+                        Color::DarkGrey,
+                    );
+                    if let Some(turn) = &mut self.turn {
+                        for row in &mut turn.tools {
+                            if let ToolRow::Bash {
+                                id: row_id,
+                                started,
+                                ..
+                            } = row
+                                && *row_id == id
+                            {
+                                *started = Instant::now();
+                            }
+                        }
+                    }
+                }
+                Action::None
+            }
+        }
+    }
+
     fn on_key(&mut self, key: KeyEvent) -> Action {
+        if self.reviewing() {
+            return self.review_key(key);
+        }
         if key.kind == KeyEventKind::Release {
             return Action::None;
         }
@@ -1143,7 +1197,8 @@ impl App {
                         turn.tools
                             .retain(|t| !matches!(t,ToolRow::Bash{id,..} if id==invocation_id));
                     }
-                    if let Some(summary) = knuth_agent::committed_tool_summary(
+                    if let Some(summary) = crate::output::receipt_summary(
+                        self.ask,
                         *invocation_id,
                         tool_name,
                         outcome,
@@ -1153,7 +1208,7 @@ impl App {
                     }
                 }
                 AgentEvent::ErrorOccurred { message, details } => {
-                    if crate::output::redundant_tool_error(details) {
+                    if crate::output::redundant_tool_error(self.ask, details) {
                         return;
                     }
                     if let Some(details) = details
@@ -1214,7 +1269,7 @@ impl App {
                 arguments,
                 ..
             } => {
-                if tool_name == "bash" {
+                if crate::output::waits_for_receipt(self.ask, tool_name) {
                     return;
                 }
                 if let Some(turn) = &mut self.turn {
@@ -1231,7 +1286,7 @@ impl App {
                 result,
                 ..
             } => {
-                if tool_name == "bash" {
+                if crate::output::waits_for_receipt(self.ask, tool_name) {
                     return;
                 }
                 let arguments = self.turn.as_mut().and_then(|turn| {
@@ -1429,7 +1484,14 @@ impl App {
 
     fn draw(&mut self) -> io::Result<()> {
         let (w, h) = terminal::size()?;
-        let (region, cursor) = self.region(w as usize, h as usize);
+        if self.review.as_ref().is_some_and(|(req, _)| !req.pending()) {
+            self.review = None;
+        }
+        let (region, cursor) = if self.reviewing() {
+            self.review.as_mut().unwrap().1.draw(w as usize, h as usize)
+        } else {
+            self.region(w as usize, h as usize)
+        };
         self.screen.draw(w as usize, &region, cursor)
     }
 }
@@ -1440,9 +1502,12 @@ pub async fn run(
     settings: &UserSettings,
     transcript: Option<ResumeTranscript>,
     osc_resume_reported: bool,
+    mut approvals: Option<Receiver<CommandApproval>>,
 ) -> Result<()> {
     let history_file = crate::config::default_history_file().ok();
     let mut app = App {
+        ask: approvals.is_some(),
+        review: None,
         style: settings.output_style,
         model: settings.base.model.id.clone(),
         composer: Composer {
@@ -1461,6 +1526,12 @@ pub async fn run(
         .unwrap_or_default();
     app.screen
         .push(&format!("knuth · {} · {cwd}\n", app.model), Color::DarkGrey);
+    if app.ask {
+        app.screen.push(
+            "Ask mode · file edits allowed · Bash and Python require approval\n",
+            Color::DarkGrey,
+        );
+    }
 
     if let Some(history) = transcript {
         app.render_transcript(history);
@@ -1470,6 +1541,7 @@ pub async fn run(
     status::report("idle");
     let mut outcome = "idle";
     let mut events = EventStream::new();
+    let mut request_number = 0;
     let mut tick = tokio::time::interval(Duration::from_millis(80));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -1492,6 +1564,7 @@ pub async fn run(
                     match event {
                         None => anyhow::bail!("terminal input stream closed"),
                         Some(Err(err)) => return Err(err.into()),
+                        Some(Ok(Event::Paste(_))) if app.reviewing() => Action::None,
                         Some(Ok(Event::Key(key))) => app.on_key(key),
                         Some(Ok(Event::Paste(text))) => {
                             app.composer.insert_step(&sanitize_input(&text));
@@ -1502,6 +1575,17 @@ pub async fn run(
                         Some(Ok(_)) => Action::None,
                     }
                 },
+                request = async { approvals.as_mut().unwrap().recv().await },
+                    if approvals.is_some() && app.review.is_none() => {
+                    if let Some(request) = request {
+                        request_number += 1;
+                        let prompt = Review::new(&request, request_number);
+                        app.review = Some((request, prompt));
+                    } else {
+                        approvals = None;
+                    }
+                    Action::None
+                }
                 event = subscription.next() => {
                     let Some(event) = event else {
                         anyhow::bail!("event stream closed unexpectedly");
@@ -1575,6 +1659,8 @@ mod tests {
 
     fn queued_app(ids: &[MessageId]) -> App {
         App {
+            ask: false,
+            review: None,
             style: OutputStyle::default(),
             model: "test".into(),
             composer: Composer::default(),
@@ -1717,6 +1803,51 @@ mod tests {
         app.on_agent_event(&progress(a, "more"));
         let live = rows(&app);
         assert!(!live.contains("first") && !live.contains("more"));
+    }
+
+    #[test]
+    fn ask_python_denial_appears_once_only_after_commit() {
+        let mut app = queued_app(&[]);
+        app.ask = true;
+        app.on_agent_event(&durable(AgentEvent::AgentTurnStarted {
+            turn_id: TurnId::new(),
+            trigger_message_ids: vec![],
+            content: serde_json::from_value(serde_json::json!("go")).unwrap(),
+        }));
+        let step_id = StepId::new();
+        let name = "python_exec";
+        app.on_live(&LiveEvent::ToolExecutionStarted {
+            step_id,
+            tool_call_id: "same".into(),
+            tool_name: name.into(),
+            arguments: Map::new(),
+        });
+        assert!(app.turn.as_ref().unwrap().tools.is_empty());
+        app.on_agent_event(&durable(AgentEvent::ErrorOccurred {
+            message: "denied".into(),
+            details: Some(serde_json::json!({"phase":"after_tool_use","tool_name":name})),
+        }));
+        assert!(app.screen.committed.is_empty());
+        app.on_agent_event(&durable(AgentEvent::ToolResultReceived {
+            invocation_id: ToolInvocationId::new(),
+            tool_call_id: "same".into(),
+            tool_name: name.into(),
+            outcome: knuth_core::ToolOutcome::PolicyDenied,
+            content: "denied".into(),
+        }));
+        app.on_live(&LiveEvent::ToolExecutionEnded {
+            step_id,
+            tool_call_id: "same".into(),
+            tool_name: name.into(),
+            result: "denied".into(),
+        });
+        assert_eq!(app.screen.committed.len(), 2);
+        assert!(
+            app.screen.committed[0]
+                .0
+                .contains("python_exec [PolicyDenied]")
+        );
+        assert!(app.screen.committed[1].0.ends_with("denied"));
     }
 
     #[test]
