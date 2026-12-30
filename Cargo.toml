@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/ai",
     "crates/knuth-cli",
+    "crates/knuth-acp",
     "crates/knuth-core",
     "crates/knuth-agent",
     "crates/knuth-kit",

@@ -1,0 +1,114 @@
+use super::{internal, invalid, not_found, s};
+use agent_client_protocol::Result;
+use knuth_core::{SqliteEventStore, ids::SessionId};
+use std::{
+    cmp::Reverse,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
+use uuid::Uuid;
+
+pub fn id(value: &s::SessionId) -> Result<SessionId> {
+    // Only canonical IDs can become local directory names.
+    Uuid::parse_str(&value.0)
+        .ok()
+        .filter(|id| id.to_string() == value.0.as_ref())
+        .map(SessionId::from)
+        .ok_or_else(|| not_found(value))
+}
+
+pub fn workspace(path: &s::AbsolutePath) -> Result<PathBuf> {
+    if !path.0.is_absolute() {
+        return Err(invalid("cwd must be an absolute path"));
+    }
+    // A list filter may refer to a directory that no longer exists.
+    Ok(path.0.canonicalize().unwrap_or_else(|_| path.0.clone()))
+}
+
+pub fn title(text: &str) -> Option<String> {
+    let label = text
+        .split_whitespace()
+        .flat_map(|word| word.chars().chain([' ']))
+        .filter(|c| !c.is_control())
+        .take(80)
+        .collect::<String>();
+    let label = label.trim_end();
+    (!label.is_empty()).then(|| label.to_owned())
+}
+
+// Use the same plain text as the SQLite first-input preview, including
+// presentation of links and embedded resources.
+pub fn input_title(content: &ai::UserContent) -> Option<String> {
+    match content {
+        ai::UserContent::Text(t) => title(t),
+        ai::UserContent::Blocks(blocks) => title(
+            &blocks
+                .iter()
+                .filter_map(|block| match block {
+                    ai::UserContentBlock::Text(t) => Some(t.text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join(" "),
+        ),
+    }
+}
+
+pub async fn list(root: &Path, request: s::ListSessionsRequest) -> Result<s::ListSessionsResponse> {
+    const PAGE: usize = 50;
+    let cwd = request.cwd.as_ref().map(workspace).transpose()?;
+    let mut rows = vec![];
+    let error = |_| internal("Cannot read Knuth session directory");
+    let mut dirs = match tokio::fs::read_dir(root).await {
+        Ok(dirs) => Some(dirs),
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(e) => return Err(error(e)),
+    };
+    if let Some(ref mut dirs) = dirs {
+        while let Some(entry) = dirs.next_entry().await.map_err(error)? {
+            if !entry.file_type().await.map_err(error)?.is_dir() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(s::SessionId::new) else {
+                continue;
+            };
+            let Ok(uuid) = id(&name) else { continue };
+            let Ok(Some(summary)) = SqliteEventStore::discover(uuid, &entry.path()).await else {
+                continue;
+            };
+            if !summary.workspace.is_absolute()
+                || cwd.as_ref().is_some_and(|p| *p != summary.workspace)
+            {
+                continue;
+            }
+            let title = summary
+                .first_input
+                .ok()
+                .flatten()
+                .as_deref()
+                .and_then(title);
+            let info = s::SessionInfo::new(name, summary.workspace)
+                .title(title)
+                .updated_at(summary.last_activity.to_rfc3339());
+            rows.push((Reverse(summary.last_activity), uuid.as_uuid(), info));
+        }
+    }
+    rows.sort_unstable_by_key(|(time, id, _)| (*time, *id));
+    let offset = match request.cursor {
+        None => 0,
+        Some(cursor) => rows
+            .iter()
+            .position(|(_, _, info)| info.session_id.0 == cursor.0)
+            .map(|pos| pos + 1)
+            .ok_or_else(|| invalid("Unknown session list cursor"))?,
+    };
+    let more = rows.len() > offset + PAGE;
+    let sessions: Vec<_> = rows
+        .into_iter()
+        .skip(offset)
+        .take(PAGE)
+        .map(|(_, _, s)| s)
+        .collect();
+    let cursor = more.then(|| s::SessionListCursor::new(sessions[PAGE - 1].session_id.0.clone()));
+    Ok(s::ListSessionsResponse::new(sessions).next_cursor(cursor))
+}

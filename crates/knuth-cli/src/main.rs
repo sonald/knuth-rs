@@ -65,6 +65,9 @@ struct Args {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Serve Agent Client Protocol V2 over stdio (Preview).
+    Acp,
+
     /// Start interactive chat, read piped input or send a single prompt.
     Chat {
         /// Continue a saved conversation in its original working directory.
@@ -94,19 +97,30 @@ enum Commands {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    dotenv().ok();
+    let args = Args::parse();
+    let acp = matches!(args.commands, Commands::Acp);
+    // An editor can start us in an arbitrary project. Do not let a project
+    // .env choose the policy or the endpoint for this connection.
+    if !acp {
+        dotenv().ok();
+    }
 
     tracing_subscriber::fmt()
+        .with_writer(io::stderr)
         .with_env_filter(EnvFilter::from_default_env())
-        .with_ansi(true)
-        .with_ansi_sanitization(false)
+        .with_ansi(!acp)
+        .with_ansi_sanitization(acp)
         .init();
 
-    let args = Args::parse();
     let model = args.model;
     let config = args.config;
 
     match args.commands {
+        Commands::Acp => {
+            let settings =
+                knuth_kit::config::Settings::load(model.as_deref(), config.as_deref()).await;
+            knuth_acp::serve(settings, build_system_prompt).await?;
+        }
         Commands::Chat {
             input,
             images,
@@ -153,7 +167,7 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-fn build_environment() -> String {
+fn build_environment(workspace: &std::path::Path) -> String {
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "<unknown>".into());
     let user = std::env::var("USER")
         .or_else(|_| std::env::var("USERNAME"))
@@ -161,10 +175,7 @@ fn build_environment() -> String {
 
     let os = os_info::get();
     let current_date = chrono::Utc::now().format("%Y-%m-%d").to_string();
-    let current_dir = std::env::current_dir()
-        .unwrap_or_else(|_| "<unknown>".into())
-        .display()
-        .to_string();
+    let current_dir = workspace.display();
 
     format!(
         "\n## Environment
@@ -178,11 +189,10 @@ fn build_environment() -> String {
     )
 }
 
-fn build_system_prompt() -> String {
+fn build_system_prompt(workspace: &std::path::Path) -> String {
     let mut system_prompt = String::new();
     system_prompt.push_str(include_str!("../data/system.md"));
-    system_prompt.push_str(&build_environment());
-    debug!("system prompt:\n{}", system_prompt);
+    system_prompt.push_str(&build_environment(workspace));
 
     if let Some(user_guidance) = build_user_guidance() {
         system_prompt.push_str(&user_guidance);
@@ -254,7 +264,7 @@ async fn build_session(
 
     let config = user_settings
         .base
-        .agent_config(workspace, session_dir, policy_engine);
+        .agent_config(workspace.clone(), session_dir, policy_engine);
     let mut session = match mode {
         SessionMode::Resume {
             interactive: true, ..
@@ -292,7 +302,7 @@ async fn build_session(
     let subscription = session.subscribe(None).await?;
     if !matches!(mode, SessionMode::Resume { .. }) {
         session
-            .set_system_prompt(build_system_prompt())
+            .set_system_prompt(build_system_prompt(&workspace))
             .await
             .with_context(|| format!("initializing system prompt for session {session_id}"))?;
     }

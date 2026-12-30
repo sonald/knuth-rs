@@ -1,0 +1,38 @@
+# Knuth 的 Agent Client Protocol V2 接口
+
+`knuth-cli acp` 是 [ACP V2 Preview](https://agentclientprotocol.com/protocol/v2/overview) 的 Agent 端。使用官方 Rust SDK 5.10.0，协议号为 2。预览规范仍会变化，构建时请保留 `Cargo.lock`。
+
+## 连接
+
+1. 按[安装说明](../README.md#开始使用)设置模型及凭据。编辑器从启动环境继承 `KNUTH_MODEL`、`KNUTH_API_KEY`、`KNUTH_POLICY_MODE` 等变量。也可使用用户配置或 `knuth-cli -c /绝对路径/knuth.yaml acp`。此模式忽略项目的 `.env`。
+2. 让客户端通过管道启动 `knuth-cli`，传入参数 `["acp"]`。标准输入和输出使用每行一条的 JSON-RPC 2.0，诊断写入标准错误。没有有效模型配置时仍可握手和列出会话。
+3. 握手后用项目绝对路径创建会话。例如，以下是客户端依次发送的三行请求，最后一行要替换为第二步返回的 ID。
+
+```jsonl
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":2,"info":{"name":"editor","version":"1"}}}
+{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/absolute/project"}}
+{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"<id>","idempotencyKey":"task-1","prompt":[{"type":"text","text":"找出测试入口"}]}}
+```
+
+`messageId` 确认输入已插入。请持续接收该会话的 `session/update`，从活动状态等到 `idle` 并检查 `stopReason`。启动时的空闲快照不代表新任务完成。分片按 ID 追加，同 ID 的完整消息替换已有内容。工具按 `toolCallId` 合并。
+
+## 会话、重试和中断
+
+- 一个进程可同时打开多个项目。相对路径、技能发现和命令目录跟随各自的 `cwd`。客户端可发送文本、资源链接和内嵌资源，图片取决于模型能力。链接按引用传给模型，适配器不自动取回 URI。
+- 同会话忙时按接收顺序等待，插入前不回成功。重试请复用同一会话的 `idempotencyKey`，新的提交使用新键。已提交的输入跨重启返回原 ID。等待中的重复请求共享结果，向其中任一请求发 `$/cancel_request` 可撤回未插入的整组。
+- `session/cancel` 是通知。它清空未插入的请求并中断当前工作，等待中的权限请求同步撤回。`session/close` 还释放会话所有权。断开输入管道会取消全部活动会话。取消无法撤销已经发生的副作用。
+- `session/list` 可按 `cwd` 过滤并用 `nextCursor` 翻页。`session/resume` 需要原目录，默认只同步当前状态。传 `"replayFrom":{"type":"start"}` 时先收到历史和一次 `replay_complete`，再收到当前快照及响应。重放不会重新调用模型或执行工具。
+- 会话保存在同一用户配置目录的 `knuth/sessions` 中，包含输入、附件和工具记录。只连接可信客户端，它可以跨项目列出并恢复历史。关闭后可在原目录用同版本 `knuth-cli chat --resume <ID>` 继续。含终端待处理输入、缺少工具回执或已被占用的会话会拒绝恢复。旧版 Knuth 无法校验写入 ACP 输入后的新记录。
+
+## 权限和兼容范围
+
+| 启动策略 | 编辑器中的行为 |
+|---|---|
+| `read-only` | 拒绝写入、命令和网络能力 |
+| `auto`、`ask` | 写文件、编辑、Bash、Python 逐次发送 `session/request_permission` |
+| `accept-edits` | 允许直接修改文件，拒绝命令和网络能力 |
+| `bypass-permissions` | 显式跳过逐次确认 |
+
+批准只适用于当前工具调用。拒绝、未知选项、旧选项和错误响应都不会授权。工作目录不构成操作系统沙箱。用量快照的 `used` 来自最近完整模型回复的 token 计数，`size` 来自模型窗口，未知时清空。
+
+以握手声明为准。当前未声明音频、MCP 服务、客户端登录、终端委托、子会话、分叉、删除或实验性的增量历史游标。运行 `cargo test --locked -p knuth-cli --test acp_v2` 可用本地模型和真实 stdio 子进程验证，无需服务商凭据。

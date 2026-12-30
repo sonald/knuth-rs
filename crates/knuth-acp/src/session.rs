@@ -1,0 +1,567 @@
+use super::{
+    Connection, Server,
+    content::Input,
+    discovery, internal, invalid, not_found,
+    projection::{self, Projection},
+    s,
+};
+use agent_client_protocol::{Error, Result, v2::Responder};
+use futures::{FutureExt, StreamExt, future::BoxFuture, stream::FuturesUnordered};
+use knuth_agent::AgentSession;
+use knuth_core::{AgentEvent, AgentSubscription, SessionEvent, ids::TurnId};
+use knuth_kit::{
+    policy::{DefaultPolicyEngine, ToolApproval},
+    skill::SkillSet,
+};
+use s::{SessionUpdate as Update, StateUpdate as State};
+use std::{collections::VecDeque, path::PathBuf, sync::Arc};
+use tokio::sync::mpsc;
+
+type PromptReply = Responder<s::PromptResponse>;
+type CloseReply = Responder<s::CloseSessionResponse>;
+
+pub(super) enum Setup {
+    New(s::NewSessionRequest, Responder<s::NewSessionResponse>),
+    Resume(s::ResumeSessionRequest, Responder<s::ResumeSessionResponse>),
+}
+
+impl Setup {
+    fn validate(&self) -> Result<PathBuf> {
+        let (cwd, mcp, system, options) = match self {
+            Self::New(r, _) => (&r.cwd, &r.mcp_servers, &r.system_prompt, &r.config_options),
+            Self::Resume(r, _) => {
+                if !matches!(r.replay_from, None | Some(s::ReplayFrom::Start(_))) {
+                    return Err(invalid("Only replayFrom.type=start is supported"));
+                }
+                (&r.cwd, &r.mcp_servers, &r.system_prompt, &r.config_options)
+            }
+        };
+        if !mcp.is_empty() {
+            return Err(invalid("MCP transports are not supported"));
+        }
+        if system.is_some() {
+            return Err(invalid("System prompt overrides are not supported"));
+        }
+        if !options.is_empty() {
+            return Err(invalid("No initial configuration options are advertised"));
+        }
+        let path = discovery::workspace(cwd)?;
+        if !path.is_dir() {
+            return Err(invalid("cwd must be an existing directory"));
+        }
+        Ok(path)
+    }
+
+    fn reject(self, error: Error) -> Result<()> {
+        match self {
+            Self::New(_, reply) => reply.respond_with_error(error),
+            Self::Resume(_, reply) => reply.respond_with_error(error),
+        }
+    }
+}
+
+pub(super) enum Command {
+    Resume(Setup),
+    Prompt(s::PromptRequest, PromptReply),
+    Cancel,
+    Close(CloseReply),
+}
+
+impl Command {
+    pub fn inactive(self, id: &s::SessionId) -> Result<()> {
+        match self {
+            Self::Resume(setup) => setup.reject(not_found(id)),
+            Self::Prompt(_, reply) => reply.respond_with_error(not_found(id)),
+            Self::Close(reply) => reply.respond(s::CloseSessionResponse::new()),
+            Self::Cancel => Ok(()),
+        }
+    }
+}
+
+// A single submission may have multiple outstanding JSON-RPC requests.
+struct Held {
+    input: Input,
+    replies: Vec<PromptReply>,
+}
+
+impl Held {
+    fn answer(self, result: Result<s::PromptResponse>) {
+        for reply in self.replies {
+            let _ = reply.respond_with_result(result.clone());
+        }
+    }
+
+    fn cancelled(&self) -> bool {
+        self.replies
+            .iter()
+            .any(|reply| reply.cancellation().is_cancelled())
+    }
+}
+
+fn withdrawn(queue: &VecDeque<Held>) -> impl Future<Output = usize> + use<> {
+    let mut cancellations = FuturesUnordered::new();
+    for (i, held) in queue.iter().enumerate() {
+        for reply in &held.replies {
+            let token = reply.cancellation();
+            cancellations.push(async move {
+                token.cancelled().await;
+                i
+            });
+        }
+    }
+    async move {
+        cancellations
+            .next()
+            .await
+            .expect("held prompt has responders")
+    }
+}
+
+struct Session {
+    id: s::SessionId,
+    cx: Connection,
+    cwd: PathBuf,
+    images: bool,
+    context_window: u32,
+    agent: AgentSession,
+    events: AgentSubscription,
+    approvals: mpsc::Receiver<ToolApproval>,
+    permissions: FuturesUnordered<BoxFuture<'static, (ToolApproval, bool)>>,
+    projection: Projection,
+    held: VecDeque<Held>,
+    turn: Option<TurnId>,
+    blocked: bool,
+    cancelling: bool,
+    closing: bool,
+    closes: Vec<CloseReply>,
+}
+
+pub(super) async fn drive(
+    server: Arc<Server>,
+    cx: Connection,
+    id: &s::SessionId,
+    mut setup: Setup,
+    mut inbox: mpsc::UnboundedReceiver<Command>,
+) {
+    let mut session = match Session::open(&server, cx, id, &mut setup).await {
+        Ok(session) => session,
+        Err(error) => {
+            inbox.close();
+            let _ = setup.reject(error);
+            while let Some(command) = inbox.recv().await {
+                let _ = command.inactive(id);
+            }
+            return;
+        }
+    };
+    if session.ready(setup).is_err() {
+        session.closing = true;
+    }
+    session.run(&server, &mut inbox).await;
+    // Release the SQLite owner lock before a client can reopen this ID.
+    let result = session.agent.close().await;
+    inbox.close();
+    for reply in session.closes {
+        let _ = reply.respond_with_result(match &result {
+            Ok(()) => Ok(s::CloseSessionResponse::new()),
+            Err(_) => Err(internal("Failed to close session")),
+        });
+    }
+    while let Some(command) = inbox.recv().await {
+        let _ = command.inactive(id);
+    }
+}
+
+impl Session {
+    async fn open(
+        server: &Server,
+        cx: Connection,
+        id: &s::SessionId,
+        setup: &mut Setup,
+    ) -> Result<Self> {
+        let uuid = discovery::id(id)?;
+        let cwd = setup.validate()?;
+        let dir = server.root.join(uuid.to_string());
+        if matches!(setup, Setup::Resume(..)) {
+            let summary = knuth_core::SqliteEventStore::discover(uuid, &dir)
+                .await
+                .map_err(|_| internal("Cannot read saved session"))?
+                .ok_or_else(|| not_found(id))?;
+            if summary.workspace != cwd {
+                return Err(invalid("Session belongs to another workspace"));
+            }
+        }
+        let settings = server.settings.as_ref().ok_or_else(|| {
+            internal("Configure KNUTH_MODEL and provider credentials before opening a session")
+        })?;
+        let mut policy = DefaultPolicyEngine::with_skills(
+            settings.policy_mode.clone(),
+            SkillSet::discover(&cwd),
+        );
+        let approvals = policy.tool_approvals();
+        let config = settings.agent_config(cwd.clone(), dir.clone(), policy);
+        let mut projection = Projection::default();
+        let (agent, events) = match setup {
+            Setup::New(..) => {
+                tokio::fs::create_dir_all(&dir)
+                    .await
+                    .map_err(|_| internal("Cannot create session directory"))?;
+                let mut agent =
+                    AgentSession::open(uuid, String::new(), String::new(), config, false)
+                        .await
+                        .map_err(|_| internal("Cannot create session"))?;
+                agent
+                    .set_system_prompt((server.system_prompt)(&cwd))
+                    .await
+                    .map_err(|_| internal("Cannot initialize session"))?;
+                let events = agent
+                    .subscribe(None)
+                    .await
+                    .map_err(|_| internal("Cannot follow session"))?;
+                (agent, events)
+            }
+            Setup::Resume(..) => {
+                let opened = AgentSession::resume_for_insertion(uuid, config, |event| {
+                    projection.observe(event, &cwd);
+                }).await.map_err(|err| {
+                    tracing::warn!(%err, "Knuth session recovery failed");
+                    internal("Cannot safely resume session. Check for another owner, queued work or missing tool receipts.")
+                })?;
+                projection.finish_recovery();
+                opened
+            }
+        };
+        Ok(Self {
+            id: id.clone(),
+            cx,
+            cwd,
+            images: server.images(),
+            context_window: settings.model.context_window,
+            agent,
+            events,
+            approvals,
+            permissions: FuturesUnordered::new(),
+            projection,
+            held: VecDeque::new(),
+            turn: None,
+            blocked: false,
+            cancelling: false,
+            closing: false,
+            closes: vec![],
+        })
+    }
+
+    fn emit(&self, update: Update) -> Result<()> {
+        self.cx
+            .send_notification(s::UpdateSessionNotification::new(self.id.clone(), update))
+    }
+
+    fn state(&self) -> State {
+        if self.turn.is_none() {
+            State::Idle(
+                s::IdleStateUpdate::new()
+                    .stop_reason(self.projection.reason.clone())
+                    .background(vec![]),
+            )
+        } else if self.blocked {
+            State::RequiresAction(s::RequiresActionStateUpdate::new().background(vec![]))
+        } else {
+            State::Running(s::RunningStateUpdate::new().background(vec![]))
+        }
+    }
+
+    fn snapshot(&self) -> Result<()> {
+        self.emit(self.projection.info())?;
+        self.emit(self.projection.context(self.context_window))?;
+        self.emit(Update::StateUpdate(self.state()))
+    }
+
+    fn ready(&self, setup: Setup) -> Result<()> {
+        match setup {
+            Setup::New(_, reply) => {
+                reply.respond(s::NewSessionResponse::new(self.id.clone()))?;
+                self.emit(Update::StateUpdate(self.state()))
+            }
+            Setup::Resume(request, reply) => {
+                // No await in this section. The same worker processes live
+                // updates after the snapshot and the response, in order.
+                if request.replay_from.is_some() {
+                    for update in self.projection.replay() {
+                        self.emit(update)?;
+                    }
+                    self.emit(Update::ReplayComplete(s::ReplayComplete::new()))?;
+                }
+                self.snapshot()?;
+                reply.respond(s::ResumeSessionResponse::new())
+            }
+        }
+    }
+
+    fn prompt(&mut self, request: s::PromptRequest, reply: PromptReply) -> Result<()> {
+        // Look up receipts before model-dependent validation. A retry of an
+        // image input stays valid if we reopened with a text-only model.
+        if let Some(key) = request.idempotency_key.as_ref().map(|k| k.as_str()) {
+            if let Some(id) = self.projection.inserted.get(key) {
+                return reply.respond(s::PromptResponse::new(id.clone()));
+            }
+            if let Some(held) = self
+                .held
+                .iter_mut()
+                .find(|held| held.input.submission.idempotency_key.as_deref() == Some(key))
+            {
+                held.replies.push(reply);
+                return Ok(());
+            }
+        }
+        let input = match Input::parse(request, self.images) {
+            Ok(input) => input,
+            Err(e) => return reply.respond_with_error(e),
+        };
+        self.held.push_back(Held {
+            input,
+            replies: vec![reply],
+        });
+        Ok(())
+    }
+
+    async fn dispatch(&mut self) {
+        while self.turn.is_none()
+            && !self.closing
+            && let Some(held) = self.held.pop_front()
+        {
+            if held.cancelled() {
+                held.answer(Err(Error::request_cancelled()));
+                continue;
+            }
+            let Held { input, replies } = held;
+            let inserted = self
+                .agent
+                .insert_input(input.content, input.submission)
+                .await;
+            let result = match inserted {
+                Ok((id, turn)) => {
+                    self.turn = Some(turn);
+                    Ok(s::PromptResponse::new(id.to_string()))
+                }
+                Err(_) => Err(internal("Cannot insert message")),
+            };
+            for reply in replies {
+                let _ = reply.respond_with_result(result.clone());
+            }
+            // The event was published before the insertion acknowledgement.
+            // Apply it before admitting another request, including a retry.
+            if self.turn.is_some() {
+                self.next_insertion().await;
+            }
+        }
+    }
+
+    async fn next_insertion(&mut self) {
+        while !self.closing {
+            let Some(event) = self.events.next().await else {
+                self.reconnect().await;
+                continue;
+            };
+            let start = matches!(
+                event.as_durable().map(|e| &e.event),
+                Some(AgentEvent::AgentTurnStarted { .. })
+            );
+            self.event(event);
+            if start {
+                return;
+            }
+        }
+    }
+
+    async fn reconnect(&mut self) {
+        match self.agent.subscribe(Some(self.projection.next_seq)).await {
+            Ok(events) => self.events = events,
+            Err(_) => self.broken(),
+        }
+    }
+
+    fn broken(&mut self) {
+        self.closing = true;
+        self.permissions.clear();
+        if self.turn.take().is_some() {
+            self.projection.reason = Some(projection::failure());
+            let _ = self.snapshot();
+        }
+    }
+
+    async fn cancel(&mut self) {
+        for held in self.held.drain(..) {
+            held.answer(Err(Error::request_cancelled()));
+        }
+        if let Some(turn) = self.turn
+            && !self.cancelling
+        {
+            self.cancelling = self
+                .agent
+                .interrupt(turn, Vec::new())
+                .await
+                .unwrap_or(false);
+        }
+        // Dropping the SDK response futures sends $/cancel_request. Interrupt
+        // first so a dropped approval cannot race ahead of the cancel token.
+        self.permissions.clear();
+    }
+
+    async fn command(&mut self, command: Command) -> Result<()> {
+        if self.closing && !matches!(command, Command::Close(_)) {
+            return command.inactive(&self.id);
+        }
+        match command {
+            Command::Prompt(request, reply) => self.prompt(request, reply)?,
+            Command::Cancel => self.cancel().await,
+            Command::Close(reply) => {
+                self.closes.push(reply);
+                self.closing = true;
+                self.cancel().await;
+            }
+            Command::Resume(setup) => match setup.validate() {
+                Err(e) => setup.reject(e)?,
+                Ok(path) if path != self.cwd => {
+                    setup.reject(invalid("Session belongs to another workspace"))?
+                }
+                Ok(_) => self.ready(setup)?,
+            },
+        }
+        Ok(())
+    }
+
+    fn event(&mut self, event: SessionEvent) {
+        let stored = match event {
+            SessionEvent::Live(live) => {
+                if let Some(update) = self.projection.live(live) {
+                    let _ = self.emit(update);
+                }
+                return;
+            }
+            SessionEvent::Durable(stored) => stored,
+        };
+        for update in self.projection.observe(&stored, &self.cwd) {
+            let _ = self.emit(update);
+        }
+        match stored.event {
+            AgentEvent::AgentTurnStarted { .. } => {
+                let _ = self.emit(Update::StateUpdate(self.state()));
+                let _ = self.emit(self.projection.info());
+            }
+            AgentEvent::AgentTurnEnded { turn_id } if self.turn == Some(turn_id) => {
+                self.turn = None;
+                if self.cancelling {
+                    self.projection.reason = Some(s::StopReason::Cancelled);
+                }
+                self.cancelling = false;
+                self.blocked = false;
+                self.permissions.clear();
+                let _ = self.snapshot();
+            }
+            AgentEvent::ToolResultReceived { .. } => self.update_blocked(),
+            _ => {}
+        }
+    }
+
+    fn update_blocked(&mut self) {
+        let blocked =
+            !self.permissions.is_empty() && self.permissions.len() == self.projection.outstanding;
+        if !self.cancelling && blocked != self.blocked {
+            self.blocked = blocked;
+            let _ = self.emit(Update::StateUpdate(self.state()));
+        }
+    }
+
+    async fn ask(&mut self, approval: ToolApproval) {
+        if !approval.pending() || self.cancelling || self.closing {
+            return;
+        }
+        let id = approval.key().invocation_id;
+        // Policy runs only after the effective invocation was committed.
+        // Its channel may win the select race against the event channel.
+        // Never display the original proposal for a rewritten invocation.
+        let call = loop {
+            if self.closing || !approval.pending() || self.turn != Some(approval.key().turn_id) {
+                return;
+            }
+            if let Some(call) = self.projection.requested(id) {
+                break call.clone();
+            }
+            match self.events.next().await {
+                Some(event) => self.event(event),
+                None => self.reconnect().await,
+            }
+        };
+        let grant = format!("allow-{id}");
+        let options = vec![
+            s::PermissionOption::new(
+                grant.clone(),
+                "Allow once",
+                s::PermissionOptionKind::AllowOnce,
+            ),
+            s::PermissionOption::new(
+                format!("deny-{id}"),
+                "Reject",
+                s::PermissionOptionKind::RejectOnce,
+            ),
+        ];
+        let request = s::RequestPermissionRequest::new(
+            self.id.clone(),
+            format!(
+                "Allow {} in {}?",
+                approval.call().name,
+                approval.cwd().display().to_string().escape_debug()
+            ),
+            options,
+        )
+        .description(serde_json::to_string_pretty(&approval.call().arguments).ok())
+        .subject(s::RequestPermissionSubject::from(call));
+        let response = self.cx.send_request(request);
+        self.permissions.push(async move {
+            let allow = matches!(response.block_task().await,
+                Ok(answer) if matches!(&answer.outcome, s::RequestPermissionOutcome::Selected(option) if option.option_id.0.as_ref() == grant));
+            (approval, allow)
+        }.boxed());
+        self.update_blocked();
+    }
+
+    async fn run(&mut self, server: &Server, inbox: &mut mpsc::UnboundedReceiver<Command>) {
+        while !self.closing || self.turn.is_some() {
+            tokio::select! {
+                biased;
+                _ = server.shutdown.cancelled(), if !self.closing => {
+                    self.closing = true;
+                    self.cancel().await;
+                }
+                Some(command) = inbox.recv() => {
+                    if self.command(command).await.is_err() {
+                        self.closing = true;
+                        self.cancel().await;
+                    }
+                }
+                i = withdrawn(&self.held), if !self.held.is_empty() => {
+                    self.held.remove(i).unwrap().answer(Err(Error::request_cancelled()));
+                }
+                event = self.events.next() => match event {
+                    Some(event) => self.event(event),
+                    None => self.reconnect().await,
+                },
+                Some(approval) = self.approvals.recv() => self.ask(approval).await,
+                Some((approval, allow)) = self.permissions.next() => {
+                    self.update_blocked();
+                    if allow && approval.pending() {
+                        let update = self.projection.status(approval.key().invocation_id, s::ToolCallStatus::InProgress);
+                        let _ = self.emit(update);
+                    }
+                    approval.respond(allow);
+                }
+            }
+            if self.turn.is_none() && !self.held.is_empty() && inbox.is_empty() {
+                self.dispatch().await;
+            }
+        }
+        for held in self.held.drain(..) {
+            held.answer(Err(Error::request_cancelled()));
+        }
+    }
+}

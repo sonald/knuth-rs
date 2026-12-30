@@ -1,0 +1,25 @@
+[package]
+name = "knuth-acp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+# Protocol V2 is still in Preview. Keep the SDK and its schema in lockstep.
+agent-client-protocol = { version = "=5.10.0", features = ["stdio", "unstable_protocol_v2"] }
+ai = { path = "../ai" }
+knuth-core = { path = "../knuth-core" }
+knuth-agent = { path = "../knuth-agent" }
+knuth-kit = { path = "../knuth-kit" }
+anyhow = { workspace = true }
+futures = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true, features = ["rt"] }
+tracing = { workspace = true }
+uuid = { workspace = true }
+base64 = "0.22"
+
+[lints]
+workspace = true

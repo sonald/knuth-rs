@@ -32,6 +32,8 @@
 
 交互终端和编辑器共用 `Settings::agent_config` 及 `DefaultPolicyEngine::with_skills` 装配模型、Hook 和工具。SQLite 的 `discover` 只读接口可跨目录查找已提交系统提示的会话，含空会话。终端 `sessions` 仍只列本目录有实际工作的记录。
 
+[ACP V2](acp.md) 用官方 SDK 处理 stdio 和握手。[适配层](../crates/knuth-acp/src/session.rs) 每个活跃会话只有一个按序处理请求、投影和审批的任务。请求待插入时仅驻留连接，重试键与原始内容在同一条 Turn 开始事件中提交。主动恢复和重启复用同一投影，分片是预览，已提交的完整消息与工具回执覆盖预览。只有全部前台工作等待批准才报告 `requires_action`。
+
 ## 工具与恢复边界
 
 在 Anthropic SSE 和 Responses 路径上，派发前先校验批次完整性。缺失参数不能补成空对象，残缺或无效批次不得派发。根据已提交的 `ModelStepEnded` 的结束原因和内容确定工具义务，`ToolCallProposed` 绑定 InvocationId。Hook 可拦截或修改参数，Policy 对实际调用作决定。请求在策略检查之前，观察到返回也可能是拒绝。
