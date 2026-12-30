@@ -18,6 +18,8 @@
 
 `resume_for_insertion` 在原有校验重放中构造客户端投影，失败须丢弃投影。拒绝含旧 Pending 的会话，避免重开后意外执行。慢订阅断开后可用 `subscribe(Some(next_seq))` 先补齐已提交前缀再接实时流，起点含自身。历史不占实时通道，Live 增量不重放。
 
+会话 Actor 在处理模型结束消息时检查本 Step 的取消令牌。先接受的中断使随后到达的回答及工具调用失效，提交取消且不产生新的工具义务。停止读取时也通知模型提供方终止本次请求，不取消下一步可复用的父令牌。已提交的工具仍按原流程收回执。
+
 [TUI](../crates/knuth-cli/src/tui.rs) 的 queued 负责回显和中断关联，忙时仍交 Actor 接收。中断限定观察到的 Turn 和输入快照。恢复展示原文、已提交回答、未确认结束及失败或取消标记。旧 Pending 实际消费时才回显。[管道](../crates/knuth-cli/src/pipe.rs) 按本次 MessageId 找消费它的 Turn，按 Step 过滤 Live，只等对应结束。输出归属不改变调度或授权。
 
 [交互本地命令](../crates/knuth-cli/src/tui/local.rs)使用同一份列表渲染筛选菜单和帮助，支持方向键和 Tab 补全。/status 显示当前配置和会话 ID，/tools 与 /skills 列出本次打开时注册的工具与技能摘要，仍受策略约束。/usage 对已提交的 ModelStepEnded 累计模型报告的 token，打开时从重放快照接续，未报告或全零的步骤只计步数。计数不能推算剩余上下文或账单。命令沿用本地输入历史，不进模型和会话事件。

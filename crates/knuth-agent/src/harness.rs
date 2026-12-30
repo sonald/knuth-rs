@@ -811,33 +811,28 @@ impl AgentActor {
         ctx: &mut ActorContext<AgentActorMessage>,
     ) -> Result<(), AgentSessionError> {
         debug!("Model step ended, reason: {:?}", reason);
-        let is_current = matches! {
-            self.turn,
-           TurnState::Streaming { step_id: current_step_id, generation: current_generation, ..}
-                if current_step_id == step_id && current_generation == generation
-        };
-
-        if !is_current {
-            debug!("StepFinished for stale step {step_id}");
-            return Ok(());
-        }
-
-        let turn_id = match std::mem::replace(&mut self.turn, TurnState::Idle) {
-            TurnState::Streaming { turn_id, .. } => turn_id,
-            other => {
-                // A step we no longer track (e.g. raced with shutdown): record
-                // the event but leave the state machine alone.
-                self.turn = other;
-                debug!("step {step_id} ended outside Streaming state");
-                self.log
-                    .commit(AgentEvent::ModelStepEnded {
-                        step_id,
-                        reason,
-                        assistant_message,
-                    })
-                    .await?;
+        let (turn_id, cancelled) = match &self.turn {
+            TurnState::Streaming {
+                turn_id,
+                step_id: current,
+                generation: active,
+                step,
+            } if *current == step_id && *active == generation => {
+                (*turn_id, step.cancellation_requested())
+            }
+            _ => {
+                debug!("StepFinished for stale step {step_id}");
                 return Ok(());
             }
+        };
+        self.turn = TurnState::Idle;
+        // The step can have finished before the actor processed a cancellation
+        // that was ahead of StepFinished in its mailbox. Never commit those
+        // tool calls as obligations or dispatch them after accepting the stop.
+        let (reason, assistant_message) = if cancelled {
+            (ModelStepEndReason::Cancelled, None)
+        } else {
+            (reason, assistant_message)
         };
 
         self.log
@@ -2959,6 +2954,65 @@ mod tests {
         assert!(completed);
         assert_eq!(withdrawn, [second, later]);
         session.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn interrupt_before_queued_step_completion_never_starts_its_tools() {
+        let _guard = faux_lock().await;
+        clear_faux_responses();
+        set_faux_responses(vec![faux_assistant_message(vec![faux_tool_call(
+            "bash",
+            Map::new(),
+        )])]);
+        let mut actor = AgentActor::new(SessionId::new(), test_config(passthrough_engine()));
+        let (tx, mut mailbox) = tokio::sync::mpsc::channel(16);
+        let mut ctx = crate::actor::test_context_with_mailbox(&tx);
+        let mut events = actor.log.subscribe(16);
+        actor
+            .accept_input("please run".into(), vec![], UserMessageIntent::Normal)
+            .await
+            .unwrap();
+        actor.try_dispatch_next_input(&mut ctx).await.unwrap();
+        let turn_id = actor.turn.id().unwrap();
+        // The model finished and sent a tool batch. The actor admits the
+        // interrupt just before processing that queued completion.
+        loop {
+            let message = timeout(Duration::from_secs(3), mailbox.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let finished = matches!(message, AgentActorMessage::StepFinished { .. });
+            if finished {
+                assert!(matches!(&message, AgentActorMessage::StepFinished {
+                    assistant_message: Some(m), ..
+                } if matches!(m.content.first(), Some(ContentBlock::ToolCall(_)))));
+                assert!(actor.interrupt(turn_id, vec![]).await.unwrap());
+            }
+            assert!(actor.handle(message, &mut ctx).await.is_continue());
+            if finished {
+                break;
+            }
+        }
+        assert!(
+            matches!(actor.turn, TurnState::Idle),
+            "cancelled step started a tool batch"
+        );
+        loop {
+            if let AgentEvent::ModelStepEnded {
+                reason,
+                assistant_message,
+                ..
+            } = next_durable_event(&mut events).await
+            {
+                assert_eq!(reason, ModelStepEndReason::Cancelled);
+                assert!(assistant_message.is_none());
+                break;
+            }
+        }
+        assert!(matches!(
+            next_durable_event(&mut events).await,
+            AgentEvent::AgentTurnEnded { turn_id: id } if id == turn_id
+        ));
     }
 
     #[tokio::test]

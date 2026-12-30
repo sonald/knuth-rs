@@ -61,9 +61,22 @@ impl Actor for AgentStepActor {
         let shutdown = ctx.shutdown.clone();
         let context = self.context.clone();
         let model = self.model.clone();
-        let options = self.options.clone();
+        let mut options = self.options.clone();
+        // Providers can still be waiting for HTTP headers or the next SSE
+        // frame after the consumer stops reading. Abort just this request,
+        // keeping an optional parent token valid for subsequent steps.
+        let abort = options
+            .abort
+            .as_ref()
+            .map(|t| t.child_token())
+            .unwrap_or_default();
+        options.abort = Some(abort.clone());
 
         tokio::spawn(async move {
+            let _cancel_request = abort.drop_guard();
+            if shutdown.is_cancelled() {
+                return;
+            }
             let mut stream = stream(&model, &context, Some(&options));
             // Flush a burst even if the provider pauses after the last fragment.
             let flush = sleep(Duration::ZERO);
@@ -345,11 +358,13 @@ impl AgentStepRunner {
     }
 
     pub async fn cancel(&self) {
-        let _ = self
-            .step_runtime
-            .handle()
-            .send(AgentStepActorMessage::Cancel)
-            .await;
+        // Do not await capacity in the step actor while it may be waiting
+        // for capacity in the session actor.
+        self.step_runtime.stop_token().cancel();
+    }
+
+    pub(crate) fn cancellation_requested(&self) -> bool {
+        self.step_runtime.stop_token().is_cancelled()
     }
 }
 

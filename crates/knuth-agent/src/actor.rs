@@ -20,6 +20,11 @@ impl<M> ActorContext<M> {
 #[cfg(test)]
 pub(crate) fn test_actor_context<M>() -> ActorContext<M> {
     let (tx, _rx) = mpsc::channel(1);
+    test_context_with_mailbox(&tx)
+}
+
+#[cfg(test)]
+pub(crate) fn test_context_with_mailbox<M>(tx: &mpsc::Sender<M>) -> ActorContext<M> {
     ActorContext {
         self_tx: tx.downgrade(),
         shutdown: CancellationToken::new(),
@@ -86,6 +91,10 @@ pub struct ActorRuntime<M> {
 }
 
 impl<M> ActorRuntime<M> {
+    pub(crate) fn stop_token(&self) -> &CancellationToken {
+        &self.shutdown
+    }
+
     pub async fn shutdown(self) {
         self.shutdown.cancel();
         let _ = self.task.await;

@@ -9,6 +9,7 @@
 - **已完成**　按会话工作目录执行内置工具并确认审批目录，见 `concurrent_workspaces`、`command_approval`。
 - **已完成**　直接插入与提交同一事件，恢复投影和慢订阅补齐，见 `direct_insertion`、`subscribe_from`。
 - **已完成**　编辑器可发现已初始化会话、复用会话装配并开启写入审批，见 `discovery_reads_live`、`editor_approvals`。
+- **已完成**　Actor 接受中断后丢弃迟到的模型结果，取消单次模型请求，见 `interrupt_before_queued_step_completion`。
 - **下一步**　完成 ACP V2 适配和实际 stdio 验收。F6、11B 和 12D-2 不在本批范围。
 - **后续文件工具候选**　超长单行超过读取上限时获取版本，长行 diff 裁剪时保留实际变化位置。本轮只记录。
 
