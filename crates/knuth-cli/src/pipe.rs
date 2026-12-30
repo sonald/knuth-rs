@@ -110,6 +110,7 @@ mod tests {
 
     fn start(turn_id: TurnId, trigger_message_ids: Vec<MessageId>) -> SessionEvent {
         event(AgentEvent::AgentTurnStarted {
+            submission: None,
             turn_id,
             trigger_message_ids,
             content: serde_json::from_value(json!("merged")).unwrap(),

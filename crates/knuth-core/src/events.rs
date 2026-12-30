@@ -40,6 +40,16 @@ pub enum UserMessageIntent {
     Followup,
 }
 
+/// Original client representation for an input inserted directly at a turn
+/// boundary. Only the effective UserContent goes to the model. A client can
+/// reconstruct its retry index from the same commit as the message.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClientSubmission {
+    pub source: String,
+    pub idempotency_key: Option<String>,
+    pub original: serde_json::Value,
+}
+
 /// The durable session history.
 ///
 /// Every variant is appended to the event store, joins the hash chain, and is
@@ -65,8 +75,11 @@ pub enum AgentEvent {
         turn_id: TurnId,
         /// Accepted inputs consumed by this turn, in queue order.
         trigger_message_ids: Vec<MessageId>,
-        /// The single user message produced by the input policy.
+        /// The single user message produced by the input policy or direct insertion.
         content: UserContent,
+        /// Absence must serialize exactly as before for existing event hashes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        submission: Option<ClientSubmission>,
     },
 
     AgentTurnEnded {

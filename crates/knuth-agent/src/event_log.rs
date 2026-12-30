@@ -56,6 +56,14 @@ impl EventLog {
         self.install_recovered(state)
     }
 
+    pub(crate) async fn recover_observing(
+        &mut self,
+        mut observe: impl FnMut(&StoredEvent),
+    ) -> Result<(), EventStoreError> {
+        let state = self.replay_with(|event, _| observe(event)).await?;
+        self.install_recovered(state)
+    }
+
     pub(crate) async fn recover_with_transcript(
         &mut self,
     ) -> Result<ResumeTranscript, EventStoreError> {
@@ -143,6 +151,38 @@ impl EventLog {
             return;
         }
         self.notify_subscriptions(SessionEvent::Live(event));
+    }
+
+    /// The actor cannot commit between reading the tail and installing the
+    /// subscriber. Only durable events can be recovered after a slow consumer
+    /// loses its live receiver. Never feed them into the live event budget.
+    pub(crate) async fn subscribe_from(
+        &mut self,
+        buffer: usize,
+        from_seq: Option<u64>,
+    ) -> Result<AgentSubscription, EventStoreError> {
+        let Some(mut next) = from_seq else {
+            return Ok(self.subscribe(buffer));
+        };
+        let mut history = VecDeque::new();
+        loop {
+            let page = self.store.range(next, 128).await?;
+            if page.is_empty() {
+                break;
+            }
+            for event in page {
+                if event.stream_seq != next {
+                    return Err(EventStoreError::RangeFailed(format!(
+                        "Expected event {next}"
+                    )));
+                }
+                next = next.checked_add(1).ok_or_else(|| {
+                    EventStoreError::RangeFailed("event sequence overflow".into())
+                })?;
+                history.push_back(event);
+            }
+        }
+        Ok(self.subscribe(buffer).with_history(history))
     }
 
     pub fn subscribe(&mut self, buffer: usize) -> AgentSubscription {

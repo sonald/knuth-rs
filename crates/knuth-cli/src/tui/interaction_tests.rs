@@ -10,6 +10,7 @@ fn app() -> App {
 
 fn start(a: &mut App) {
     a.on_agent_event(&tests::durable(AgentEvent::AgentTurnStarted {
+        submission: None,
         turn_id: TurnId::new(),
         trigger_message_ids: vec![],
         content: serde_json::from_value(serde_json::json!("go")).unwrap(),

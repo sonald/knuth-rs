@@ -9,6 +9,7 @@ use knuth_core::{
 
 fn turn(turn_id: TurnId, input: MessageId) -> AgentEvent {
     AgentTurnStarted {
+        submission: None,
         turn_id,
         trigger_message_ids: vec![input],
         content: UserContent::Text("M0".into()),

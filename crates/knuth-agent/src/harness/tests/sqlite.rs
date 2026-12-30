@@ -212,6 +212,7 @@ async fn sqlite_replay_restores_only_pending_inputs_and_one_effective_message() 
     actor
         .log
         .commit(AgentEvent::AgentTurnStarted {
+            submission: None,
             turn_id,
             trigger_message_ids: vec![ids[0], ids[2]],
             content: UserContent::Text("merged".into()),
@@ -893,4 +894,160 @@ async fn sqlite_after_write_cancellation_or_failed_hook_never_commits_a_success_
         session.close().await.unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "external");
     }
+}
+
+fn submission() -> ClientSubmission {
+    ClientSubmission {
+        source: "test".into(),
+        idempotency_key: Some("PrivateKey".into()),
+        original: serde_json::json!([{"type":"text","text":"first"}]),
+    }
+}
+
+#[tokio::test]
+async fn direct_insertion_is_one_commit_visible_on_reopen_and_in_chat() {
+    let _guard = faux_lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let id = SessionId::new();
+    let mut session = AgentSession::open(id, String::new(), String::new(), config(path), false)
+        .await
+        .unwrap();
+    session.set_system_prompt("system".into()).await.unwrap();
+    let mut sub = session.subscribe(None).await.unwrap();
+    set_faux_responses(vec![faux_assistant_message(vec![faux_text("done")])]);
+    let (message, turn) = session
+        .insert_input(UserContent::Text("first".into()), submission())
+        .await
+        .unwrap();
+    let start = next_session_event(&mut sub).await;
+    let stored = start.as_durable().unwrap();
+    assert_eq!(stored.stream_seq, 2);
+    assert!(matches!(&stored.event, AgentEvent::AgentTurnStarted {
+        turn_id, trigger_message_ids, submission: Some(data), ..
+    } if *turn_id == turn && trigger_message_ids == &[message] && data.original == submission().original));
+    while !matches!(
+        next_durable_event(&mut sub).await,
+        AgentEvent::AgentTurnEnded { .. }
+    ) {}
+    session.close().await.unwrap();
+
+    let summary = SqliteEventStore::read_summary(id, path, path, true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(summary.first_input.unwrap().as_deref(), Some("first"));
+    let mut keys = Vec::new();
+    let (session, _) = AgentSession::resume_for_insertion(id, config(path), |stored| {
+        if let AgentEvent::AgentTurnStarted {
+            trigger_message_ids,
+            submission: Some(data),
+            ..
+        } = &stored.event
+        {
+            keys.push((trigger_message_ids[0], data.idempotency_key.clone()));
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(keys, [(message, Some("PrivateKey".into()))]);
+    session.close().await.unwrap();
+    let (session, _, transcript) =
+        AgentSession::resume_with_transcript(id, String::new(), String::new(), config(path))
+            .await
+            .unwrap();
+    assert!(transcript.pending.is_empty());
+    assert!(
+        matches!(&transcript.entries[0], crate::TranscriptEntry::TurnInputs { originals, .. } if originals == &["first"])
+    );
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn direct_insertion_never_releases_old_queued_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let id = SessionId::new();
+    let mut actor = AgentSession::sqlite_actor(id, config(path), false)
+        .await
+        .unwrap();
+    actor.initialize(OpenMode::Create).await.unwrap();
+    actor
+        .log
+        .commit(AgentEvent::SystemPromptSet {
+            prompt: "ready".into(),
+        })
+        .await
+        .unwrap();
+    actor
+        .accept_input("old".into(), vec![], UserMessageIntent::Normal)
+        .await
+        .unwrap();
+    drop(actor);
+    assert!(
+        AgentSession::resume_for_insertion(id, config(path), |_| {})
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        store(path, id, true)
+            .await
+            .range(0, 10)
+            .await
+            .unwrap()
+            .len(),
+        3
+    );
+}
+
+#[tokio::test]
+async fn direct_insertion_append_failure_leaves_no_pending_or_accepted_message() {
+    let log = failing_event_log(|event| matches!(event, AgentEvent::AgentTurnStarted { .. }));
+    let mut actor = AgentActor::with_log(SessionId::new(), test_config(passthrough_engine()), log);
+    let (reply, result) = oneshot::channel();
+    actor
+        .handle_command(
+            AgentCommand::InsertInput {
+                content: UserContent::Text("failed".into()),
+                submission: submission(),
+                reply,
+            },
+            &mut crate::actor::test_actor_context(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        result.await.unwrap(),
+        Err(AgentSessionError::StoreError(_))
+    ));
+    assert!(actor.log.pending_inputs().is_empty());
+    assert!(actor.log.messages().is_empty());
+    assert!(matches!(actor.turn, TurnState::Idle));
+}
+
+#[tokio::test]
+async fn subscribe_from_recovers_a_gap_larger_than_the_live_channel() {
+    let mut session = mk_session().await;
+    let mut slow = session.subscribe(None).await.unwrap();
+    for i in 1..=315 {
+        session.set_system_prompt(i.to_string()).await.unwrap();
+    }
+    let mut last = 0;
+    while let Some(event) = slow.next().await {
+        let stored = event.as_durable().unwrap();
+        assert_eq!(stored.stream_seq, last + 1);
+        last += 1;
+    }
+    assert!(last < 315);
+    let mut sub = session.subscribe(Some(last + 1)).await.unwrap();
+    session.set_system_prompt("316".into()).await.unwrap();
+    for i in last + 1..=316 {
+        let event = next_session_event(&mut sub).await;
+        let stored = event.as_durable().unwrap();
+        assert_eq!(stored.stream_seq, i);
+        assert!(
+            matches!(&stored.event, AgentEvent::SystemPromptSet {prompt} if prompt==&i.to_string())
+        );
+    }
+    session.close().await.unwrap();
 }

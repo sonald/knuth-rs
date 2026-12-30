@@ -64,6 +64,16 @@ impl ResumeTranscript {
     pub(super) fn observe(&mut self, stored: &StoredEvent, pending: &VecDeque<PendingInput>) {
         match &stored.event {
             AgentEvent::AgentTurnStarted {
+                submission: Some(_),
+                content,
+                ..
+            } => {
+                self.entries.push(TranscriptEntry::TurnInputs {
+                    start_seq: stored.stream_seq,
+                    originals: vec![input_text(content)],
+                });
+            }
+            AgentEvent::AgentTurnStarted {
                 trigger_message_ids,
                 ..
             } => {
@@ -239,6 +249,7 @@ mod tests {
             intent: UserMessageIntent::Normal,
         };
         let start = |ids| AgentEvent::AgentTurnStarted {
+            submission: None,
             turn_id: TurnId::new(),
             trigger_message_ids: ids,
             content: UserContent::Text("merged".into()),
@@ -251,6 +262,7 @@ mod tests {
             },
             accept(a, "<system-reminder>mine</system-reminder>"),
             AgentEvent::AgentTurnStarted {
+                submission: None,
                 turn_id: first,
                 trigger_message_ids: vec![a],
                 content: UserContent::Text("effective".into()),

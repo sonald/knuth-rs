@@ -152,9 +152,10 @@ impl SqliteEventStore {
 }
 
 fn first_input(conn: &Connection) -> DbResult<Option<String>> {
-    // Turn content can be merged or rewritten. UserMessageCommitted also carries hook hints.
+    // Queued originals always precede the merged turn. Direct insertions
+    // have no queue entry. Never use UserMessageCommitted (also hook hints).
     let mut stmt = conn.prepare(
-        "SELECT payload FROM events WHERE event_type = 'message.accepted' ORDER BY seq LIMIT 1",
+        "SELECT payload FROM events WHERE event_type IN ('message.accepted', 'turn.started') ORDER BY seq LIMIT 1",
     )?;
     let mut rows = stmt.query([])?;
     let Some(row) = rows.next()? else {
@@ -162,8 +163,14 @@ fn first_input(conn: &Connection) -> DbResult<Option<String>> {
     };
     let event =
         serde_json::from_slice(row.get_ref(0)?.as_blob()?).map_err(|_| "invalid accepted input")?;
-    let AgentEvent::MessageAccepted { content, .. } = event else {
-        return Err("accepted input event type mismatch".into());
+    let content = match event {
+        AgentEvent::MessageAccepted { content, .. }
+        | AgentEvent::AgentTurnStarted {
+            content,
+            submission: Some(_),
+            ..
+        } => content,
+        _ => return Err("accepted input event type mismatch".into()),
     };
     let text = match content {
         UserContent::Text(text) => text,

@@ -1763,6 +1763,7 @@ mod tests {
         use knuth_core::ModelStepEndReason;
         let mut app = queued_app(&[]);
         app.on_agent_event(&durable(AgentEvent::AgentTurnStarted {
+            submission: None,
             turn_id: TurnId::new(),
             trigger_message_ids: vec![],
             content: serde_json::from_value(serde_json::json!("go")).unwrap(),
@@ -1810,6 +1811,7 @@ mod tests {
     fn bash_rows_use_invocations_and_only_receipts_reach_scrollback() {
         let mut app = queued_app(&[]);
         app.on_agent_event(&durable(AgentEvent::AgentTurnStarted {
+            submission: None,
             turn_id: TurnId::new(),
             trigger_message_ids: vec![],
             content: serde_json::from_value(serde_json::json!("go")).unwrap(),
@@ -1907,6 +1909,7 @@ mod tests {
         let mut app = queued_app(&[]);
         app.ask = true;
         app.on_agent_event(&durable(AgentEvent::AgentTurnStarted {
+            submission: None,
             turn_id: TurnId::new(),
             trigger_message_ids: vec![],
             content: serde_json::from_value(serde_json::json!("go")).unwrap(),
@@ -2096,6 +2099,7 @@ mod tests {
         assert!(!app.busy() && app.queued.is_empty());
         let start = |ids| {
             durable(AgentEvent::AgentTurnStarted {
+                submission: None,
                 turn_id: TurnId::new(),
                 trigger_message_ids: ids,
                 content: serde_json::from_value(serde_json::json!("rewritten")).unwrap(),
@@ -2132,6 +2136,7 @@ mod tests {
             message_id: second,
         }));
         app.on_agent_event(&durable(AgentEvent::AgentTurnStarted {
+            submission: None,
             turn_id,
             trigger_message_ids: vec![first, third],
             content: serde_json::from_value(serde_json::json!("transformed")).unwrap(),

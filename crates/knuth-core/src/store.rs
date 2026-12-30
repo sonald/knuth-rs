@@ -153,13 +153,21 @@ impl std::fmt::Display for SessionEvent {
 }
 
 pub struct AgentSubscription {
+    history: std::collections::VecDeque<StoredEvent>,
     rx: mpsc::Receiver<SessionEvent>,
     pub id: Uuid,
 }
 
 impl AgentSubscription {
+    /// Drain a committed prefix before polling the bounded live receiver.
+    pub fn with_history(mut self, history: std::collections::VecDeque<StoredEvent>) -> Self {
+        self.history = history;
+        self
+    }
+
     pub fn new(rx: mpsc::Receiver<SessionEvent>) -> Self {
         Self {
+            history: Default::default(),
             rx,
             id: Uuid::now_v7(),
         }
@@ -170,6 +178,9 @@ impl Stream for AgentSubscription {
     type Item = SessionEvent;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if let Some(event) = self.history.pop_front() {
+            return Poll::Ready(Some(SessionEvent::Durable(event)));
+        }
         self.rx.poll_recv(cx)
     }
 }

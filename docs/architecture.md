@@ -14,6 +14,10 @@
 
 [Actor](../crates/knuth-agent/src/harness.rs) 入队前分配 MessageId，提交 `MessageAccepted` 后确认接收。未消费输入可按 ID 撤回。启动 Turn 时，Loop 的 [InputPolicy](../crates/knuth-agent/src/hooks/types.rs) 取 FIFO 前缀，默认合并距首条不超过五秒的已排队普通输入，不额外等五秒。保留原文、ID 和 accepted_at，`AgentTurnStarted` 记录 trigger_message_ids 和有效消息，重放不重新归并。调度失败单独记录，后续输入可继续。
 
+客户端自行管理等待队列时，可调用 `AgentSession::insert_input`。仅在空闲且没有旧 Pending 时一次性提交 `AgentTurnStarted`，内含单条消息 ID、有效内容及客户端的 `ClientSubmission`（来源、可选重试键、原始表示）。提交后立即确认，后续错误属于回合。重试去重由持有会话的客户端适配层按已提交记录索引。普通入队和旧事件不写这个字段，旧哈希保持不变。旧二进制不能校验带新字段的历史。
+
+`resume_for_insertion` 在原有校验重放中构造客户端投影，失败须丢弃投影。拒绝含旧 Pending 的会话，避免重开后意外执行。慢订阅断开后可用 `subscribe(Some(next_seq))` 先补齐已提交前缀再接实时流，起点含自身。历史不占实时通道，Live 增量不重放。
+
 [TUI](../crates/knuth-cli/src/tui.rs) 的 queued 负责回显和中断关联，忙时仍交 Actor 接收。中断限定观察到的 Turn 和输入快照。恢复展示原文、已提交回答、未确认结束及失败或取消标记。旧 Pending 实际消费时才回显。[管道](../crates/knuth-cli/src/pipe.rs) 按本次 MessageId 找消费它的 Turn，按 Step 过滤 Live，只等对应结束。输出归属不改变调度或授权。
 
 [交互本地命令](../crates/knuth-cli/src/tui/local.rs)使用同一份列表渲染筛选菜单和帮助，支持方向键和 Tab 补全。/status 显示当前配置和会话 ID，/tools 与 /skills 列出本次打开时注册的工具与技能摘要，仍受策略约束。/usage 对已提交的 ModelStepEnded 累计模型报告的 token，打开时从重放快照接续，未报告或全零的步骤只计步数。计数不能推算剩余上下文或账单。命令沿用本地输入历史，不进模型和会话事件。

@@ -21,8 +21,8 @@ use ai::{
     UserContent, UserContentBlock, UserMessage, UserRole,
 };
 use knuth_core::{
-    AgentEvent, AgentSubscription, EventStoreError, InMemoryEventStore, LiveEvent,
-    ModelStepEndReason, SessionEndReason, SqliteEventStore, UserMessageIntent,
+    AgentEvent, AgentSubscription, ClientSubmission, EventStoreError, InMemoryEventStore,
+    LiveEvent, ModelStepEndReason, SessionEndReason, SqliteEventStore, UserMessageIntent,
 };
 use tokio::sync::mpsc::error::SendError;
 use tokio::sync::oneshot;
@@ -160,6 +160,8 @@ pub enum AgentActorMessage {
     },
 }
 
+type InsertionReply = oneshot::Sender<Result<(MessageId, TurnId), AgentSessionError>>;
+
 pub enum AgentCommand {
     SetSystemPrompt {
         prompt: String,
@@ -171,13 +173,18 @@ pub enum AgentCommand {
         images: Vec<ImageContent>, // save for later use
         reply: oneshot::Sender<Result<MessageId, AgentSessionError>>,
     },
+    InsertInput {
+        content: UserContent,
+        submission: ClientSubmission,
+        reply: InsertionReply,
+    },
     WithdrawPendingInput {
         message_id: MessageId,
         reply: oneshot::Sender<Result<bool, AgentSessionError>>,
     },
     Subscribe {
         from_seq: Option<u64>,
-        reply: oneshot::Sender<AgentSubscription>,
+        reply: oneshot::Sender<Result<AgentSubscription, EventStoreError>>,
     },
     Interrupt {
         turn_id: TurnId,
@@ -191,6 +198,7 @@ impl std::fmt::Display for AgentCommand {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             AgentCommand::SetSystemPrompt { .. } => write!(f, "SetSystemPrompt"),
+            AgentCommand::InsertInput { .. } => write!(f, "InsertInput"),
             AgentCommand::SubmitInput { .. } => write!(f, "SubmitInput"),
             AgentCommand::WithdrawPendingInput { message_id, .. } => {
                 write!(f, "WithdrawPendingInput(message_id={})", message_id.short())
@@ -477,11 +485,30 @@ impl AgentActor {
                     self.try_dispatch_next_input(ctx).await?;
                 }
             }
+            AgentCommand::InsertInput {
+                content,
+                submission,
+                reply,
+            } => {
+                if !matches!(self.turn, TurnState::Idle) {
+                    let _ = reply.send(Err(AgentSessionError::AgentIsRunning));
+                } else if !self.log.pending_inputs().is_empty() {
+                    let _ = reply.send(Err(AgentSessionError::InvalidState(
+                        "Cannot bypass queued input".into(),
+                    )));
+                } else {
+                    let id = MessageId::new();
+                    self.start_turn_from_input(vec![id], content, Some((submission, reply)), ctx)
+                        .await?;
+                }
+            }
             AgentCommand::WithdrawPendingInput { message_id, reply } => {
                 let result = self.withdraw_pending_input(message_id).await;
                 let _ = reply.send(result);
             }
-            AgentCommand::Subscribe { reply, from_seq } => self.subscribe(reply, from_seq).await?,
+            AgentCommand::Subscribe { reply, from_seq } => {
+                let _ = reply.send(self.log.subscribe_from(SUBSCRIPTION_BUFFER, from_seq).await);
+            }
             AgentCommand::SetSystemPrompt { prompt, reply } => {
                 let result = self
                     .log
@@ -578,7 +605,7 @@ impl AgentActor {
             else {
                 break;
             };
-            self.start_turn_from_input(ids, content, ctx).await?;
+            self.start_turn_from_input(ids, content, None, ctx).await?;
             // A lost mailbox would make every remaining input fail in prepare_context.
             if ctx.upgrade().is_none() {
                 break;
@@ -591,18 +618,30 @@ impl AgentActor {
         &mut self,
         message_ids: Vec<MessageId>,
         content: UserContent,
+        direct: Option<(ClientSubmission, InsertionReply)>,
         ctx: &mut ActorContext<AgentActorMessage>,
     ) -> Result<(), AgentSessionError> {
         let turn_id = TurnId::new();
+        let (submission, reply) = direct.unzip();
         // A single event consumes the batch and adds its effective message to history.
         let start = self
             .log
             .commit(AgentEvent::AgentTurnStarted {
+                submission,
                 turn_id,
                 trigger_message_ids: message_ids.clone(),
                 content,
             })
             .await;
+        // A direct submission has no durable pending state. An append failure
+        // leaves it uninserted. All later failures are turn outcomes.
+        if let Some(reply) = reply {
+            if let Err(error) = start {
+                let _ = reply.send(Err(error.into()));
+                return Ok(());
+            }
+            let _ = reply.send(Ok((message_ids[0], turn_id)));
+        }
         let started = start.is_ok();
         let result = match start {
             Ok(_) => self.continue_step(turn_id, ctx).await,
@@ -1294,16 +1333,6 @@ impl AgentActor {
         });
         Ok(())
     }
-
-    //TODO: impl from_seq
-    async fn subscribe(
-        &mut self,
-        reply: oneshot::Sender<AgentSubscription>,
-        _from_seq: Option<u64>,
-    ) -> Result<(), AgentSessionError> {
-        let _ = reply.send(self.log.subscribe(SUBSCRIPTION_BUFFER));
-        Ok(())
-    }
 }
 
 /// Wrap hook-provided hints in `<system-reminder>` blocks. Returns `None` when the
@@ -1399,6 +1428,34 @@ impl AgentSession {
             OpenMode::ResumeWithRequiredSystemPrompt,
         )
         .await
+    }
+
+    /// Restore a client-owned input FIFO (such as an editor connection).
+    /// The observer builds a private projection during the single verification
+    /// pass. Discard it on error. Never run or silently skip old queued work.
+    pub async fn resume_for_insertion(
+        id: SessionId,
+        config: AgentConfig,
+        observe: impl FnMut(&knuth_core::StoredEvent),
+    ) -> std::io::Result<(Self, AgentSubscription)> {
+        let mut actor = Self::sqlite_actor(id, config, true).await?;
+        actor
+            .log
+            .recover_observing(observe)
+            .await
+            .map_err(std::io::Error::other)?;
+        if !actor.log.pending_inputs().is_empty() {
+            return Err(std::io::Error::other(
+                "Session has queued input from another client",
+            ));
+        }
+        actor
+            .finish_initialization(OpenMode::ResumeWithRequiredSystemPrompt)
+            .await
+            .map_err(std::io::Error::other)?;
+        let subscription = actor.log.subscribe(SUBSCRIPTION_BUFFER);
+        let session = Self::spawn_initialized(actor, String::new(), String::new()).await;
+        Ok((session, subscription))
     }
 
     /// Strictly resume with the verified history and a subscription to subsequent events.
@@ -1520,6 +1577,27 @@ impl AgentSession {
             .await?
     }
 
+    /// Insert one message directly into an idle conversation. Use this for a
+    /// client that owns its FIFO and retry index. Unlike submit_input, success
+    /// confirms insertion, and no pending entry survives a failed insertion.
+    /// A lost reply is ambiguous: recover the submission before retrying it.
+    pub async fn insert_input(
+        &mut self,
+        content: UserContent,
+        submission: ClientSubmission,
+    ) -> Result<(MessageId, TurnId), AgentSessionError> {
+        self.runtime
+            .handle()
+            .ask(|reply| {
+                AgentActorMessage::Command(AgentCommand::InsertInput {
+                    content,
+                    submission,
+                    reply,
+                })
+            })
+            .await?
+    }
+
     /// Returns true only if the input was still queued when the actor handled
     /// the request and was withdrawn. Never cancels a running turn.
     pub async fn withdraw_pending_input(
@@ -1534,6 +1612,8 @@ impl AgentSession {
             .await?
     }
 
+    /// None follows live events. Some(n) first returns retained durable
+    /// events starting at n (inclusive), including across a subscription gap.
     pub async fn subscribe(
         &mut self,
         from_seq: Option<u64>,
@@ -1544,7 +1624,7 @@ impl AgentSession {
             .ask(move |reply| {
                 AgentActorMessage::Command(AgentCommand::Subscribe { reply, from_seq })
             })
-            .await?)
+            .await??)
     }
 
     /// Success confirms both append and projection. Losing the reply does not undo a commit.
@@ -2187,6 +2267,7 @@ mod tests {
                 })
             })
             .await
+            .unwrap()
             .unwrap();
 
         runtime
@@ -2231,6 +2312,7 @@ mod tests {
                 })
             })
             .await
+            .unwrap()
             .unwrap();
 
         let key = ToolInvocationKey {
@@ -2618,6 +2700,7 @@ mod tests {
             .unwrap();
         assert_eq!(trigger_message_ids, ids[..2]);
         let started = AgentEvent::AgentTurnStarted {
+            submission: None,
             turn_id: TurnId::new(),
             trigger_message_ids,
             content,

@@ -4,6 +4,7 @@ use knuth_core::{AgentEvent::*, EventStore, ModelStepEndReason, UserMessageInten
 
 fn start(turn_id: TurnId) -> AgentEvent {
     AgentTurnStarted {
+        submission: None,
         turn_id,
         trigger_message_ids: vec![MessageId::new()],
         content: UserContent::Text("private input".into()),
