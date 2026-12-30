@@ -98,7 +98,7 @@ async fn exercise() -> anyhow::Result<()> {
     let root = tmp.path();
     let id = SessionId::new();
     let marker = root.join("ran");
-    let command = format!("printf x >> '{}'", marker.display());
+    let command = String::from("printf x >> ran");
     let deny = format!("printf denied >> '{}'", marker.display());
     let (cfg, mut requests) = config(root, &command);
     let mut session = AgentSession::open(id, "test".into(), String::new(), cfg, false).await?;
@@ -118,7 +118,7 @@ async fn exercise() -> anyhow::Result<()> {
     let mut expected = HashMap::new();
     for req in [b, a] {
         assert_eq!(req.call().id, "same");
-        assert_eq!(req.cwd(), std::env::current_dir()?);
+        assert_eq!(req.cwd(), root.canonicalize()?);
         let args = req.call().arguments.clone();
         let allow = args["command"] == command;
         assert!(allow || args["command"] == deny);
@@ -185,7 +185,7 @@ async fn exercise() -> anyhow::Result<()> {
     }
     assert_eq!(cancelled, 3);
     assert!(!requests.recv().await.unwrap().respond(true));
-    let code = format!("open({}, 'a').write('p')", json!(marker));
+    let code = "open('ran', 'a').write('p')";
     set_faux_responses(vec![
         faux_assistant_message(vec![call("python_exec", json!({"code":code}))]),
         faux_assistant_message(vec![faux_text("finished")]),

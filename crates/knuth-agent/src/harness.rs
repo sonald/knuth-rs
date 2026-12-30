@@ -1153,6 +1153,7 @@ impl AgentActor {
         let policy_engine = Arc::clone(&self.config.policy_engine);
         let mut policy_context = self.config.policy_context.clone();
         policy_context.invocation = Some(key);
+        policy_context.workspace = Some(self.config.workspace.clone());
 
         tokio::spawn(async move {
             let progress = ToolProgress {

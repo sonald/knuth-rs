@@ -45,6 +45,17 @@ impl AgentTool for ReadFileTool {
         input: ToolInput,
         cancel_token: CancellationToken,
     ) -> Result<ToolResult, ToolError> {
+        self.execute_in(Path::new("."), input, cancel_token, None)
+            .await
+    }
+
+    async fn execute_in(
+        &self,
+        workspace: &Path,
+        input: ToolInput,
+        cancel_token: CancellationToken,
+        _progress: Option<&crate::ToolProgress>,
+    ) -> Result<ToolResult, ToolError> {
         let path = required_string(&input, "path")?;
         let offset = input.get("offset").map_or(Ok(1), |value| {
             value.as_u64().filter(|value| *value >= 1).ok_or_else(|| {
@@ -62,7 +73,7 @@ impl AgentTool for ReadFileTool {
                 outcome: ToolOutcome::Cancelled,
                 content: "File read cancelled".to_string(),
             }),
-            result = fs::read(path) => result.map_err(|error| ToolError::Message(error.to_string()))?,
+            result = fs::read(workspace.join(path)) => result.map_err(|error| ToolError::Message(error.to_string()))?,
         };
         let version = file_version(&raw);
         let (content, encoding) = decode_text(&raw)?;
@@ -139,7 +150,7 @@ impl AgentTool for ReadFileTool {
 struct FileMutation {
     tool: &'static dyn AgentTool,
     lock: Arc<Mutex<()>>,
-    apply: fn(&ToolInput, &CancellationToken) -> Result<ToolResult, ToolError>,
+    apply: fn(&Path, &ToolInput, &CancellationToken) -> Result<ToolResult, ToolError>,
 }
 
 fn cancelled() -> ToolResult {
@@ -164,8 +175,22 @@ impl AgentTool for FileMutation {
         input: ToolInput,
         cancel: CancellationToken,
     ) -> Result<ToolResult, ToolError> {
+        self.execute_in(Path::new("."), input, cancel, None).await
+    }
+
+    async fn execute_in(
+        &self,
+        workspace: &Path,
+        input: ToolInput,
+        cancel: CancellationToken,
+        _progress: Option<&crate::ToolProgress>,
+    ) -> Result<ToolResult, ToolError> {
+        let workspace = workspace.to_owned();
         let apply = self.apply;
-        run_mutation(self.lock.clone(), cancel, move |token| apply(&input, token)).await
+        run_mutation(self.lock.clone(), cancel, move |token| {
+            apply(&workspace, &input, token)
+        })
+        .await
     }
 }
 
@@ -217,8 +242,19 @@ impl AgentTool for WriteFileTool {
         input: ToolInput,
         cancel_token: CancellationToken,
     ) -> Result<ToolResult, ToolError> {
+        self.execute_in(Path::new("."), input, cancel_token, None)
+            .await
+    }
+
+    async fn execute_in(
+        &self,
+        workspace: &Path,
+        input: ToolInput,
+        cancel_token: CancellationToken,
+        _progress: Option<&crate::ToolProgress>,
+    ) -> Result<ToolResult, ToolError> {
         Self::with_lock(Arc::default())
-            .execute(input, cancel_token)
+            .execute_in(workspace, input, cancel_token, None)
             .await
     }
 }
@@ -232,8 +268,12 @@ impl WriteFileTool {
         }
     }
 
-    fn apply(input: &ToolInput, cancel: &CancellationToken) -> Result<ToolResult, ToolError> {
-        let path = required_string(input, "path")?;
+    fn apply(
+        workspace: &Path,
+        input: &ToolInput,
+        cancel: &CancellationToken,
+    ) -> Result<ToolResult, ToolError> {
+        let path = &workspace.join(required_string(input, "path")?);
         let content = required_string_allow_empty(input, "content")?;
 
         if flag(input, "overwrite")? {
@@ -246,7 +286,7 @@ impl WriteFileTool {
                 "expected_version requires explicit overwrite=true",
             ));
         }
-        if let Some(parent) = Path::new(path)
+        if let Some(parent) = path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
         {
@@ -272,7 +312,7 @@ fn conflict(reason: &str) -> ToolError {
 }
 
 // Both mutation paths run under the registry lock. Decode the exact bytes checked.
-fn checked_text(path: &str, input: &ToolInput) -> Result<(String, TextEncoding), ToolError> {
+fn checked_text(path: &Path, input: &ToolInput) -> Result<(String, TextEncoding), ToolError> {
     let version = input
         .get("expected_version")
         .and_then(|v| v.as_str())
@@ -296,7 +336,7 @@ fn checked_text(path: &str, input: &ToolInput) -> Result<(String, TextEncoding),
 }
 
 fn save(
-    path: &str,
+    path: &Path,
     bytes: &[u8],
     before: Option<&str>,
     after: &str,
@@ -328,7 +368,7 @@ fn save(
     })?;
     Ok(ToolResult {
         outcome: ToolOutcome::ExecSuccess,
-        content: diff::receipt(action, path, &version, before, after),
+        content: diff::receipt(action, &path.to_string_lossy(), &version, before, after),
     })
 }
 
@@ -353,8 +393,19 @@ impl AgentTool for EditFileTool {
         input: ToolInput,
         cancel_token: CancellationToken,
     ) -> Result<ToolResult, ToolError> {
+        self.execute_in(Path::new("."), input, cancel_token, None)
+            .await
+    }
+
+    async fn execute_in(
+        &self,
+        workspace: &Path,
+        input: ToolInput,
+        cancel_token: CancellationToken,
+        _progress: Option<&crate::ToolProgress>,
+    ) -> Result<ToolResult, ToolError> {
         Self::with_lock(Arc::default())
-            .execute(input, cancel_token)
+            .execute_in(workspace, input, cancel_token, None)
             .await
     }
 }
@@ -368,8 +419,12 @@ impl EditFileTool {
         }
     }
 
-    fn apply(input: &ToolInput, cancel: &CancellationToken) -> Result<ToolResult, ToolError> {
-        let path = required_string(input, "path")?;
+    fn apply(
+        workspace: &Path,
+        input: &ToolInput,
+        cancel: &CancellationToken,
+    ) -> Result<ToolResult, ToolError> {
+        let path = &workspace.join(required_string(input, "path")?);
         let (text, encoding) = checked_text(path, input)?;
         let edits = input
             .get("edits")

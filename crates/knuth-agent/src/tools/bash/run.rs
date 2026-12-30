@@ -84,6 +84,7 @@ fn cancelled() -> ToolResult {
 }
 
 pub(super) async fn run(
+    workspace: &std::path::Path,
     command: &str,
     cancel: CancellationToken,
     mut preview: impl FnMut(String),
@@ -92,7 +93,8 @@ pub(super) async fn run(
         return Ok(cancelled());
     }
     let mut cmd = Command::new("bash");
-    cmd.env_remove("OSC7577_TOKEN")
+    cmd.current_dir(workspace)
+        .env_remove("OSC7577_TOKEN")
         .arg("-c")
         .arg(command)
         .kill_on_drop(true)
@@ -184,7 +186,12 @@ mod tests {
             exit 17"#;
         let result = timeout(
             Duration::from_secs(10),
-            run(command, CancellationToken::new(), |_| {}),
+            run(
+                std::path::Path::new("."),
+                command,
+                CancellationToken::new(),
+                |_| {},
+            ),
         )
         .await
         .unwrap()
@@ -214,12 +221,17 @@ mod tests {
         let mut shown = false;
         let result = timeout(
             Duration::from_secs(4),
-            run(&command, CancellationToken::new(), |text| {
-                if text.contains("测试") && text.contains("stderr: err") {
-                    shown = true;
-                    std::fs::write(&gate, "").unwrap();
-                }
-            }),
+            run(
+                std::path::Path::new("."),
+                &command,
+                CancellationToken::new(),
+                |text| {
+                    if text.contains("测试") && text.contains("stderr: err") {
+                        shown = true;
+                        std::fs::write(&gate, "").unwrap();
+                    }
+                },
+            ),
         )
         .await
         .unwrap()
@@ -261,7 +273,7 @@ mod tests {
         let mut leader = None;
         let result = timeout(
             Duration::from_secs(4),
-            run(&command, token.clone(), |text| {
+            run(std::path::Path::new("."), &command, token.clone(), |text| {
                 if text.contains("ready") {
                     let pid: String = text.chars().filter(char::is_ascii_digit).collect();
                     if let Ok(id) = pid.parse::<i32>() {
@@ -285,6 +297,7 @@ mod tests {
         let result = timeout(
             Duration::from_secs(2),
             run(
+                std::path::Path::new("."),
                 "sleep 3 & printf complete",
                 CancellationToken::new(),
                 |_| {},

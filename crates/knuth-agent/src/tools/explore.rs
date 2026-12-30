@@ -113,16 +113,27 @@ impl AgentTool for Explore {
         input: ToolInput,
         cancel: CancellationToken,
     ) -> Result<ToolResult, ToolError> {
+        self.execute_in(Path::new("."), input, cancel, None).await
+    }
+
+    async fn execute_in(
+        &self,
+        workspace: &Path,
+        input: ToolInput,
+        cancel: CancellationToken,
+        _progress: Option<&crate::ToolProgress>,
+    ) -> Result<ToolResult, ToolError> {
         if cancel.is_cancelled() {
             return Ok(cancelled());
         }
+        let workspace = workspace.to_owned();
         let kind = self.kind;
         let token = cancel.child_token();
         let _on_drop = token.clone().drop_guard();
         tokio::select! {
             biased;
             _ = cancel.cancelled() => Ok(cancelled()),
-            result = tokio::task::spawn_blocking(move || search(kind, &input, &token)) => {
+            result = tokio::task::spawn_blocking(move || search(&workspace, kind, &input, &token)) => {
                 result.map_err(|e| ToolError::Message(e.to_string()))?
             }
         }
@@ -314,6 +325,7 @@ pub fn workspace_paths(root: &Path) -> impl Iterator<Item = PathBuf> {
 }
 
 fn search(
+    workspace: &Path,
     kind: Kind,
     input: &ToolInput,
     cancel: &CancellationToken,
@@ -336,7 +348,7 @@ fn search(
         "."
     };
     // A trailing slash would make symlink_metadata follow the final link on Unix.
-    let root: PathBuf = std::path::absolute(path)
+    let root: PathBuf = std::path::absolute(workspace.join(path))
         .map_err(|e| ToolError::Message(e.to_string()))?
         .components()
         .collect();

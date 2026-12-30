@@ -2,7 +2,13 @@ use super::*;
 use tempfile::tempdir;
 
 fn run(kind: Kind, args: Value) -> Value {
-    let result = search(kind, args.as_object().unwrap(), &CancellationToken::new()).unwrap();
+    let result = search(
+        Path::new("."),
+        kind,
+        args.as_object().unwrap(),
+        &CancellationToken::new(),
+    )
+    .unwrap();
     assert_eq!(result.outcome, ToolOutcome::ExecSuccess);
     assert!(result.content.len() <= MAX_OUTPUT);
     serde_json::from_str(&result.content).unwrap()
@@ -113,6 +119,7 @@ fn exploration_reports_links_without_following_them() {
         let args = json!({"path":root.join(name),"pattern":"needle"});
         assert!(
             search(
+                Path::new("."),
                 Kind::Grep,
                 args.as_object().unwrap(),
                 &CancellationToken::new()

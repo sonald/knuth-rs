@@ -146,8 +146,9 @@ impl PolicyEngineTrait for DefaultPolicyEngine {
             }
         }
 
+        let workspace = ctx.workspace.as_deref().unwrap_or(Path::new("."));
         let result = tool
-            .execute_with_progress(tool_call.arguments.clone(), cancel, progress)
+            .execute_in(workspace, tool_call.arguments.clone(), cancel, progress)
             .await;
 
         match result {
@@ -194,7 +195,13 @@ impl DefaultPolicyEngine {
         let (Some(tx), Some(key)) = (&self.approvals, ctx.invocation) else {
             return deny("ask mode requires an interactive command approval");
         };
-        let Ok(cwd) = std::env::current_dir() else {
+        let working_dir = || {
+            ctx.workspace
+                .as_deref()
+                .unwrap_or(Path::new("."))
+                .canonicalize()
+        };
+        let Ok(cwd) = working_dir() else {
             return deny("Cannot verify the working directory");
         };
         let (reply, response) = oneshot::channel();
@@ -215,7 +222,7 @@ impl DefaultPolicyEngine {
                 tx.send(request).await.ok()?;
                 response.await.ok()
             } => match result {
-                Some(true) if std::env::current_dir().ok().as_ref() == Some(&cwd) => Decision::Allow,
+                Some(true) if working_dir().ok().as_ref() == Some(&cwd) => Decision::Allow,
                 Some(true) => deny("Working directory changed, request approval again"),
                 Some(false) => deny("User denied this command"),
                 None => deny("Approval unavailable"),
@@ -393,6 +400,7 @@ mod tests {
 
         let mut engine = DefaultPolicyEngine::with_default_tools("ask".parse().unwrap());
         let ctx = PolicyContext {
+            workspace: None,
             invocation: Some(ToolInvocationKey {
                 turn_id: TurnId::new(),
                 step_id: StepId::new(),

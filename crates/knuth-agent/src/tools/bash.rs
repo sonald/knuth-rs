@@ -41,8 +41,19 @@ impl AgentTool for BashTool {
         cancel: CancellationToken,
         progress: Option<&crate::ToolProgress>,
     ) -> Result<ToolResult, ToolError> {
+        self.execute_in(std::path::Path::new("."), input, cancel, progress)
+            .await
+    }
+
+    async fn execute_in(
+        &self,
+        workspace: &std::path::Path,
+        input: ToolInput,
+        cancel: CancellationToken,
+        progress: Option<&crate::ToolProgress>,
+    ) -> Result<ToolResult, ToolError> {
         let command = required_string(&input, "command")?;
-        run::run(command, cancel, |text| {
+        run::run(workspace, command, cancel, |text| {
             if let Some(progress) = progress {
                 progress.report(text);
             }

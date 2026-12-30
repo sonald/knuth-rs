@@ -160,6 +160,18 @@ pub trait AgentTool: Send + Sync {
         self.execute(input, cancel).await
     }
 
+    /// A session can run in a different directory from its host process.
+    /// Tools with no filesystem or process state can use the existing entry point.
+    async fn execute_in(
+        &self,
+        _workspace: &std::path::Path,
+        input: ToolInput,
+        cancel: CancellationToken,
+        progress: Option<&crate::ToolProgress>,
+    ) -> Result<ToolResult, ToolError> {
+        self.execute_with_progress(input, cancel, progress).await
+    }
+
     fn description(&self) -> ToolDescription;
 }
 

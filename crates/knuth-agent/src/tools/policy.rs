@@ -6,6 +6,9 @@ use crate::{ToolProgress, ToolResult};
 
 #[derive(Clone, Debug, Default)]
 pub struct PolicyContext {
+    /// The harness supplies the session's working directory. This is a base
+    /// for relative paths, not a restriction on absolute paths.
+    pub workspace: Option<std::path::PathBuf>,
     /// Set by the harness for the effective call, independent of live progress.
     pub invocation: Option<crate::ToolInvocationKey>,
 }

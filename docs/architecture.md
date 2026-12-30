@@ -34,13 +34,13 @@
 
 运行 `KNUTH_POLICY_MODE=ask cargo run -p knuth-cli -- chat` 或在配置中写 `policy_mode: ask`。[TUI](../crates/knuth-cli/src/tui/approval.rs) 显示目录和完整 JSON 参数，长命令按左右键或 PgUp/PgDn 查看。到末页后手输本次短码并回车允许一次，`n` 加回车拒绝本次，Esc 或 Ctrl+C 中断整轮。每次应答消耗独立的 oneshot，短码含本次打开期间的请求序号，防止重复按键误批下一条。授权输入不进聊天记录，已提交的工具请求仍包含参数。Bash 进度沿用 F4，Python 不新增流式输出，两者都按已提交回执展示结果。管道和 `chat -p` 没有应答端，显式拒绝命令。
 
-SDK 使用 `PolicyContext::default()` 构造上下文，Actor 填入调用身份。自建客户端使用 [command_approvals](../crates/knuth-kit/src/policy.rs) 接收请求。无身份或未接入该通道的直接调用无法放行命令。只确认本次参数与目录，无法冻结脚本内容、环境、路径解析或命令的后续行为。授权执行可产生任意命令副作用。
+SDK 使用 `PolicyContext::default()` 构造上下文，Actor 填入调用身份和会话工作目录。默认策略通过 `AgentTool::execute_in` 把目录交给文件工具、探索工具、Bash 和 Python，审批显示并复核同一目录。多会话不切换进程目录，自定义工具需显式使用这个参数。直接调用 `execute` 仍使用进程目录。自建客户端使用 [command_approvals](../crates/knuth-kit/src/policy.rs) 接收请求。无身份或未接入该通道的直接调用无法放行命令。只确认本次参数与目录，无法冻结脚本内容、环境、路径解析或命令的后续行为。授权执行可产生任意命令副作用。
 
 [恢复检查](../crates/knuth-agent/src/event_log/recovery.rs) 可在未启动 Session 时读取证据。区分未提出、已提出未请求、已请求但结果未知和已有有效回执。已有结果直接使用，缺结果时外部操作可能已经成功，禁止据此重试。12B 对缺必要回执或矛盾证据阻止恢复。历史进度、能否打开、是否调度旧输入、是否授权执行分别判断。新 Actor 空闲或 `SessionEnded(Success)` 均不证明前一轮完成，未结束 Turn 也不一律阻塞。
 
 ## F2 只读代码探索
 
-[默认注册表](../crates/knuth-agent/src/tools/tools.rs)将[三个工具](../crates/knuth-agent/src/tools/explore.rs)声明为 READ_FILE。ReadOnly 与 AcceptEdits 均可探索，无需开放命令执行。沿用 read_file 的路径基准（进程当前目录，允许绝对路径），不提供文件沙箱。
+[默认注册表](../crates/knuth-agent/src/tools/tools.rs)将[三个工具](../crates/knuth-agent/src/tools/explore.rs)声明为 READ_FILE。ReadOnly 与 AcceptEdits 均可探索，无需开放命令执行。沿用 read_file 的路径基准（会话工作目录，允许绝对路径），不提供文件沙箱。
 
 - `list_dir` 按名称列出一层，含隐藏和被忽略的名称，区分 dir、file、symlink、other。递归搜索按名称排序后深度优先，不跟随遇到的链接，拒绝把链接作为直接搜索根。显式路径的父组件仍由系统解析。
 - `glob` 的 pattern 不带 `/` 时匹配任意深度文件名，带 `/` 时匹配相对搜索根的路径，`**` 可跨目录。递归遵循 .ignore 和 .gitignore（含上级，无需 Git 仓库），关闭全局 Git 忽略和 info/exclude，默认跳过隐藏项、target、node_modules。显式指定根可单独探索。

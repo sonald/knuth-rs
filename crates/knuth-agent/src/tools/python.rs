@@ -32,10 +32,24 @@ impl AgentTool for PythonTool {
         input: ToolInput,
         cancel_token: CancellationToken,
     ) -> Result<ToolResult, ToolError> {
+        self.execute_in(std::path::Path::new("."), input, cancel_token, None)
+            .await
+    }
+
+    async fn execute_in(
+        &self,
+        workspace: &std::path::Path,
+        input: ToolInput,
+        cancel_token: CancellationToken,
+        _progress: Option<&crate::ToolProgress>,
+    ) -> Result<ToolResult, ToolError> {
         let code = required_string(&input, "code")?;
 
         let mut command = Command::new("python3");
-        command.env_remove("OSC7577_TOKEN");
+        command
+            .current_dir(workspace)
+            .stdin(std::process::Stdio::null())
+            .env_remove("OSC7577_TOKEN");
         let output = tokio::select! {
             _ = cancel_token.cancelled() => {
                 return Ok(ToolResult {
