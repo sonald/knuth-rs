@@ -129,7 +129,17 @@ impl DefaultPolicyEngine {
     ) -> Decision {
         match self.policy_mode {
             PolicyMode::ReadOnly => self.handle_readonly_mode(tool, input, ctx),
-            PolicyMode::AcceptEdits => Decision::Allow,
+            PolicyMode::AcceptEdits => {
+                let blocked = ToolCapabilities::EXECUTE_COMMAND | ToolCapabilities::NETWORK_ACCESS;
+                if tool.description().capabilities.intersects(blocked) {
+                    Decision::Deny {
+                        reason: "accept-edits mode denies command execution and network access"
+                            .into(),
+                    }
+                } else {
+                    Decision::Allow
+                }
+            }
             PolicyMode::Auto => Decision::Allow,
             PolicyMode::BypassPermissions => Decision::Allow,
         }
@@ -359,6 +369,75 @@ mod tests {
                 mode.as_str()
             );
             assert!(existed, "mode {} did not write {path:?}", mode.as_str());
+        }
+    }
+
+    #[tokio::test]
+    async fn policy_checks_all_capabilities_before_execution() {
+        use knuth_agent::{ReadFileTool, ToolDescription};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // Use a familiar file tool name even for mixed command/network capabilities.
+        struct Probe {
+            capabilities: ToolCapabilities,
+            called: AtomicBool,
+        }
+
+        #[async_trait]
+        impl AgentTool for Probe {
+            fn schema(&self) -> &Tool {
+                ReadFileTool {}.schema()
+            }
+
+            fn description(&self) -> ToolDescription {
+                ToolDescription {
+                    capabilities: self.capabilities,
+                    ..ReadFileTool {}.description()
+                }
+            }
+
+            async fn execute(
+                &self,
+                _: ToolInput,
+                _: CancellationToken,
+            ) -> Result<ToolResult, ToolError> {
+                self.called.store(true, Ordering::Relaxed);
+                Ok(ToolResult {
+                    outcome: ToolOutcome::ExecSuccess,
+                    content: String::new(),
+                })
+            }
+        }
+
+        use ToolCapabilities as Caps;
+        for bits in 0..=Caps::ALL.bits() {
+            let capabilities = Caps::from_bits(bits).unwrap();
+            let read_only = Caps::READ_FILE.contains(capabilities);
+            let files_only = (Caps::READ_FILE | Caps::WRITE_FILE).contains(capabilities);
+            for (mode, allowed) in [
+                (PolicyMode::ReadOnly, read_only),
+                (PolicyMode::AcceptEdits, files_only),
+                (PolicyMode::Auto, true),
+                (PolicyMode::BypassPermissions, true),
+            ] {
+                let label = format!("{mode:?} {capabilities:?}");
+                let mut engine = DefaultPolicyEngine::new(AgentToolRegistry::new(), mode);
+                let probe = Arc::new(Probe {
+                    capabilities,
+                    called: AtomicBool::new(false),
+                });
+                engine.register(probe.clone());
+                let result = engine
+                    .execute(&read_call("unused"), CancellationToken::new(), &ctx())
+                    .await;
+                assert_eq!(probe.called.load(Ordering::Relaxed), allowed, "{label}");
+                let expected = if allowed {
+                    ToolOutcome::ExecSuccess
+                } else {
+                    ToolOutcome::PolicyDenied
+                };
+                assert_eq!(result.outcome, expected, "{label}");
+            }
         }
     }
 

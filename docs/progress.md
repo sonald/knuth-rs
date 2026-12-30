@@ -4,15 +4,15 @@
 
 ## 当前事项
 
-- **基线**　最近验收的功能提交为 `7c6eb6b`（F1，已提交、已推送）。它是功能检查点，文档提交会使 HEAD 前移。
-- **已批准范围**　D1 仅含三份交接文档及两份历史计划顶部标记。用 `git log -1 --diff-filter=A --format=%H -- docs/progress.md` 定位 D1。若该提交已在直查的远端 work 历史中，D1 即已发布、授权结束，勿重复实施。
-- **下一步**　重新比较工具权限、流式参数预览、diff、搜索与目录探索、Bash 实时输出、长上下文和 Loop 出错后继续。均为候选，尚无下一项授权。11B 和 12D-2 暂缓，11B-1 已否决。
+- **基线**　F1 `7c6eb6b` 和交接文档 D1 `528bfbc` 已推送并验收。P3A 从 D1 开始。
+- **已批准范围**　P3A 仅收紧 AcceptEdits，含定向测试及相关文档。用 `git log -1 --diff-filter=A --format=%H -- crates/knuth-kit/tests/accept_edits.rs` 定位该提交。直查远端 work 历史包含它即表示已发布、授权结束。
+- **下一步**　流式参数预览、diff、搜索与目录探索、Bash 实时输出、长上下文和 Loop 出错后继续均为候选，尚无下一项授权。11B 和 12D-2 暂缓，11B-1 已否决。
 
 只在这里简记当前范围、进度和下一步。用户确认才算已批准，部分实施要注明缺口。已提交只说明有本地提交，已推送需远端证据。历史批准不延伸到新任务，后续功能或语义变化随同一提交更新相关条目，不追加逐轮日志。
 
 ## 已落地能力
 
-以下提交均在 work 历史中。末列是定向测试过滤词示例，在根目录运行 `cargo test --locked --workspace <过滤词>`。源码和测试入口不等于当轮复测。
+提交以 Git 历史为准。末列是定向测试过滤词示例，在根目录运行 `cargo test --locked --workspace <过滤词>`。源码和测试入口不等于当轮复测。
 
 | 能力 | 提交 | 测试过滤词 |
 |---|---|---|
@@ -24,6 +24,7 @@
 | 当前工作区会话按最近工作排序、可选预览、恢复原文、消费回显、未确认及失败标记 | `3cc9c92`、`a5f75fa`、`2ad4fab`、`1706b83`、`4ab549c` | `preview_is_one`、`restored_echoes`、`unconfirmed_turns_are_marked` |
 | P2 管道输出和等待归属 | `e948537` | `only_the_consuming_turn` |
 | F1 默认注册表文件修改互斥 | `7c6eb6b` | `tools::fs::tests::mutations`、`sqlite_same_step_edits` |
+| P3A 按工具能力限制 AcceptEdits | 见当前事项 | `policy_checks_all_capabilities`、`accept_edits_denials` |
 
 ## 证据及限制
 
@@ -32,4 +33,5 @@
 - **11B，原会话实测，未实施修复。** 在 `e948537` 的仓库外副本仅让 Faux 分片并记录请求。真实 Rust TUI、PTY、SQLite WAL，无工具或故障注入。M0 长回复中排队 A，空框 Ctrl+D 退出码 0。序号 5 接收 A，6 为 SessionEnded(Success)，M0 缺 Step 和 Turn 结束，A 仍待处理。恢复只追加 7 SessionStarted，无请求。8 接收 B，9 启动 A，13 启动 B，B 看到了 A 的回答。A、B 接收相隔 6.426591 秒，分两轮，共 18 个事件，完整性通过。与归并无关，未测写副作用。
 - **P2，原会话实测。** 管道已按本次输入匹配输出和完成，旧 Pending 的 read_file 仍可执行。Ctrl+C 另议。不要把输出过滤当成跨重启执行许可。
 - **F1，已实测。** `e948537` 基线 402 项通过。屏障使同 Step 两次编辑都读到 `timeout=30 retries=2`，SQLite 两条成功回执却只留下 `timeout=30 retries=5`。修复后 Faux 与 SQLite 核对得到 `timeout=60 retries=5`。两种获锁顺序、冲突、取消、丢弃等待任务和失败释放均验证，工作区 406 项通过。互斥不保证模型顺序，取消不能证明未写入。
-- **源码核对。** [默认策略](../crates/knuth-kit/src/policy.rs) 的 Auto、AcceptEdits、BypassPermissions 均放行，ReadOnly 按能力拒绝。[模型步骤](../crates/knuth-agent/src/agent_step.rs) 忽略工具参数增量。两处产品语义都未获新改动授权。
+- **P3A，已实测。** 修复前 Bash 和 Python 均写出临时标记并返回成功。修复后四种模式各验证 16 种能力组合，拒绝项均未进入工具实现。Faux 与 SQLite 验证同一 Turn 中两条拒绝回执和四条成功回执，继续编辑、读取、加载 Skill 并完成回答。以更宽权限重开后回执不变，未重做工具。
+- **源码核对。** [模型步骤](../crates/knuth-agent/src/agent_step.rs) 忽略工具参数增量。流式预览尚未获批。
