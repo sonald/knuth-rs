@@ -4,6 +4,99 @@ use knuth_core::{AgentEvent::*, EventStore, StoredEvent};
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Notify;
 
+#[tokio::test]
+async fn cancel_one_invocation_keeps_sibling_and_following_model_step() {
+    #[derive(Default)]
+    struct Parallel(Notify);
+
+    #[async_trait]
+    impl PolicyEngineTrait for Parallel {
+        fn schemas(&self) -> Vec<ai::Tool> {
+            Vec::new()
+        }
+
+        async fn execute(
+            &self,
+            call: &ToolCall,
+            cancel: CancellationToken,
+            _: &PolicyContext,
+        ) -> ToolResult {
+            tokio::select! {
+                _ = cancel.cancelled() => {},
+                _ = self.0.notified(), if call.name == "keep" => {},
+            }
+            // Even a late success cannot override a cancellation the actor accepted.
+            ToolResult {
+                outcome: ToolOutcome::ExecSuccess,
+                content: "done".into(),
+            }
+        }
+    }
+
+    let _lock = faux_lock().await;
+    clear_faux_responses();
+    set_faux_responses(vec![
+        faux_assistant_message(vec![
+            faux_tool_call("stop", Map::new()),
+            faux_tool_call("keep", Map::new()),
+        ]),
+        faux_assistant_message(vec![faux_text("finished")]),
+    ]);
+    let engine = Arc::new(Parallel::default());
+    let mut session =
+        AgentSession::build("test".into(), "".into(), test_config(engine.clone())).await;
+    let mut events = session.subscribe(None).await.unwrap();
+    session
+        .submit_input("run both".into(), vec![])
+        .await
+        .unwrap();
+    let mut active = HashMap::new();
+    while active.len() < 2 {
+        if let ToolExecutionRequested {
+            invocation_id,
+            tool_name,
+            ..
+        } = next_durable_event(&mut events).await
+        {
+            active.insert(tool_name, invocation_id);
+        }
+    }
+    assert!(!session.cancel_tool(ToolInvocationId::new()).await.unwrap());
+    assert!(session.cancel_tool(active["stop"]).await.unwrap());
+    assert!(!session.cancel_tool(active["stop"]).await.unwrap());
+    let mut results = Vec::new();
+    let mut resumed = false;
+    loop {
+        match next_durable_event(&mut events).await {
+            ToolResultReceived {
+                invocation_id,
+                outcome,
+                ..
+            } => {
+                results.push((invocation_id, outcome));
+                engine.0.notify_one();
+            }
+            ModelStepStarted { .. } => {
+                assert_eq!(results.len(), 2);
+                resumed = true;
+            }
+            AgentTurnEnded { .. } => break,
+            _ => {}
+        }
+    }
+    assert_eq!(
+        results,
+        vec![
+            (active["stop"], ToolOutcome::Cancelled),
+            (active["keep"], ToolOutcome::ExecSuccess),
+        ]
+    );
+    assert!(resumed);
+    assert!(!session.cancel_tool(active["keep"]).await.unwrap());
+    session.close().await.unwrap();
+    clear_faux_responses();
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Pause {
     Before,

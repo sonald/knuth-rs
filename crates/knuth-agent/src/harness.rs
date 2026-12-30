@@ -92,6 +92,8 @@ enum InvocationState {
 #[derive(Debug, Clone)]
 struct PendingInvocation {
     key: ToolInvocationKey,
+    // Cancelling this call must not cancel its siblings or end the turn.
+    cancel: CancellationToken,
     state: InvocationState,
 }
 
@@ -191,6 +193,10 @@ pub enum AgentCommand {
         pending_ids: Vec<MessageId>,
         reply: oneshot::Sender<Result<bool, AgentSessionError>>,
     },
+    CancelTool {
+        invocation_id: ToolInvocationId,
+        reply: oneshot::Sender<bool>,
+    },
     Cancel {},
 }
 
@@ -205,6 +211,9 @@ impl std::fmt::Display for AgentCommand {
             }
             AgentCommand::Subscribe { .. } => write!(f, "Subscribe"),
             AgentCommand::Interrupt { turn_id, .. } => write!(f, "Interrupt({turn_id})"),
+            AgentCommand::CancelTool { invocation_id, .. } => {
+                write!(f, "CancelTool({invocation_id})")
+            }
             AgentCommand::Cancel {} => write!(f, "Cancel"),
         }
     }
@@ -342,12 +351,10 @@ impl Actor for AgentActor {
             }
 
             AgentActorMessage::ToolProgress { key, snapshot } => {
-                if let TurnState::RunningTools {
-                    pending, cancel, ..
-                } = &self.turn
-                    && !cancel.is_cancelled()
+                if let TurnState::RunningTools { pending, .. } = &self.turn
                     && let Some(invocation) = pending.get(&key.invocation_id)
                     && invocation.key == key
+                    && !invocation.cancel.is_cancelled()
                     && let InvocationState::Executing { effective } = &invocation.state
                 {
                     self.log.publish_live(LiveEvent::ToolExecutionUpdated {
@@ -527,6 +534,21 @@ impl AgentActor {
                 reply,
             } => {
                 let _ = reply.send(self.interrupt(turn_id, pending_ids).await);
+            }
+            AgentCommand::CancelTool {
+                invocation_id,
+                reply,
+            } => {
+                let accepted = if let TurnState::RunningTools { pending, .. } = &self.turn
+                    && let Some(invocation) = pending.get(&invocation_id)
+                    && !invocation.cancel.is_cancelled()
+                {
+                    invocation.cancel.cancel();
+                    true
+                } else {
+                    false
+                };
+                let _ = reply.send(accepted);
             }
             AgentCommand::Cancel {} => self.turn.cancel().await,
         }
@@ -885,10 +907,7 @@ impl AgentActor {
             ));
         };
 
-        let TurnState::RunningTools {
-            pending, cancel, ..
-        } = &self.turn
-        else {
+        let TurnState::RunningTools { pending, .. } = &self.turn else {
             unreachable!("not in RunningTools state");
         };
 
@@ -898,7 +917,7 @@ impl AgentActor {
                 unreachable!("not in Proposing state");
             };
 
-            let hook_ctx = self.hook_context(Some(*invocation_id), cancel.clone());
+            let hook_ctx = self.hook_context(Some(*invocation_id), pending.cancel.clone());
 
             let hooks = Arc::clone(&self.config.hooks);
             let proposed = proposed.clone();
@@ -953,6 +972,7 @@ impl AgentActor {
                 invocation_id,
                 PendingInvocation {
                     key,
+                    cancel: batch_cancel.child_token(),
                     state: InvocationState::Proposing { proposed: call },
                 },
             );
@@ -1065,13 +1085,10 @@ impl AgentActor {
     ) -> Option<(InvocationState, CancellationToken)> {
         match &self.turn {
             TurnState::RunningTools {
-                turn_id,
-                pending,
-                cancel,
-                ..
+                turn_id, pending, ..
             } if *turn_id == key.turn_id => pending.get(&key.invocation_id).and_then(|inv| {
                 if inv.key.generation == key.generation && inv.key.step_id == key.step_id {
-                    Some((inv.state.clone(), cancel.clone()))
+                    Some((inv.state.clone(), inv.cancel.clone()))
                 } else {
                     None
                 }
@@ -1098,13 +1115,27 @@ impl AgentActor {
             return Ok(());
         };
 
+        if cancel.is_cancelled() {
+            return self
+                .commit_invocation_result(
+                    key,
+                    proposed,
+                    ToolResult {
+                        outcome: ToolOutcome::Cancelled,
+                        content: "Tool pre processing cancelled".to_string(),
+                    },
+                    ctx,
+                )
+                .await;
+        }
+
         let data = match data {
             Ok(data) => data,
             Err(e) => {
                 return self
                     .commit_invocation_result(
                         key,
-                        proposed.clone(),
+                        proposed,
                         ToolResult {
                             outcome: match e {
                                 HookError::Cancelled => ToolOutcome::Cancelled,
@@ -1117,20 +1148,6 @@ impl AgentActor {
                     .await;
             }
         };
-
-        if cancel.is_cancelled() {
-            return self
-                .commit_invocation_result(
-                    key,
-                    data.tool_call,
-                    ToolResult {
-                        outcome: ToolOutcome::Cancelled,
-                        content: "Tool pre processing cancelled".to_string(),
-                    },
-                    ctx,
-                )
-                .await;
-        }
 
         if let ToolCallDecision::Deny { reason } = data.permission {
             return self
@@ -1605,6 +1622,24 @@ impl AgentSession {
                 AgentActorMessage::Command(AgentCommand::WithdrawPendingInput { message_id, reply })
             })
             .await?
+    }
+
+    /// Request cancellation of one active invocation. A true reply means the
+    /// actor signalled its token. Wait for ToolResultReceived for completion.
+    pub async fn cancel_tool(
+        &mut self,
+        invocation_id: ToolInvocationId,
+    ) -> Result<bool, AgentSessionError> {
+        Ok(self
+            .runtime
+            .handle()
+            .ask(|reply| {
+                AgentActorMessage::Command(AgentCommand::CancelTool {
+                    invocation_id,
+                    reply,
+                })
+            })
+            .await?)
     }
 
     /// None follows live events. Some(n) first returns retained durable
