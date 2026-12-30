@@ -151,6 +151,15 @@ pub trait AgentTool: Send + Sync {
         cancel_token: CancellationToken,
     ) -> Result<ToolResult, ToolError>;
 
+    async fn execute_with_progress(
+        &self,
+        input: ToolInput,
+        cancel: CancellationToken,
+        _progress: Option<&crate::ToolProgress>,
+    ) -> Result<ToolResult, ToolError> {
+        self.execute(input, cancel).await
+    }
+
     fn description(&self) -> ToolDescription;
 }
 

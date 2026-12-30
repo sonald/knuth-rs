@@ -1,14 +1,14 @@
 use ai::Tool;
 use async_trait::async_trait;
-
 use once_cell::sync::Lazy;
-mod output;
-mod run;
 use tokio_util::sync::CancellationToken;
 
 use crate::{ToolCapabilities, ToolDescription, ToolError};
 
 use super::{AgentTool, ToolInput, ToolResult, required_string};
+
+mod output;
+mod run;
 
 pub struct BashTool {}
 
@@ -31,9 +31,22 @@ impl AgentTool for BashTool {
         input: ToolInput,
         cancel_token: CancellationToken,
     ) -> Result<ToolResult, ToolError> {
-        let command = required_string(&input, "command")?;
+        self.execute_with_progress(input, cancel_token, None).await
+    }
 
-        run::run(command, cancel_token, |_| {}).await
+    async fn execute_with_progress(
+        &self,
+        input: ToolInput,
+        cancel: CancellationToken,
+        progress: Option<&crate::ToolProgress>,
+    ) -> Result<ToolResult, ToolError> {
+        let command = required_string(&input, "command")?;
+        run::run(command, cancel, |text| {
+            if let Some(progress) = progress {
+                progress.report(text);
+            }
+        })
+        .await
     }
 }
 

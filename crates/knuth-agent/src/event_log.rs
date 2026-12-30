@@ -129,7 +129,10 @@ impl EventLog {
 
     /// Fans a progress notification out to subscribers without persisting it.
     pub fn publish_live(&mut self, event: LiveEvent) {
-        if matches!(event, LiveEvent::ToolArgumentPreviews { .. }) {
+        if matches!(
+            event,
+            LiveEvent::ToolArgumentPreviews { .. } | LiveEvent::ToolExecutionUpdated { .. }
+        ) {
             self.subscriptions.retain(|tx| {
                 if tx.capacity() == tx.max_capacity() {
                     let _ = tx.try_send(SessionEvent::Live(event.clone()));
@@ -593,6 +596,37 @@ mod tests {
         let received = received.as_durable().expect("committed events are durable");
         assert_eq!(received.stream_seq, stored.stream_seq);
         assert_eq!(received.hash, stored.hash);
+    }
+
+    #[tokio::test]
+    async fn tool_progress_cannot_crowd_out_the_receipt() {
+        let mut log = mk_log();
+        let mut slow = log.subscribe(1);
+        let step_id = StepId::new();
+        let invocation_id = knuth_core::ids::ToolInvocationId::new();
+        for _ in 0..1000 {
+            log.publish_live(LiveEvent::ToolExecutionUpdated {
+                step_id,
+                invocation_id,
+                tool_call_id: "x".into(),
+                snapshot: "noise".into(),
+            });
+        }
+        log.commit(AgentEvent::ToolResultReceived {
+            invocation_id,
+            tool_call_id: "x".into(),
+            tool_name: "bash".into(),
+            outcome: knuth_core::ToolOutcome::ExecSuccess,
+            content: "done".into(),
+        })
+        .await
+        .unwrap();
+        assert!(slow.next().await.unwrap().as_live().is_some());
+        assert!(
+            matches!(&slow.next().await.unwrap().as_durable().unwrap().event,AgentEvent::ToolResultReceived{content,..} if content=="done")
+        );
+        assert_eq!(log.subscriptions.len(), 1);
+        assert_eq!(log.store.range(0, 5).await.unwrap().len(), 1);
     }
 
     #[tokio::test]

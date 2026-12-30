@@ -95,6 +95,31 @@ struct PendingInvocation {
     state: InvocationState,
 }
 
+/// Best-effort snapshots only. This handle cannot send commands or commit results.
+pub struct ToolProgress {
+    key: ToolInvocationKey,
+    mailbox: tokio::sync::mpsc::WeakSender<AgentActorMessage>,
+}
+
+impl ToolProgress {
+    pub fn report(&self, mut snapshot: String) {
+        let Some(tx) = self.mailbox.upgrade() else {
+            return;
+        };
+        // Reserve without waiting. Check *after* reservation so parallel tools
+        // cannot collectively fill the mailbox, even if they observed it empty.
+        let Ok(permit) = tx.try_reserve() else { return };
+        if tx.capacity() + 1 != tx.max_capacity() {
+            return;
+        }
+        snapshot.truncate(snapshot.floor_char_boundary(1024));
+        permit.send(AgentActorMessage::ToolProgress {
+            key: self.key,
+            snapshot,
+        });
+    }
+}
+
 pub enum AgentActorMessage {
     Command(AgentCommand),
     /// A domain event reported by the model step identified by the `Uuid`.
@@ -120,6 +145,10 @@ pub enum AgentActorMessage {
     ToolInputPrepared {
         key: ToolInvocationKey,
         data: Result<BeforeToolUseData, HookError>,
+    },
+    ToolProgress {
+        key: ToolInvocationKey,
+        snapshot: String,
     },
     ToolFinished {
         key: ToolInvocationKey,
@@ -301,6 +330,24 @@ impl Actor for AgentActor {
                 if let Err(e) = self.handle_tool_input_prepared(key, data, ctx).await {
                     let _ = self.handle_session_error(e).await;
                     return ControlFlow::Break(());
+                }
+            }
+
+            AgentActorMessage::ToolProgress { key, snapshot } => {
+                if let TurnState::RunningTools {
+                    pending, cancel, ..
+                } = &self.turn
+                    && !cancel.is_cancelled()
+                    && let Some(invocation) = pending.get(&key.invocation_id)
+                    && invocation.key == key
+                    && let InvocationState::Executing { effective } = &invocation.state
+                {
+                    self.log.publish_live(LiveEvent::ToolExecutionUpdated {
+                        step_id: key.step_id,
+                        invocation_id: key.invocation_id,
+                        tool_call_id: effective.id.clone(),
+                        snapshot,
+                    });
                 }
             }
 
@@ -1107,8 +1154,12 @@ impl AgentActor {
         let policy_context = self.config.policy_context.clone();
 
         tokio::spawn(async move {
+            let progress = ToolProgress {
+                key,
+                mailbox: mailbox.downgrade(),
+            };
             let result = policy_engine
-                .execute(&prepared_call, cancel, &policy_context)
+                .execute_with_progress(&prepared_call, cancel, &policy_context, Some(&progress))
                 .await;
             let _ = mailbox
                 .send(AgentActorMessage::ToolFinished { key, result })
@@ -1406,7 +1457,8 @@ impl AgentSession {
 
     async fn spawn_initialized(actor: AgentActor, name: String, description: String) -> Self {
         let id = actor.id;
-        let runtime = spawn_actor(actor, 100).await;
+        // Keep the original 100 slots available alongside one optional snapshot.
+        let runtime = spawn_actor(actor, 100 + 1).await;
 
         Self {
             id,
@@ -2411,6 +2463,43 @@ mod tests {
         );
         assert_eq!(outcome, Some(ToolOutcome::PolicyDenied));
         session.close().await.unwrap();
+    }
+
+    #[test]
+    fn tool_progress_never_queues_behind_control_or_uses_its_budget() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(3);
+        let key = ToolInvocationKey {
+            turn_id: TurnId::new(),
+            step_id: StepId::new(),
+            invocation_id: ToolInvocationId::new(),
+            generation: Generation::new(),
+        };
+        let progress = ToolProgress {
+            key,
+            mailbox: tx.downgrade(),
+        };
+        for _ in 0..1000 {
+            progress.report("中".repeat(500));
+        }
+        assert_eq!(tx.capacity(), 2);
+        let control = || {
+            AgentActorMessage::Step(
+                key.step_id,
+                AgentEvent::ModelStepStarted {
+                    step_id: key.step_id,
+                },
+            )
+        };
+        assert!(tx.try_send(control()).is_ok());
+        assert!(tx.try_send(control()).is_ok());
+        progress.report("full".into());
+        assert!(
+            matches!(rx.try_recv(),Ok(AgentActorMessage::ToolProgress{snapshot,..}) if snapshot.len()<=1024)
+        );
+        progress.report("busy".into());
+        assert_eq!(tx.capacity(), 1);
+        drop(rx);
+        progress.report("closed".into());
     }
 
     #[tokio::test]

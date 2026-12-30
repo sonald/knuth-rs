@@ -67,10 +67,12 @@ pub enum LiveEvent {
         tool_name: String,
         arguments: serde_json::Map<String, serde_json::Value>,
     },
+    /// Latest display snapshot for a running invocation. May be skipped or replaced.
     ToolExecutionUpdated {
         step_id: StepId,
+        invocation_id: ToolInvocationId,
         tool_call_id: String,
-        delta: String,
+        snapshot: String,
     },
     ToolExecutionEnded {
         step_id: StepId,
@@ -206,13 +208,13 @@ impl std::fmt::Display for LiveEvent {
             }
             LiveEvent::ToolExecutionUpdated {
                 step_id,
-                tool_call_id,
-                delta,
+                invocation_id,
+                ..
             } => {
                 write!(
                     f,
-                    "ToolExecutionUpdated(step_id={}, tool_call_id={tool_call_id}, delta={delta:?})",
-                    step_id.short(),
+                    "ToolExecutionUpdated(step_id={}, invocation_id={invocation_id})",
+                    step_id.short()
                 )
             }
             LiveEvent::ToolExecutionEnded {

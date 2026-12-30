@@ -74,6 +74,17 @@ impl PolicyEngineTrait for DefaultPolicyEngine {
         cancel: CancellationToken,
         ctx: &PolicyContext,
     ) -> ToolResult {
+        self.execute_with_progress(tool_call, cancel, ctx, None)
+            .await
+    }
+
+    async fn execute_with_progress(
+        &self,
+        tool_call: &ToolCall,
+        cancel: CancellationToken,
+        ctx: &PolicyContext,
+        progress: Option<&knuth_agent::ToolProgress>,
+    ) -> ToolResult {
         let Some(tool) = self.tool_registry.get(tool_call.name.as_str()) else {
             return ToolResult {
                 outcome: ToolOutcome::Error,
@@ -91,7 +102,9 @@ impl PolicyEngineTrait for DefaultPolicyEngine {
             Decision::Allow => {}
         }
 
-        let result = tool.execute(tool_call.arguments.clone(), cancel).await;
+        let result = tool
+            .execute_with_progress(tool_call.arguments.clone(), cancel, progress)
+            .await;
 
         match result {
             Ok(result) => result,

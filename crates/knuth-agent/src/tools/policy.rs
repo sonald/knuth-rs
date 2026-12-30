@@ -2,7 +2,7 @@ use ai::{Tool, ToolCall};
 use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 
-use crate::ToolResult;
+use crate::{ToolProgress, ToolResult};
 
 #[derive(Clone, Debug, Default)]
 pub struct PolicyContext {}
@@ -16,4 +16,15 @@ pub trait PolicyEngineTrait: Send + Sync {
         cancel: CancellationToken,
         ctx: &PolicyContext,
     ) -> ToolResult;
+
+    /// Existing engines opt out of ephemeral display updates by default.
+    async fn execute_with_progress(
+        &self,
+        tool_call: &ToolCall,
+        cancel: CancellationToken,
+        ctx: &PolicyContext,
+        _progress: Option<&ToolProgress>,
+    ) -> ToolResult {
+        self.execute(tool_call, cancel, ctx).await
+    }
 }

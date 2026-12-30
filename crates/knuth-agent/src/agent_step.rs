@@ -591,6 +591,7 @@ mod tests {
                     assert_eq!(*step_id, expected_step_id);
                 }
                 AgentActorMessage::Command(_) => panic!("unexpected actor command"),
+                AgentActorMessage::ToolProgress { .. } => panic!("unexpected tool progress"),
                 AgentActorMessage::ToolFinished { .. } => panic!("unexpected ToolFinished"),
                 AgentActorMessage::ToolInputPrepared { .. } => {
                     panic!("unexpected ToolInputPrepared")
