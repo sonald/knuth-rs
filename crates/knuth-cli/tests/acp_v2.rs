@@ -958,3 +958,148 @@ async fn acp_v2_changing_mode_revokes_pending_grants_and_applies_before_active_r
     );
     editor.eof().await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_v2_edit_test_and_continue_in_both_terminal_and_editor() {
+    use std::process::Stdio;
+    use tokio::{
+        io::AsyncWriteExt,
+        time::{Duration, timeout},
+    };
+    let (home, listener) = fixture().await;
+    let dir = home.path().canonicalize().unwrap();
+    let path = dir.join("limits.sh");
+    std::fs::write(&path, "within_limit() { (( $1 < 10 )); }\n").unwrap();
+    std::fs::write(dir.join("test.sh"), concat!(
+        "source ./limits.sh\n",
+        "within_limit 10 && ! within_limit 11 && printf 'both limits verified\\n' && printf x >> runs\n"
+    )).unwrap();
+    let mut editor = Editor::start(&dir, &listener, "ask").await;
+    let sid = editor.create(2, &dir).await;
+    let prompt = "Fix the inclusive limit and run test.sh";
+    editor.prompt(3, &sid, prompt, "work").await;
+    let receipt = editor.result(3).await;
+    Model::next(&listener)
+        .await
+        .tools(&[("read_file", json!({"path":"limits.sh"}))])
+        .await;
+    let read = editor.until(|m| update(m)["status"] == "completed").await;
+    let version = update(&read)["rawOutput"]
+        .as_str()
+        .unwrap()
+        .lines()
+        .find_map(|s| s.strip_prefix("Version: "))
+        .unwrap();
+    let model = Model::next(&listener).await;
+    assert!(model.body["messages"].to_string().contains(version));
+    model
+        .tools(&[(
+            "edit_file",
+            json!({
+                "path":"limits.sh","expected_version":version,
+                "edits":[{"old_string":"$1 < 10","new_string":"$1 <= 10"}]
+            }),
+        )])
+        .await;
+    let edit = editor.permission().await;
+    assert_eq!(edit["params"]["subject"]["toolCall"]["name"], "edit_file");
+    assert!(std::fs::read_to_string(&path).unwrap().contains("$1 < 10"));
+    editor.allow(&edit).await;
+    let changed = editor.until(|m| update(m)["status"] == "completed").await;
+    let diff = &update(&changed)["content"][1];
+    assert_eq!(diff["type"], "diff");
+    assert_eq!(diff["changes"][0]["path"], json!(path));
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "within_limit() { (( $1 <= 10 )); }\n"
+    );
+    Model::next(&listener)
+        .await
+        .tools(&[("bash", json!({"command":"bash test.sh"}))])
+        .await;
+    let run = editor.permission().await;
+    assert!(!dir.join("runs").exists());
+    assert_eq!(
+        run["params"]["subject"]["toolCall"]["rawInput"]["command"],
+        "bash test.sh"
+    );
+    editor.allow(&run).await;
+    let mut model = Model::next(&listener).await;
+    assert!(
+        model.body["messages"]
+            .to_string()
+            .contains("both limits verified")
+    );
+    model
+        .text("Fixed the boundary and tested both cases.")
+        .await;
+    model.finish().await;
+    assert_eq!(editor.state(&sid, "idle").await["stopReason"], "end_turn");
+    editor.close(4, &sid).await;
+    editor.eof().await;
+
+    let listed = acp::cli(&dir, &listener, "read-only")
+        .args(["sessions", "--preview", "--search", "inclusive"])
+        .output()
+        .await
+        .unwrap();
+    assert!(listed.status.success());
+    let stdout = String::from_utf8(listed.stdout).unwrap();
+    assert!(
+        stdout.contains(sid.as_str().unwrap()) && stdout.contains(prompt),
+        "{stdout}"
+    );
+    let mut chat = acp::cli(&dir, &listener, "read-only")
+        .args(["chat", "--resume", sid.as_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    chat.stdin
+        .take()
+        .unwrap()
+        .write_all(b"Explain the change\n")
+        .await
+        .unwrap();
+    let mut model = Model::next(&listener).await;
+    let context = model.body["messages"].to_string();
+    assert!(context.contains("Explain the change") && context.contains("both limits verified"));
+    model.text("Ten is now allowed.").await;
+    model.finish().await;
+    let result = timeout(Duration::from_secs(10), chat.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(result.status.success());
+    assert!(
+        String::from_utf8(result.stdout)
+            .unwrap()
+            .contains("Ten is now allowed.")
+    );
+
+    let mut editor = Editor::start(&dir, &listener, "ask").await;
+    editor
+        .request(
+            2,
+            "session/resume",
+            json!({"cwd":dir,"sessionId":sid,"replayFrom":{"type":"start"}}),
+        )
+        .await;
+    editor.result(2).await;
+    let history = json!(editor.seen).to_string();
+    assert!(history.contains("Ten is now allowed.") && history.contains("Explain the change"));
+    let completed: Vec<_> = editor
+        .seen
+        .iter()
+        .map(update)
+        .filter(|u| u["status"] == "completed")
+        .collect();
+    assert_eq!(completed.len(), 3);
+    assert_eq!(completed[1]["content"][1], *diff);
+    editor.prompt(3, &sid, prompt, "work").await;
+    assert_eq!(editor.result(3).await, receipt);
+    editor.close(4, &sid).await;
+    assert_eq!(std::fs::read_to_string(dir.join("runs")).unwrap(), "x");
+    editor.eof().await;
+}

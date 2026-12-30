@@ -17,27 +17,33 @@ pub struct Editor {
     pub seen: Vec<Value>,
 }
 
+pub fn cli(home: &Path, listener: &TcpListener, policy: &str) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_knuth-cli"));
+    command
+        .current_dir(home)
+        .env_clear()
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home)
+        .env("APPDATA", home)
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("KNUTH_MODEL", "anthropic/claude-haiku-4-5-20251001")
+        .env("KNUTH_API_KEY", "test")
+        .envs((!policy.is_empty()).then_some(("KNUTH_POLICY_MODE", policy)))
+        .env(
+            "KNUTH_BASE_URL",
+            format!("http://{}", listener.local_addr().unwrap()),
+        )
+        .kill_on_drop(true);
+    command
+}
+
 impl Editor {
     pub async fn start(home: &Path, listener: &TcpListener, policy: &str) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_knuth-cli"))
+        let mut child = cli(home, listener, policy)
             .arg("acp")
-            .current_dir(home)
-            .env_clear()
-            .env("HOME", home)
-            .env("XDG_CONFIG_HOME", home)
-            .env("APPDATA", home)
-            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-            .env("KNUTH_MODEL", "anthropic/claude-haiku-4-5-20251001")
-            .env("KNUTH_API_KEY", "test")
-            .envs((!policy.is_empty()).then_some(("KNUTH_POLICY_MODE", policy)))
-            .env(
-                "KNUTH_BASE_URL",
-                format!("http://{}", listener.local_addr().unwrap()),
-            )
             .env("RUST_LOG", "info")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .kill_on_drop(true)
             .spawn()
             .unwrap();
         let output = BufReader::new(child.stdout.take().unwrap()).lines();
