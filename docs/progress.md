@@ -4,9 +4,9 @@
 
 ## 当前事项
 
-- **基线**　交接文档 D1 `528bfbc` 与权限改动 P3A `6153012` 已推送并验收。P4A 从 P3A 开始。
-- **已批准范围**　P4A 仅含 write_file 参数的实时预览、测试和相关文档。用 `git log -1 --diff-filter=A --format=%H -- crates/knuth-agent/src/agent_step/preview.rs` 定位提交。直查远端 work 历史包含它即表示已发布、授权结束。
-- **下一步**　搜索与目录探索、diff、Bash 实时输出、长上下文和 Loop 出错后继续均为候选，尚无下一项授权。11B 和 12D-2 暂缓，11B-1 已否决。
+- **基线**　P4A `8d5a6f5` 已推送并验收。F2 从此开始。
+- **已批准范围**　更新开发约定，连续实现并验收只读探索（list_dir、glob、grep 配合 read_file），每个原子提交验证后推送 work。已更新审批与提交单位，工具尚待实施。
+- **下一步**　完成 F2 后只评审 F3 可靠文件编辑（过期版本与 diff），尚未授权实施。11B 和 12D-2 暂缓，11B-1 已否决。
 
 只在这里简记当前范围、进度和下一步。用户确认才算已批准，部分实施要注明缺口。已提交只说明有本地提交，已推送需远端证据。历史批准不延伸到新任务，后续功能或语义变化随同一提交更新相关条目，不追加逐轮日志。
 
@@ -25,7 +25,7 @@
 | P2 管道输出和等待归属 | `e948537` | `only_the_consuming_turn` |
 | F1 默认注册表文件修改互斥 | `7c6eb6b` | `tools::fs::tests::mutations`、`sqlite_same_step_edits` |
 | P3A 按工具能力限制 AcceptEdits | `6153012` | `policy_checks_all_capabilities`、`accept_edits_denials` |
-| P4A TUI 文件写入参数预览 | 见当前事项 | `preview` |
+| P4A TUI 文件写入参数预览 | `8d5a6f5` | `preview` |
 
 ## 证据及限制
 
