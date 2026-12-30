@@ -113,7 +113,22 @@ impl AfterToolUseHook for OutputOffloadHook {
         let saved_path = self.save_original(ctx, content).await;
 
         // 5) 执行截断
-        let truncated = truncate(content, &self.config, saved_path.as_deref());
+        // Keep the file identity and version outside the truncatable body,
+        // even under Tail. The digest covers bytes the model may never see.
+        let truncated = if current.tool_call.name == "read_file"
+            && let Some((end, _)) = content.match_indices('\n').nth(2)
+            && content
+                .lines()
+                .nth(1)
+                .is_some_and(|s| s.starts_with("Version: sha256:"))
+        {
+            let (header, body) = content.split_at(end + 1);
+            let mut config = self.config.clone();
+            config.max_bytes = config.max_bytes.saturating_sub(header.len());
+            format!("{header}{}", truncate(body, &config, saved_path.as_deref()))
+        } else {
+            truncate(content, &self.config, saved_path.as_deref())
+        };
 
         debug!(
             tool = current.tool_call.name,
@@ -282,6 +297,39 @@ mod tests {
                 thought_signature: None,
             },
             result: ToolResult { outcome, content },
+        }
+    }
+
+    #[tokio::test]
+    async fn versioned_reads_keep_metadata_for_every_offload_strategy() {
+        let dir = TempDir::new();
+        for strategy in [
+            TruncationStrategy::Head,
+            TruncationStrategy::Tail,
+            TruncationStrategy::HeadTail,
+        ] {
+            let ctx = test_context(dir.path().to_owned(), Some(ToolInvocationId::new()));
+            let hook = OutputOffloadHook::new(OffloadConfig {
+                strategy,
+                ..Default::default()
+            });
+            let header = format!(
+                "File(test) - Lines 1-200 of 300 total:\nVersion: sha256:{}\nEncoding: utf-8\n",
+                "a".repeat(64)
+            );
+            let mut view = test_view(
+                ToolOutcome::ExecSuccess,
+                format!("{header}{}", "012345678901234567890123456789\n".repeat(200)),
+            );
+            view.tool_call.name = "read_file".into();
+            let output = hook
+                .transform(&ctx, &view)
+                .await
+                .unwrap()
+                .modified
+                .unwrap()
+                .content;
+            assert!(output.starts_with(&header) && output.contains("truncated"));
         }
     }
 

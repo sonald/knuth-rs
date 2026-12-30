@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use encoding_rs::{Encoding, GB18030, UTF_8, UTF_16BE, UTF_16LE};
 use knuth_core::ToolOutcome;
 use once_cell::sync::Lazy;
+use sha2::{Digest, Sha256};
 use tokio::fs;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -15,6 +16,10 @@ use crate::{ToolCapabilities, ToolDescription, ToolError};
 use super::{AgentTool, ToolInput, ToolResult, required_string, required_string_allow_empty};
 
 const MAX_READ_BYTES: usize = 32 * 1024;
+
+pub(crate) fn file_version(raw: &[u8]) -> String {
+    format!("sha256:{:x}", Sha256::digest(raw))
+}
 
 pub struct ReadFileTool {}
 
@@ -49,12 +54,25 @@ impl AgentTool for ReadFileTool {
             })
         })? as usize;
 
-        let content = tokio::select! {
+        let raw = tokio::select! {
             _ = cancel_token.cancelled() => return Ok(ToolResult {
                 outcome: ToolOutcome::Cancelled,
                 content: "File read cancelled".to_string(),
             }),
-            result = fs::read_to_string(path) => result.map_err(|error| ToolError::Message(error.to_string()))?,
+            result = fs::read(path) => result.map_err(|error| ToolError::Message(error.to_string()))?,
+        };
+        let version = file_version(&raw);
+        let (content, encoding) = decode_text(&raw)?;
+        let endings = match (
+            content.contains("\r\n"),
+            content
+                .split_inclusive('\n')
+                .any(|s| s.ends_with('\n') && !s.ends_with("\r\n")),
+        ) {
+            (true, true) => "mixed CRLF/LF",
+            (true, false) => "CRLF",
+            (false, true) => "LF",
+            _ => "none",
         };
         let lines: Vec<&str> = content.split_inclusive('\n').collect();
         let selected = lines.iter().skip(offset - 1).take(limit);
@@ -87,7 +105,7 @@ impl AgentTool for ReadFileTool {
             ));
         }
 
-        if rendered.is_empty() {
+        if rendered.is_empty() && !(lines.is_empty() && offset == 1) {
             return Ok(ToolResult {
                 outcome: ToolOutcome::Error,
                 content: format!(
@@ -97,12 +115,16 @@ impl AgentTool for ReadFileTool {
             });
         }
 
-        let end_line = offset + rendered.len() - 1;
+        let end_line = offset - 1 + rendered.len();
+        let start_line = offset.min(end_line);
         Ok(ToolResult {
             outcome: ToolOutcome::ExecSuccess,
             content: format!(
-                "File({path}) - Lines {offset}-{end_line} of {} total:\n{}",
+                "File({}) - Lines {start_line}-{end_line} of {} total:\nVersion: {version}\nEncoding: {} ({endings}, final newline: {})\n{}",
+                path.escape_debug(),
                 lines.len(),
+                encoding.name,
+                content.ends_with('\n'),
                 rendered.join("\n")
             ),
         })
@@ -462,6 +484,40 @@ mod tests {
 
     fn temp_path(name: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("knuth-agent-{}-{name}", Uuid::new_v4()))
+    }
+
+    #[tokio::test]
+    async fn versioned_reads_hash_whole_original_bytes_including_bom_and_line_endings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings");
+        for raw in [
+            b"".as_slice(),
+            b"\xef\xbb\xbfalpha\r\nbeta\r\n",
+            b"alpha\nbeta\n",
+            b"\xff\xfea\0\r\0\n\0b\0",
+            b"\xfe\xff\0a\0\n\0b",
+            b"\xc4\xe3\xba\xc3\nbeta",
+        ] {
+            fs::write(&path, raw).await.unwrap();
+            let result = ReadFileTool {}
+                .execute(
+                    input(json!({"path":path, "offset":if raw.is_empty(){1}else{2}, "limit":1})),
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            assert!(result.outcome.is_success());
+            let expected = if raw.is_empty() {
+                "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_owned()
+            } else {
+                assert!(result.content.contains("   2: b"), "{}", result.content);
+                file_version(raw)
+            };
+            assert_eq!(
+                result.content.lines().nth(1).unwrap(),
+                format!("Version: {expected}")
+            );
+        }
     }
 
     #[tokio::test]

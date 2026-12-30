@@ -154,7 +154,16 @@ fn summarize_read_file(result: &str) -> Option<String> {
     let (_path, after) = rest.split_once(") - Lines ")?;
     let (range, total_part) = after.split_once(" of ")?;
     let total = total_part.strip_suffix(" total:")?;
-    Some(format!("Read lines {range} of {total}"))
+    let mut summary = format!("Read lines {range} of {total}");
+    if let Some(version) = result
+        .lines()
+        .nth(1)
+        .filter(|s| s.starts_with("Version: sha256:"))
+    {
+        summary.push('\n');
+        summary.push_str(version);
+    }
+    Some(summary)
 }
 
 fn summarize_exec(result: &str) -> String {
