@@ -24,6 +24,16 @@
 
 [恢复检查](../crates/knuth-agent/src/event_log/recovery.rs) 可在未启动 Session 时读取证据。区分未提出、已提出未请求、已请求但结果未知和已有有效回执。已有结果直接使用，缺结果时外部操作可能已经成功，禁止据此重试。12B 对缺必要回执或矛盾证据阻止恢复。历史进度、能否打开、是否调度旧输入、是否授权执行分别判断。新 Actor 空闲或 `SessionEnded(Success)` 均不证明前一轮完成，未结束 Turn 也不一律阻塞。
 
+## F2 只读代码探索
+
+[默认注册表](../crates/knuth-agent/src/tools/tools.rs)将[三个工具](../crates/knuth-agent/src/tools/explore.rs)声明为 READ_FILE。ReadOnly 与 AcceptEdits 均可探索，无需开放命令执行。沿用 read_file 的路径基准（进程当前目录，允许绝对路径），不提供文件沙箱。
+
+- `list_dir` 按名称列出一层，含隐藏和被忽略的名称，区分 dir、file、symlink、other。递归搜索按名称排序后深度优先，不跟随遇到的链接，拒绝把链接作为直接搜索根。显式路径的父组件仍由系统解析。
+- `glob` 的 pattern 不带 `/` 时匹配任意深度文件名，带 `/` 时匹配相对搜索根的路径，`**` 可跨目录。递归遵循 .ignore 和 .gitignore（含上级，无需 Git 仓库），关闭全局 Git 忽略和 info/exclude，默认跳过隐藏项、target、node_modules。显式指定根可单独探索。
+- `grep` 的 pattern 默认区分大小写、按字面量逐行匹配，`regex=true` 启用 Rust 正则。用 path 指定目录或单文件，glob 进一步限制范围。每个命中行返回首个匹配附近最多 240 字节的片段（另加省略号），把结果的 path、line 直接传给 read_file 的 path、offset。行号从 1 开始，读取仍受原有 UTF-8 和 32 KiB 限制。
+- 模式各限 1,024 字节。每页最多 50 条、4,000 字节（含 JSON，适配默认输出 Hook）。有 next_offset 就以同参数更新 offset 重查，目录变化可能导致重复或漏项。每次最多处理 20,000 个过滤后的子项（单目录排序仍需枚举该层），grep 扫描预算为 32 MiB，跳过超过 1 MiB、含 NUL 或非 UTF-8 的文件。incomplete 提示预算耗尽或跳过内容，缩小目录或 glob 后重查，不能据空页断言无匹配。取消时丢弃部分结果，阻塞任务在遍历项和行间检查，不能打断系统调用或目录排序。
+- 复用 Policy、回执和重放，无索引或持久游标。只有重扫成本实际妨碍日常定位时才重评。
+
 ## 产品决定与重评条件
 
 | 事项 | 当前选择与理由 | 何时重评 |

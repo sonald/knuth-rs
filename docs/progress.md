@@ -4,9 +4,9 @@
 
 ## 当前事项
 
-- **基线**　P4A `8d5a6f5` 已推送并验收。F2 从此开始。
-- **已批准范围**　更新开发约定，连续实现并验收只读探索（list_dir、glob、grep 配合 read_file），每个原子提交验证后推送 work。已更新审批与提交单位，工具尚待实施。
-- **下一步**　完成 F2 后只评审 F3 可靠文件编辑（过期版本与 diff），尚未授权实施。11B 和 12D-2 暂缓，11B-1 已否决。
+- **基线**　P4A `8d5a6f5` 已验收，开发约定 `8643b5c` 已推送。按完整功能审批，每个原子提交验证后推送 work。
+- **已批准范围**　F2 只读探索，含工具、测试与文档。用 `git log -1 --diff-filter=A --format=%H -- crates/knuth-kit/tests/exploration.rs` 定位实现。直查远端 work 历史包含它即表示已发布、授权结束。
+- **下一步**　F3 可靠文件编辑（过期版本与 diff）仅提案，尚未授权实施。11B 和 12D-2 暂缓，11B-1 已否决。
 
 只在这里简记当前范围、进度和下一步。用户确认才算已批准，部分实施要注明缺口。已提交只说明有本地提交，已推送需远端证据。历史批准不延伸到新任务，后续功能或语义变化随同一提交更新相关条目，不追加逐轮日志。
 
@@ -26,6 +26,7 @@
 | F1 默认注册表文件修改互斥 | `7c6eb6b` | `tools::fs::tests::mutations`、`sqlite_same_step_edits` |
 | P3A 按工具能力限制 AcceptEdits | `6153012` | `policy_checks_all_capabilities`、`accept_edits_denials` |
 | P4A TUI 文件写入参数预览 | `8d5a6f5` | `preview` |
+| F2 目录、文件模式与内容搜索 | 见当前事项 | `exploration` |
 
 ## 证据及限制
 
@@ -36,3 +37,4 @@
 - **F1，已实测。** `e948537` 基线 402 项通过。屏障使同 Step 两次编辑都读到 `timeout=30 retries=2`，SQLite 两条成功回执却只留下 `timeout=30 retries=5`。修复后 Faux 与 SQLite 核对得到 `timeout=60 retries=5`。两种获锁顺序、冲突、取消、丢弃等待任务和失败释放均验证，工作区 406 项通过。互斥不保证模型顺序，取消不能证明未写入。
 - **P3A，已实测。** 修复前 Bash 和 Python 均写出临时标记并返回成功。修复后四种模式各验证 16 种能力组合，拒绝项均未进入工具实现。Faux 与 SQLite 验证同一 Turn 中两条拒绝回执和四条成功回执，继续编辑、读取、加载 Skill 并完成回答。以更宽权限重开后回执不变，未重做工具。
 - **P4A，已实测。** 仓库外 Faux 分片与真实 PTY 在 JSON 闭合前从仅显示 Working 变为显示文件名、正文开头和参数字节数（46 至 20,046）。取消、断流、报错均未派发，正常完成只写一次，管道和 SQLite 恢复无临时预览。本地 SSE 验证 Anthropic 残缺 JSON 不派发、ReadOnly 拒绝后继续，Responses 两组交错参数对应各自文件与回执。工作区 412 项通过。
+- **F2，已实测。** [Faux 集成测试](../crates/knuth-kit/tests/exploration.rs)在 ReadOnly、AcceptEdits 下各跑一轮 SQLite 会话。目录错误后继续，从列表取目录查测试文件，从错误文本搜索结果取随机源码路径和行号给 read_file，再从源码提取符号查两处引用。每轮 7 步、6 条有效回执，未调用 Bash 或 Python。工作区 420 项通过。Faux 根据真实上下文构造下一次调用，未验证真实模型的自主选择。

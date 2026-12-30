@@ -1,4 +1,5 @@
 pub mod bash;
+mod explore;
 pub mod fs;
 pub mod python;
 #[allow(clippy::module_inception)]
