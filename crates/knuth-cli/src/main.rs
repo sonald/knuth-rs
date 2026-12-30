@@ -411,6 +411,7 @@ impl CliRenderer {
                     }
                 }
             }
+            LiveEvent::ToolArgumentPreviews { .. } => {}
             LiveEvent::AssistantMessageTextStarted { .. }
             | LiveEvent::ToolExecutionUpdated { .. } => {
                 debug!("Live: {}", format!("{event}").dark_yellow());

@@ -127,11 +127,22 @@ impl EventLog {
 
     /// Fans a progress notification out to subscribers without persisting it.
     pub fn publish_live(&mut self, event: LiveEvent) {
+        if matches!(event, LiveEvent::ToolArgumentPreviews { .. }) {
+            self.subscriptions.retain(|tx| {
+                if tx.capacity() == tx.max_capacity() {
+                    let _ = tx.try_send(SessionEvent::Live(event.clone()));
+                }
+                !tx.is_closed()
+            });
+            return;
+        }
         self.notify_subscriptions(SessionEvent::Live(event));
     }
 
     pub fn subscribe(&mut self, buffer: usize) -> AgentSubscription {
-        let (tx, rx) = mpsc::channel(buffer);
+        // Only enqueue previews on an empty channel. At most one can be
+        // outstanding, so one extra slot preserves the original event budget.
+        let (tx, rx) = mpsc::channel(buffer + 1);
         self.subscriptions.push(tx);
         AgentSubscription::new(rx)
     }
@@ -580,6 +591,47 @@ mod tests {
         let received = received.as_durable().expect("committed events are durable");
         assert_eq!(received.stream_seq, stored.stream_seq);
         assert_eq!(received.hash, stored.hash);
+    }
+
+    #[tokio::test]
+    async fn preview_bursts_preserve_the_full_subscription_budget() {
+        let mut log = mk_log();
+        let mut slow = log.subscribe(2);
+        let step_id = StepId::new();
+        let burst = |log: &mut EventLog| {
+            for _ in 0..1000 {
+                log.publish_live(LiveEvent::ToolArgumentPreviews {
+                    step_id,
+                    previews: vec![],
+                });
+            }
+        };
+        burst(&mut log);
+        log.commit(AgentEvent::ModelStepStarted { step_id })
+            .await
+            .unwrap();
+        burst(&mut log);
+        log.commit(AgentEvent::ModelStepEnded {
+            step_id,
+            reason: knuth_core::ModelStepEndReason::Cancelled,
+            assistant_message: None,
+        })
+        .await
+        .unwrap();
+        burst(&mut log);
+
+        assert!(slow.next().await.unwrap().as_live().is_some());
+        let stored_events = log.store.range(0, 3).await.unwrap();
+        assert_eq!(stored_events.len(), 2);
+        for stored in stored_events {
+            assert_eq!(
+                slow.next().await.unwrap().as_durable().unwrap().hash,
+                stored.hash
+            );
+        }
+        assert_eq!(log.subscriptions.len(), 1);
+        burst(&mut log);
+        assert!(slow.next().await.unwrap().as_live().is_some());
     }
 
     #[tokio::test]

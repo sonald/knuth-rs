@@ -65,22 +65,7 @@ pub(crate) async fn list_sessions(preview: bool) -> Result<()> {
 }
 
 fn single_line(text: &str) -> String {
-    // Treat terminal controls and bidi overrides as separators, including C1 controls.
-    let words = text
-        .split(|c: char| {
-            c.is_whitespace()
-                || c.is_control()
-                || matches!(c, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-        })
-        .filter(|word| !word.is_empty());
-    let mut chars = words
-        .flat_map(|word| std::iter::once(' ').chain(word.chars()))
-        .skip(1);
-    let mut line: String = chars.by_ref().take(64).collect();
-    if chars.next().is_some() {
-        line.push('…');
-    }
-    line
+    crate::output::preview_line(text, 64)
 }
 
 #[cfg(test)]

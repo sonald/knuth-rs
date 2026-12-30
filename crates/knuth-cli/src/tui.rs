@@ -22,8 +22,8 @@ use futures::StreamExt;
 use knuth_agent::{
     DispatchFailure, InputEcho, ResumeTranscript, TranscriptEntry, harness::AgentSession,
 };
-use knuth_core::ids::{MessageId, TurnId};
-use knuth_core::{AgentEvent, AgentSubscription, LiveEvent, SessionEvent};
+use knuth_core::ids::{MessageId, StepId, TurnId};
+use knuth_core::{AgentEvent, AgentSubscription, LiveEvent, SessionEvent, ToolArgumentPreview};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use unicode_width::UnicodeWidthChar;
@@ -904,6 +904,8 @@ struct Turn {
     id: TurnId,
     started: Instant,
     thinking: Option<String>,
+    step: Option<StepId>,
+    drafts: Vec<ToolArgumentPreview>,
     tools: Vec<ToolRow>,
     cancel_requested: bool,
 }
@@ -1078,9 +1080,25 @@ impl App {
                         id: *turn_id,
                         started: Instant::now(),
                         thinking: None,
+                        step: None,
+                        drafts: Vec::new(),
                         tools: Vec::new(),
                         cancel_requested: false,
                     });
+                }
+                AgentEvent::ModelStepStarted { step_id } => {
+                    if let Some(turn) = &mut self.turn {
+                        turn.step = Some(*step_id);
+                        turn.drafts.clear();
+                    }
+                }
+                AgentEvent::ModelStepEnded { step_id, .. } => {
+                    if let Some(turn) = &mut self.turn
+                        && turn.step == Some(*step_id)
+                    {
+                        turn.step = None;
+                        turn.drafts.clear();
+                    }
                 }
                 AgentEvent::PendingInputWithdrawn { message_id } => {
                     self.discard_inputs(&[*message_id]);
@@ -1129,6 +1147,14 @@ impl App {
                 }
                 self.screen
                     .push(&format!("* Thinking:\n{content}\n"), Color::Blue);
+            }
+            LiveEvent::ToolArgumentPreviews { step_id, previews } => {
+                if let Some(turn) = &mut self.turn
+                    && turn.step == Some(*step_id)
+                    && !turn.cancel_requested
+                {
+                    turn.drafts.clone_from(previews);
+                }
             }
             LiveEvent::ToolExecutionStarted {
                 tool_call_id,
@@ -1200,6 +1226,16 @@ impl App {
                 }
             }
             lines.push(line);
+            for draft in turn.drafts.iter().take(MAX_TOOL_ROWS) {
+                let path = draft.path.as_deref().unwrap_or("…");
+                let snippet = draft.snippet.as_deref().unwrap_or_default();
+                let row = format!(
+                    "Preparing {} · {} B args · {path}  {snippet}",
+                    draft.tool_name, draft.argument_bytes
+                );
+                let row = crate::output::preview_line(&row, width);
+                lines.push(vec![fit(&row, width.saturating_sub(1)).dark_grey()]);
+            }
             for tool in turn.tools.iter().take(MAX_TOOL_ROWS) {
                 lines.push(vec![
                     fit(&format!("  ⎿ {}", tool.label), width.saturating_sub(1)).cyan(),
@@ -1376,7 +1412,12 @@ pub async fn run(
                     }
                     let ids = app.queued.iter().map(|input| input.id).collect();
                     match session.interrupt(turn.id, ids).await {
-                        Ok(matched) => turn.cancel_requested = matched,
+                        Ok(matched) => {
+                            turn.cancel_requested = matched;
+                            if matched {
+                                turn.drafts.clear();
+                            }
+                        }
                         Err(err) => app.screen.push(&format!("Interrupt failed: {err}\n"), Color::Red),
                     }
                 }
@@ -1432,6 +1473,54 @@ mod tests {
 
     fn durable(event: AgentEvent) -> SessionEvent {
         SessionEvent::Durable(knuth_core::StoredEvent::new(event, 0, None).unwrap())
+    }
+
+    #[test]
+    fn preview_only_appears_in_the_active_step_live_region() {
+        use knuth_core::ModelStepEndReason;
+        let mut app = queued_app(&[]);
+        app.on_agent_event(&durable(AgentEvent::AgentTurnStarted {
+            turn_id: TurnId::new(),
+            trigger_message_ids: vec![],
+            content: serde_json::from_value(serde_json::json!("go")).unwrap(),
+        }));
+        let step_id = StepId::new();
+        let draft = SessionEvent::Live(LiveEvent::ToolArgumentPreviews {
+            step_id,
+            previews: vec![ToolArgumentPreview {
+                content_index: 0,
+                tool_name: "write_file".into(),
+                argument_bytes: 420,
+                path: Some("a.html".into()),
+                snippet: Some("界\n\u{1b}]0;title\u{7}\u{202e}".into()),
+            }],
+        });
+        let rows = |app: &App| {
+            app.region(60, 20)
+                .0
+                .into_iter()
+                .flatten()
+                .map(|span| span.content().clone())
+                .collect::<String>()
+        };
+        app.on_agent_event(&durable(AgentEvent::ModelStepStarted { step_id }));
+        app.on_agent_event(&draft);
+        let live = rows(&app);
+        assert!(live.contains("Preparing write_file") && live.contains("420 B args"));
+        assert!(live.contains("a.html") && live.contains("界"));
+        assert!(!live.contains(['\x1b', '\n', '\x07', '\u{202e}']));
+        assert!(app.screen.committed.is_empty() && app.screen.pending.is_empty());
+        app.on_agent_event(&durable(AgentEvent::ModelStepEnded {
+            step_id,
+            reason: ModelStepEndReason::Error("broken".into()),
+            assistant_message: None,
+        }));
+        assert!(!rows(&app).contains("a.html"));
+        app.on_agent_event(&durable(AgentEvent::ModelStepStarted {
+            step_id: StepId::new(),
+        }));
+        app.on_agent_event(&draft);
+        assert!(!rows(&app).contains("a.html"));
     }
 
     #[test]

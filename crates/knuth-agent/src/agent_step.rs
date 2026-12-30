@@ -1,3 +1,5 @@
+mod preview;
+
 use std::ops::ControlFlow;
 
 use ai::{AssistantMessage, DoneReason, Model, StreamOptions, stream};
@@ -8,6 +10,7 @@ use knuth_core::{
     ids::{Generation, StepId},
 };
 use tokio::sync::mpsc;
+use tokio::time::{Duration, Instant, sleep};
 use tracing::debug;
 
 use crate::*;
@@ -24,6 +27,7 @@ pub enum AgentStepError {
 #[derive(Debug)]
 pub enum AgentStepActorMessage {
     StreamEvent(ai::AssistantMessageEvent),
+    FlushPreviews,
     StreamEnded,
     Cancel,
 }
@@ -36,6 +40,7 @@ struct AgentStepActor {
     step_id: StepId,
     generation: Generation,
 
+    previews: preview::Previews,
     step_reason: ModelStepEndReason,
     assistant_message: Option<AssistantMessage>,
 }
@@ -60,12 +65,27 @@ impl Actor for AgentStepActor {
 
         tokio::spawn(async move {
             let mut stream = stream(&model, &context, Some(&options));
+            // Flush a burst even if the provider pauses after the last fragment.
+            let flush = sleep(Duration::ZERO);
+            tokio::pin!(flush);
+            let mut pending = false;
             loop {
                 tokio::select! {
                     _ = shutdown.cancelled() => break,
+                    _ = &mut flush, if pending => {
+                        pending = false;
+                        if tx.send(AgentStepActorMessage::FlushPreviews).await.is_err() {
+                            break;
+                        }
+                    }
                     event = stream.next() => {
                         match event {
                             Some(event) => {
+                                if !pending && matches!(event, ai::AssistantMessageEvent::ToolCallDelta { .. }
+                                    | ai::AssistantMessageEvent::ToolCallEnd { .. }) {
+                                    flush.as_mut().reset(Instant::now() + Duration::from_millis(100));
+                                    pending = true;
+                                }
                                 if tx.send(AgentStepActorMessage::StreamEvent(event)).await.is_err() {
                                     break;
                                 }
@@ -94,6 +114,17 @@ impl Actor for AgentStepActor {
                     ControlFlow::Break(())
                 }
             },
+            AgentStepActorMessage::FlushPreviews => {
+                if let Some(previews) = self.previews.snapshot() {
+                    let _ = self.store_tx.try_send(AgentActorMessage::Live(
+                        LiveEvent::ToolArgumentPreviews {
+                            step_id: self.step_id,
+                            previews,
+                        },
+                    ));
+                }
+                ControlFlow::Continue(())
+            }
             AgentStepActorMessage::StreamEnded => {
                 // A stream that closes without a Done (or Error) event is a broken
                 // stream, not a successful step.
@@ -145,6 +176,7 @@ impl AgentStepActor {
             context,
             step_id,
             generation,
+            previews: preview::Previews::default(),
             step_reason: ModelStepEndReason::Success,
             assistant_message: None,
         }
@@ -253,11 +285,22 @@ impl AgentStepActor {
                 .await?;
             }
 
-            // ignore these events; they are handled by the harness after completion
-            // TODO: streaming tool calls need to be handled here?
-            ai::AssistantMessageEvent::ToolCallEnd { .. } => {}
-            ai::AssistantMessageEvent::ToolCallStart { .. } => {}
-            ai::AssistantMessageEvent::ToolCallDelta { .. } => {}
+            ai::AssistantMessageEvent::ToolCallStart {
+                content_index,
+                partial,
+            } => {
+                self.previews.start(content_index, &partial);
+            }
+            ai::AssistantMessageEvent::ToolCallDelta {
+                content_index,
+                delta,
+                ..
+            } => {
+                self.previews.delta(content_index, &delta);
+            }
+            ai::AssistantMessageEvent::ToolCallEnd { content_index, .. } => {
+                self.previews.end(content_index);
+            }
         }
 
         Ok(())
@@ -319,7 +362,6 @@ mod tests {
         ModelCost, Provider, StopReason, ToolCall, Usage,
     };
     use serde_json::Map;
-    use std::time::Duration;
     use tokio::time::timeout;
 
     fn mk_model() -> Model {
@@ -370,6 +412,66 @@ mod tests {
             StepId::new(),
             Generation::new(),
         )
+    }
+
+    #[tokio::test]
+    async fn write_file_preview_is_separate_from_the_final_call() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut step = mk_actor(tx);
+        let partial = mk_message(
+            StopReason::ToolUse,
+            vec![ai::providers::faux::faux_tool_call(
+                "write_file",
+                Map::new(),
+            )],
+        );
+        step.handle_event(AssistantMessageEvent::ToolCallStart {
+            content_index: 0,
+            partial: partial.clone(),
+        })
+        .await
+        .unwrap();
+        step.handle_event(AssistantMessageEvent::ToolCallDelta {
+            content_index: 0,
+            partial: partial.clone(),
+            delta: r#"{"path":"draft","content":"unfinished"#.into(),
+        })
+        .await
+        .unwrap();
+        let _ = step
+            .handle(
+                AgentStepActorMessage::FlushPreviews,
+                &mut test_actor_context(),
+            )
+            .await;
+        let Ok(AgentActorMessage::Live(LiveEvent::ToolArgumentPreviews { step_id, previews })) =
+            rx.try_recv()
+        else {
+            panic!("expected draft")
+        };
+        assert_eq!(step_id, step.step_id);
+        assert_eq!(previews[0].path.as_deref(), Some("draft"));
+        assert_eq!(previews[0].snippet.as_deref(), Some("unfinished"));
+        assert!(step.assistant_message.is_none());
+        let mut message = partial;
+        let ContentBlock::ToolCall(call) = &mut message.content[0] else {
+            unreachable!()
+        };
+        call.arguments.insert("path".into(), "final".into());
+        call.arguments
+            .insert("content".into(), "authoritative".into());
+        step.handle_event(AssistantMessageEvent::Done {
+            reason: DoneReason::ToolUse,
+            message,
+        })
+        .await
+        .unwrap();
+        let final_message = step.assistant_message.unwrap();
+        let ContentBlock::ToolCall(call) = &final_message.content[0] else {
+            unreachable!()
+        };
+        assert_eq!(call.arguments["path"], "final");
+        assert_eq!(call.arguments["content"], "authoritative");
     }
 
     #[tokio::test]

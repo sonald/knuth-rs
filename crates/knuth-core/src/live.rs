@@ -4,6 +4,16 @@ use serde::{Deserialize, Serialize};
 use crate::events::short_string;
 use crate::ids::*;
 
+/// Display-only estimates from a bounded JSON prefix. The index is local to one step.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolArgumentPreview {
+    pub content_index: usize,
+    pub tool_name: String,
+    pub argument_bytes: usize,
+    pub path: Option<String>,
+    pub snippet: Option<String>,
+}
+
 /// Ephemeral progress notifications for subscribers.
 ///
 /// Live events are fan-out only: they are never appended to the event store,
@@ -45,6 +55,12 @@ pub enum LiveEvent {
         content: String,
     },
 
+    /// Replace the step's draft rows. Discard them all on ModelStepEnded.
+    ToolArgumentPreviews {
+        step_id: StepId,
+        previews: Vec<ToolArgumentPreview>,
+    },
+
     ToolExecutionStarted {
         step_id: StepId,
         tool_call_id: String,
@@ -76,6 +92,7 @@ impl LiveEvent {
             LiveEvent::AssistantMessageThinkingCompleted { .. } => {
                 "AssistantMessageThinkingCompleted"
             }
+            LiveEvent::ToolArgumentPreviews { .. } => "ToolArgumentPreviews",
             LiveEvent::ToolExecutionStarted { .. } => "ToolExecutionStarted",
             LiveEvent::ToolExecutionUpdated { .. } => "ToolExecutionUpdated",
             LiveEvent::ToolExecutionEnded { .. } => "ToolExecutionEnded",
@@ -90,6 +107,7 @@ impl LiveEvent {
             | LiveEvent::AssistantMessageThinkingStarted { step_id, .. }
             | LiveEvent::AssistantMessageThinkingDelta { step_id, .. }
             | LiveEvent::AssistantMessageThinkingCompleted { step_id, .. }
+            | LiveEvent::ToolArgumentPreviews { step_id, .. }
             | LiveEvent::ToolExecutionStarted { step_id, .. }
             | LiveEvent::ToolExecutionUpdated { step_id, .. }
             | LiveEvent::ToolExecutionEnded { step_id, .. } => *step_id,
@@ -164,6 +182,14 @@ impl std::fmt::Display for LiveEvent {
                     "AssistantMessageThinkingCompleted(step_id={}, #{content_index}, content={})",
                     step_id.short(),
                     short_string(content)
+                )
+            }
+            LiveEvent::ToolArgumentPreviews { step_id, previews } => {
+                write!(
+                    f,
+                    "ToolArgumentPreviews(step_id={}, count={})",
+                    step_id.short(),
+                    previews.len()
                 )
             }
             LiveEvent::ToolExecutionStarted {

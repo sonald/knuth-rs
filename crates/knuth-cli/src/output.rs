@@ -111,6 +111,25 @@ fn string_arg<'a>(arguments: &'a Map<String, Value>, name: &str) -> Option<&'a s
     arguments.get(name).and_then(Value::as_str)
 }
 
+pub(crate) fn preview_line(text: &str, limit: usize) -> String {
+    // Treat terminal controls and bidi overrides as separators, including C1 controls.
+    let words = text
+        .split(|c: char| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(c, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+        .filter(|word| !word.is_empty());
+    let mut chars = words
+        .flat_map(|word| std::iter::once(' ').chain(word.chars()))
+        .skip(1);
+    let mut line: String = chars.by_ref().take(limit).collect();
+    if chars.next().is_some() {
+        line.push('…');
+    }
+    line
+}
+
 fn heading_preview(text: &str) -> String {
     let line = text
         .lines()
