@@ -1,5 +1,6 @@
 //! Drive the real stdin/stdout boundary and pause the local model at exact
 //! protocol boundaries. No API credentials, network provider or sleeps.
+mod content;
 mod history;
 #[cfg(unix)]
 mod tool_cancel;
@@ -43,7 +44,11 @@ pub fn cli(home: &Path, listener: &TcpListener, policy: &str) -> Command {
 
 impl Editor {
     pub async fn start(home: &Path, listener: &TcpListener, policy: &str) -> Self {
-        let mut child = cli(home, listener, policy)
+        Self::launch(cli(home, listener, policy)).await
+    }
+
+    async fn launch(mut command: Command) -> Self {
+        let mut child = command
             .arg("acp")
             .env("RUST_LOG", "info")
             .stdin(Stdio::piped())
