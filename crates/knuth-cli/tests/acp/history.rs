@@ -156,6 +156,55 @@ async fn acp_v2_delete_requires_ownership_stops_work_and_never_reopens() {
 }
 
 #[tokio::test]
+async fn acp_v2_lost_tool_receipt_blocks_resume_without_consuming_or_repeating_work() {
+    let (home, listener) = fixture().await;
+    let dir = home.path();
+    let mut editor = Editor::start(dir, &listener, "ask").await;
+    let sid = editor.create(2, dir).await;
+    editor.prompt(3, &sid, "write exactly once", "once").await;
+    editor.result(3).await;
+    Model::next(&listener)
+        .await
+        .tools(&[("write_file", json!({"path":"unconfirmed","content":"no"}))])
+        .await;
+    editor.permission().await;
+    editor.state(&sid, "requires_action").await;
+    // Kill the owner after the durable execution request, before it can
+    // commit a receipt. An EOF would instead cancel and drain the tool.
+    editor.kill().await;
+
+    let mut editor = Editor::start(dir, &listener, "ask").await;
+    editor
+        .request(
+            2,
+            "session/resume",
+            json!({"sessionId":sid,"cwd":dir,"replayFrom":{"type":"start"}}),
+        )
+        .await;
+    assert_eq!(editor.response(2).await["error"]["code"], -32603);
+    editor.prompt(3, &sid, "write exactly once", "once").await;
+    assert_eq!(editor.response(3).await["error"]["code"], -32002);
+    assert!(!editor.seen.iter().any(|m| m["method"] == "session/request_permission"
+        || m["method"] == "session/update"));
+    editor.request(4, "session/list", json!({})).await;
+    assert_eq!(editor.result(4).await["sessions"][0]["sessionId"], sid);
+    editor
+        .request(
+            5,
+            "session/set_title",
+            json!({"sessionId":sid,"title":"Needs review"}),
+        )
+        .await;
+    assert_eq!(editor.result(5).await["title"], "Needs review");
+    editor
+        .request(6, "session/delete", json!({"sessionId":sid}))
+        .await;
+    editor.result(6).await;
+    assert!(!dir.join("unconfirmed").exists());
+    editor.eof().await;
+}
+
+#[tokio::test]
 async fn acp_v2_list_pages_preserve_the_workspace_and_session_ids() {
     use std::collections::HashSet;
     let (home, listener) = fixture().await;
