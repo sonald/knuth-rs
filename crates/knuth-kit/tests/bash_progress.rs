@@ -268,9 +268,11 @@ async fn deny_or_cancel(mode: PolicyMode) -> anyhow::Result<()> {
     let mut cancelled = false;
     let mut outcomes = vec![];
     while let Some(event) = sub.next().await {
-        if let Some(LiveEvent::ToolExecutionUpdated { .. }) = event.as_live() {
+        if let Some(LiveEvent::ToolExecutionUpdated { snapshot, .. }) = event.as_live() {
             assert!(!denied);
-            if !cancelled {
+            // The first tick can report a spawned but still silent shell.
+            // Only stdout after "touch ran" establishes the side effect.
+            if !cancelled && snapshot.contains("running") {
                 session.cancel_current_turn().await?;
                 cancelled = true;
             }
