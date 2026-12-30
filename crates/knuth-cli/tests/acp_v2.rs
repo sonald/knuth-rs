@@ -508,3 +508,115 @@ async fn acp_v2_invalid_input_does_not_consume_the_key_or_poison_the_connection(
     assert_eq!(editor.result(21).await, receipt);
     editor.eof().await;
 }
+
+#[tokio::test]
+async fn acp_v2_local_commands_have_live_receipts_and_never_reach_the_model() {
+    let (home, listener) = fixture().await;
+    let root = home.path();
+    let skill = root.join(".agents/skills/sample");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: sample\ndescription: local test\n---\nprivate instructions",
+    )
+    .unwrap();
+    let mut editor = Editor::start(root, &listener, "ask").await;
+    editor.request(2, "session/new", json!({"cwd":root})).await;
+    let session = editor.result(2).await;
+    let sid = &session["sessionId"];
+    editor.state(sid, "idle").await;
+    for (i, (name, expected)) in [
+        ("help", "/usage"),
+        ("status", "claude-haiku"),
+        ("tools", "read_file"),
+        ("skills", "sample"),
+        ("usage", "unavailable"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(
+            session["availableCommands"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["type"] == "command" && c["name"] == name)
+        );
+        let id = 10 + 2 * i as u32;
+        editor.seen.clear();
+        let text = format!("/{name}");
+        editor.prompt(id, sid, &text, name).await;
+        let receipt = editor.result(id).await;
+        editor.state(sid, "running").await;
+        assert_eq!(editor.state(sid, "idle").await["stopReason"], "end_turn");
+        assert!(
+            editor
+                .seen
+                .iter()
+                .map(update)
+                .any(|u| u["sessionUpdate"] == "user_message"
+                    && u["messageId"] == receipt["messageId"]
+                    && u["content"][0]["text"] == text)
+        );
+        assert!(
+            editor
+                .seen
+                .iter()
+                .map(update)
+                .any(|u| u["sessionUpdate"] == "agent_message"
+                    && u["content"][0]["text"].as_str().unwrap().contains(expected))
+        );
+        assert!(
+            !json!(editor.seen)
+                .to_string()
+                .contains("private instructions")
+        );
+        editor.prompt(id + 1, sid, &text, name).await;
+        assert_eq!(editor.result(id + 1).await, receipt);
+        assert_eq!(
+            editor
+                .seen
+                .iter()
+                .filter(|m| update(m)["sessionUpdate"] == "user_message")
+                .count(),
+            1
+        );
+    }
+    // A partial command name is ordinary user content. Local commands are
+    // never included in the model history, even when executed beforehand.
+    editor.prompt(20, sid, "/usage-report", "model").await;
+    editor.result(20).await;
+    let mut model = Model::next(&listener).await;
+    let messages = model.body["messages"].to_string();
+    assert!(messages.contains("/usage-report") && !messages.contains("/skills"));
+    model.text("done").await;
+    model.finish().await;
+    editor.state(sid, "idle").await;
+    editor.close(21, sid).await;
+    editor.seen.clear();
+    editor
+        .request(
+            22,
+            "session/resume",
+            json!({"sessionId":sid,"cwd":root,"replayFrom":{"type":"start"}}),
+        )
+        .await;
+    assert_eq!(
+        editor.result(22).await["availableCommands"],
+        session["availableCommands"]
+    );
+    assert_eq!(
+        editor
+            .seen
+            .iter()
+            .map(update)
+            .filter(|u| u["sessionUpdate"] == "user_message")
+            .count(),
+        1
+    );
+    editor.prompt(23, sid, "/usage", "usage").await;
+    editor.result(23).await;
+    editor.state(sid, "idle").await;
+    assert!(json!(editor.seen).to_string().contains("Session tokens 15"));
+    editor.eof().await;
+}

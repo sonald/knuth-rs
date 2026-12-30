@@ -11,6 +11,7 @@ use std::{
 use tokio::sync::mpsc;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
+mod commands;
 mod content;
 mod discovery;
 mod projection;

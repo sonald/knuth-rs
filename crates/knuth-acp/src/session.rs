@@ -1,14 +1,18 @@
 use super::{
     Connection, Server,
-    content::Input,
+    commands::{self, Catalog},
+    content::{self, Input},
     discovery, internal, invalid, not_found,
     projection::{self, Projection},
     s,
 };
 use agent_client_protocol::{Error, Result, v2::Responder};
 use futures::{FutureExt, StreamExt, future::BoxFuture, stream::FuturesUnordered};
-use knuth_agent::AgentSession;
-use knuth_core::{AgentEvent, AgentSubscription, SessionEvent, ids::TurnId};
+use knuth_agent::{AgentSession, policy::PolicyEngineTrait};
+use knuth_core::{
+    AgentEvent, AgentSubscription, SessionEvent,
+    ids::{MessageId, TurnId},
+};
 use knuth_kit::{
     policy::{DefaultPolicyEngine, ToolApproval},
     skill::SkillSet,
@@ -81,6 +85,7 @@ impl Command {
 // A single submission may have multiple outstanding JSON-RPC requests.
 struct Held {
     input: Input,
+    local: Option<commands::Local>,
     replies: Vec<PromptReply>,
 }
 
@@ -123,6 +128,8 @@ struct Session {
     cwd: PathBuf,
     images: bool,
     context_window: u32,
+    catalog: Catalog,
+    mode: &'static str,
     agent: AgentSession,
     events: AgentSubscription,
     approvals: mpsc::Receiver<ToolApproval>,
@@ -194,10 +201,16 @@ impl Session {
         let settings = server.settings.as_ref().ok_or_else(|| {
             internal("Configure KNUTH_MODEL and provider credentials before opening a session")
         })?;
-        let mut policy = DefaultPolicyEngine::with_skills(
-            settings.policy_mode.clone(),
-            SkillSet::discover(&cwd),
-        );
+        let skills = SkillSet::discover(&cwd);
+        let names = skills.names().into_iter().map(str::to_owned).collect();
+        let mut policy = DefaultPolicyEngine::with_skills(settings.policy_mode.clone(), skills);
+        let mut tools: Vec<_> = policy.schemas().into_iter().map(|tool| tool.name).collect();
+        tools.sort();
+        let catalog = Catalog {
+            model: format!("{}/{}", settings.model.provider.0, settings.model.id),
+            tools,
+            skills: names,
+        };
         let approvals = policy.tool_approvals();
         let config = settings.agent_config(cwd.clone(), dir.clone(), policy);
         let mut projection = Projection::default();
@@ -237,6 +250,8 @@ impl Session {
             cwd,
             images: server.images(),
             context_window: settings.model.context_window,
+            catalog,
+            mode: settings.policy_mode.as_str(),
             agent,
             events,
             approvals,
@@ -279,7 +294,10 @@ impl Session {
     fn ready(&self, setup: Setup) -> Result<()> {
         match setup {
             Setup::New(_, reply) => {
-                reply.respond(s::NewSessionResponse::new(self.id.clone()))?;
+                reply.respond(
+                    s::NewSessionResponse::new(self.id.clone())
+                        .available_commands(commands::available()),
+                )?;
                 self.emit(Update::StateUpdate(self.state()))
             }
             Setup::Resume(request, reply) => {
@@ -292,7 +310,9 @@ impl Session {
                     self.emit(Update::ReplayComplete(s::ReplayComplete::new()))?;
                 }
                 self.snapshot()?;
-                reply.respond(s::ResumeSessionResponse::new())
+                reply.respond(
+                    s::ResumeSessionResponse::new().available_commands(commands::available()),
+                )
             }
         }
     }
@@ -313,15 +333,42 @@ impl Session {
                 return Ok(());
             }
         }
+        let local = commands::recognize(&request.prompt);
         let input = match Input::parse(request, self.images) {
             Ok(input) => input,
             Err(e) => return reply.respond_with_error(e),
         };
         self.held.push_back(Held {
             input,
+            local,
             replies: vec![reply],
         });
         Ok(())
+    }
+
+    fn local(&mut self, command: commands::Local, held: Held) -> Result<()> {
+        let (blocks, key) = content::original(&held.input.content, Some(&held.input.submission));
+        let id = s::MessageId::new(MessageId::new().to_string());
+        if let Some(key) = key {
+            self.projection.inserted.insert(key, id.clone());
+        }
+        held.answer(Ok(s::PromptResponse::new(id.clone())));
+        self.emit(Update::UserMessage(s::UserMessage::new(id).content(blocks)))?;
+        self.emit(Update::StateUpdate(State::Running(
+            s::RunningStateUpdate::new().background(vec![]),
+        )))?;
+        let answer = self.catalog.answer(
+            command,
+            &self.id,
+            &self.cwd,
+            self.mode,
+            self.projection.usage,
+        );
+        self.emit(Update::AgentMessage(
+            s::AgentMessage::new(MessageId::new().to_string()).content(vec![answer.into()]),
+        ))?;
+        self.projection.reason = Some(s::StopReason::EndTurn);
+        self.emit(Update::StateUpdate(self.state()))
     }
 
     async fn dispatch(&mut self) {
@@ -333,7 +380,13 @@ impl Session {
                 held.answer(Err(Error::request_cancelled()));
                 continue;
             }
-            let Held { input, replies } = held;
+            if let Some(command) = held.local {
+                if self.local(command, held).is_err() {
+                    self.closing = true;
+                }
+                continue;
+            }
+            let Held { input, replies, .. } = held;
             let inserted = self
                 .agent
                 .insert_input(input.content, input.submission)
