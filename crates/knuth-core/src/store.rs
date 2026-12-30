@@ -191,6 +191,8 @@ pub enum EventStoreError {
     OpenFailed(String),
     #[error("Failed to append event: {0}")]
     AppendFailed(String),
+    #[error("Failed to update session metadata: {0}")]
+    MetadataFailed(String),
     #[error("Failed to range events: {0}")]
     RangeFailed(String),
     #[error("Failed to digest event: {0}")]

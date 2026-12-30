@@ -18,7 +18,9 @@ CREATE TABLE session (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     session_id BLOB NOT NULL UNIQUE,
     workspace BLOB NOT NULL,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    title TEXT,
+    deleted INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0, 1))
 ) STRICT;
 CREATE TABLE events (
     seq INTEGER PRIMARY KEY CHECK (seq >= 0),
@@ -32,6 +34,27 @@ CREATE TABLE events (
 
 #[derive(Debug)]
 struct SessionLock(File);
+
+fn private_file() -> std::fs::OpenOptions {
+    let mut options = File::options();
+    options.read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+}
+
+impl SessionLock {
+    fn acquire(dir: &Path, id: SessionId) -> DbResult<Self> {
+        let owner = private_file().create(true).open(dir.join("events.lock"))?;
+        owner
+            .try_lock()
+            .map_err(|e| format!("cannot lock session {id}: {e}"))?;
+        Ok(Self(owner))
+    }
+}
 
 impl Drop for SessionLock {
     fn drop(&mut self) {
@@ -62,12 +85,110 @@ pub struct SqliteEventStore {
 pub struct SessionSummary {
     pub workspace: PathBuf,
     pub last_activity: DateTime<Utc>,
+    /// Explicit user label, independent of any generated first-input preview.
+    pub title: Option<String>,
     /// Optional raw text. A failed preview does not invalidate the listing metadata.
     /// Sanitize before displaying on a terminal.
     pub first_input: Result<Option<String>, EventStoreError>,
 }
 
+// Mutable directory metadata belongs to the session row. It never changes
+// the execution log, its hash chain, or what the model sees on recovery.
+struct SessionRow {
+    workspace: Vec<u8>,
+    created_at: String,
+    title: Option<String>,
+    deleted: bool,
+}
+
+fn session_row(conn: &Connection, id: SessionId) -> DbResult<SessionRow> {
+    // Existing databases remain read-only during listing and replay.
+    let query = if conn.column_exists(None, "session", "title")? {
+        "SELECT workspace, created_at, title, deleted FROM session WHERE singleton = 1 AND session_id = ?1"
+    } else {
+        "SELECT workspace, created_at, NULL, 0 FROM session WHERE singleton = 1 AND session_id = ?1"
+    };
+    Ok(conn.query_row(query, [id.as_uuid().into_bytes()], |r| {
+        Ok(SessionRow {
+            workspace: r.get(0)?,
+            created_at: r.get(1)?,
+            title: r.get(2)?,
+            deleted: r.get(3)?,
+        })
+    })?)
+}
+
+enum MetadataEdit {
+    Title(String),
+    SoftDelete,
+}
+
+fn initialized(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM events WHERE event_type = 'system_prompt.set')",
+        [],
+        |row| row.get(0),
+    )
+}
+
 impl SqliteEventStore {
+    /// Change only the user-visible label. SQLite serializes this independent
+    /// metadata write with appends, including while the session is running.
+    pub async fn set_title(
+        id: SessionId,
+        dir: &Path,
+        title: String,
+    ) -> Result<bool, EventStoreError> {
+        Self::edit_metadata(id, dir, MetadataEdit::Title(title)).await
+    }
+
+    /// Requires exclusive ownership. Returns false for an unknown, already
+    /// deleted or uninitialized session. No event or attachment is erased.
+    pub async fn soft_delete(id: SessionId, dir: &Path) -> Result<bool, EventStoreError> {
+        Self::edit_metadata(id, dir, MetadataEdit::SoftDelete).await
+    }
+
+    async fn edit_metadata(
+        id: SessionId,
+        dir: &Path,
+        edit: MetadataEdit,
+    ) -> Result<bool, EventStoreError> {
+        let dir = dir.to_owned();
+        tokio::task::spawn_blocking(move || -> DbResult<_> {
+            let path = dir.join("events.sqlite3");
+            if !path.try_exists()? {
+                return Ok(false);
+            }
+            // A running actor must finish before a deletion. Acquire in the
+            // same order as open(), before the SQLite write transaction.
+            let _owner = matches!(edit, MetadataEdit::SoftDelete)
+                .then(|| SessionLock::acquire(&dir, id)).transpose()?;
+            let mut conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+            conn.pragma_update(None, "synchronous", "FULL")?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let row = session_row(&tx, id)?;
+            if row.deleted || !initialized(&tx)? {
+                return Ok(false);
+            }
+            if !tx.column_exists(None, "session", "title")? {
+                tx.execute_batch("ALTER TABLE session ADD COLUMN title TEXT;
+                    ALTER TABLE session ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0, 1));")?;
+            }
+            match edit {
+                MetadataEdit::Title(title) => {
+                    tx.execute("UPDATE session SET title = ?1 WHERE singleton = 1", [title])?;
+                }
+                MetadataEdit::SoftDelete => {
+                    tx.execute("UPDATE session SET deleted = 1 WHERE singleton = 1", [])?;
+                }
+            }
+            tx.commit()?;
+            Ok(true)
+        }).await
+        .map_err(|e| EventStoreError::MetadataFailed(e.to_string()))?
+        .map_err(|e| EventStoreError::MetadataFailed(e.to_string()))
+    }
+
     /// Read a committed snapshot without acquiring the running session's owner lock.
     pub async fn read_summary(
         session_id: SessionId,
@@ -101,27 +222,23 @@ impl SqliteEventStore {
             }
             let mut conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
             let tx = conn.transaction()?;
-            let (same_id, bytes, created): (bool, Vec<u8>, String) = tx.query_row(
-                "SELECT session_id = ?1, workspace, created_at FROM session WHERE singleton = 1",
-                [session_id.as_uuid().into_bytes()],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )?;
+            let row = session_row(&tx, session_id)?;
+            if row.deleted {
+                return Ok(None);
+            }
             let listing = workspace.is_none();
             let workspace = if let Some(root) = workspace {
-                if root.as_os_str().as_encoded_bytes() != bytes {
+                if root.as_os_str().as_encoded_bytes() != row.workspace {
                     return Ok(None);
                 }
                 root
             } else {
                 // Protocol paths must be representable as Unicode.
-                if !tx.query_row("SELECT EXISTS(SELECT 1 FROM events WHERE event_type = 'system_prompt.set')", [], |row| row.get::<_, bool>(0))? {
+                if !initialized(&tx)? {
                     return Ok(None);
                 }
-                PathBuf::from(String::from_utf8(bytes)?)
+                PathBuf::from(String::from_utf8(row.workspace)?)
             };
-            if !same_id {
-                return Err("session ID does not match directory".into());
-            }
             let timestamp = tx
                 .query_row(
                     "SELECT timestamp FROM events
@@ -131,12 +248,13 @@ impl SqliteEventStore {
                     |row| row.get::<_, String>(0),
                 )
                 .optional()?;
-            let Some(timestamp) = timestamp.or_else(|| listing.then_some(created)) else {
+            let Some(timestamp) = timestamp.or_else(|| listing.then_some(row.created_at)) else {
                 return Ok(None);
             };
             Ok(Some(SessionSummary {
                 workspace,
                 last_activity: timestamp.parse()?,
+                title: row.title,
                 first_input: if preview {
                     first_input(&tx).map_err(|e| EventStoreError::RangeFailed(e.to_string()))
                 } else {
@@ -219,32 +337,17 @@ impl Database {
         if resume && !path.try_exists()? {
             return Err(format!("missing SQLite event log: {}", path.display()).into());
         }
-        let mut options = File::options();
-        options.read(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let owner = options.create(true).open(dir.join("events.lock"))?;
-        owner
-            .try_lock()
-            .map_err(|e| format!("cannot lock session {session_id}: {e}"))?;
-        let owner = SessionLock(owner);
+        let owner = SessionLock::acquire(dir, session_id)?;
         if !resume {
             // Exclusive creation also sets private permissions before SQLite opens it.
-            options.create_new(true).open(&path)?;
+            private_file().create_new(true).open(&path)?;
         }
         let mut conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         let id = session_id.as_uuid().into_bytes();
         let workspace = workspace.as_os_str().as_encoded_bytes();
         if resume {
-            let matches: bool = conn.query_row(
-                "SELECT session_id = ?1 AND workspace = ?2 FROM session WHERE singleton = 1",
-                params![id, workspace],
-                |row| row.get(0),
-            )?;
-            if !matches {
+            let row = session_row(&conn, session_id)?;
+            if row.deleted || row.workspace != workspace {
                 return Err("invalid session or different workspace".into());
             }
         }
@@ -451,6 +554,97 @@ mod tests {
                 .is_none()
         );
         assert!(summary(true).await.unwrap().unwrap().first_input.is_err());
+    }
+
+    #[tokio::test]
+    async fn session_metadata_edits_preserve_legacy_events_and_require_idle_deletion() {
+        use crate::{UserMessageIntent, ids::MessageId};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let id = SessionId::new();
+        let other = SessionId::new();
+        let rename = |text: &str| SqliteEventStore::set_title(id, path, text.into());
+        let delete = || SqliteEventStore::soft_delete(id, path);
+        let discover = || SqliteEventStore::discover(id, path);
+        assert!(!rename("missing").await.unwrap());
+        assert!(!delete().await.unwrap());
+        assert_eq!(path.read_dir().unwrap().count(), 0);
+
+        let store = SqliteEventStore::open(id, path, path, false).await.unwrap();
+        assert!(!rename("uninitialized").await.unwrap());
+        let first = store.append(prompt("system")).await.unwrap();
+        let input = store
+            .append(AgentEvent::MessageAccepted {
+                message_id: MessageId::new(),
+                content: UserContent::Text("original".into()),
+                intent: UserMessageIntent::Normal,
+            })
+            .await
+            .unwrap();
+        store
+            .run(|db| {
+                db.conn.execute_batch(
+                    "ALTER TABLE session DROP COLUMN title;
+                ALTER TABLE session DROP COLUMN deleted;",
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        drop(store);
+        let store = SqliteEventStore::open(id, path, path, true).await.unwrap();
+        assert!(discover().await.unwrap().unwrap().title.is_none());
+        assert!(
+            !store
+                .run(|db| Ok(db.conn.column_exists(None, "session", "title")?))
+                .await
+                .unwrap()
+        );
+        assert!(
+            SqliteEventStore::set_title(other, path, "wrong".into())
+                .await
+                .is_err()
+        );
+        assert!(delete().await.is_err(), "cannot delete a running session");
+        assert!(rename("标题").await.unwrap());
+        assert!(rename("标题").await.unwrap());
+        let saved = discover().await.unwrap().unwrap();
+        assert_eq!(saved.title.as_deref(), Some("标题"));
+        assert_eq!(saved.first_input.unwrap().as_deref(), Some("original"));
+        assert_eq!(saved.last_activity, input.timestamp);
+        let next = store.append(prompt("again")).await.unwrap();
+        assert_eq!(next.parent_hash.as_ref(), Some(&input.hash));
+        drop(store);
+        assert!(rename("closed").await.unwrap());
+        assert_eq!(
+            discover().await.unwrap().unwrap().title.as_deref(),
+            Some("closed")
+        );
+        assert!(SqliteEventStore::soft_delete(other, path).await.is_err());
+        assert!(delete().await.unwrap());
+        assert!(!delete().await.unwrap());
+        assert!(!rename("not revived").await.unwrap());
+        assert!(discover().await.unwrap().is_none());
+        assert!(
+            SqliteEventStore::read_summary(id, path, path, true)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(SqliteEventStore::open(id, path, path, true).await.is_err());
+        let db = Connection::open_with_flags(
+            path.join("events.sqlite3"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let hashes: Vec<String> = db
+            .prepare("SELECT hash FROM events ORDER BY seq")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(hashes, [first.hash, input.hash, next.hash]);
     }
 
     #[tokio::test]
