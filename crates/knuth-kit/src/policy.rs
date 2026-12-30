@@ -2,15 +2,14 @@ use ai::{Tool, ToolCall};
 use async_trait::async_trait;
 use knuth_agent::ToolInvocationKey;
 use knuth_agent::{
-    AgentTool, AgentToolRegistry, ToolCapabilities, ToolError, ToolInput, ToolResult,
+    AgentTool, AgentToolRegistry, ToolCapabilities, ToolError, ToolResult,
     policy::{PolicyContext, PolicyEngineTrait},
 };
 use knuth_core::ToolOutcome;
 use std::path::{Path, PathBuf};
 use std::{str::FromStr, sync::Arc};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
-use tracing::debug;
 
 /// Only the owner of this request can answer its invocation. A dropped
 /// request denies the call. No lookup by model ID or reusable grant.
@@ -18,6 +17,7 @@ pub struct ToolApproval {
     key: ToolInvocationKey,
     call: ToolCall,
     cwd: PathBuf,
+    target: Option<PathBuf>,
     cancel: CancellationToken,
     reply: oneshot::Sender<bool>,
 }
@@ -34,6 +34,11 @@ impl ToolApproval {
     }
     pub fn cwd(&self) -> &Path {
         &self.cwd
+    }
+    /// The resolved file target, when available. This can differ from the
+    /// displayed argument if it traverses a symbolic link.
+    pub fn target(&self) -> Option<&Path> {
+        self.target.as_deref()
     }
     pub fn pending(&self) -> bool {
         !self.cancel.is_cancelled() && !self.reply.is_closed()
@@ -96,11 +101,49 @@ enum Decision {
     Deny { reason: String },
 }
 
+/// Extra constraints for clients that can change the scope of an open
+/// workspace. These never relax the engine's startup policy.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkspaceAccess {
+    pub read_only: bool,
+    /// Canonical roots in addition to the session working directory.
+    pub additional_directories: Vec<PathBuf>,
+}
+
+// Resolve existing symlinks, including parent directories of a new file.
+// An unresolved parent traversal or dangling symlink is never considered
+// proof that a target is inside the workspace.
+fn resolve_target(cwd: &Path, path: &str) -> Option<PathBuf> {
+    let mut path = cwd.join(path);
+    let mut missing = Vec::new();
+    loop {
+        match path.canonicalize() {
+            Ok(mut resolved) => {
+                for name in missing.into_iter().rev() {
+                    resolved.push(name);
+                }
+                return Some(resolved);
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && path
+                        .symlink_metadata()
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                missing.push(path.file_name()?.to_owned());
+                path.pop();
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
 pub struct DefaultPolicyEngine {
     tool_registry: AgentToolRegistry,
     policy_mode: PolicyMode,
     approvals: Option<mpsc::Sender<ToolApproval>>,
     confirm_changes: bool,
+    access: Option<watch::Receiver<WorkspaceAccess>>,
 }
 
 #[async_trait]
@@ -133,11 +176,28 @@ impl PolicyEngineTrait for DefaultPolicyEngine {
             };
         };
 
-        match self.decide(tool.clone(), tool_call, ctx, &cancel).await {
+        let capabilities = tool.description().capabilities;
+        let changes = capabilities.intersects(
+            ToolCapabilities::WRITE_FILE
+                | ToolCapabilities::EXECUTE_COMMAND
+                | ToolCapabilities::NETWORK_ACCESS,
+        );
+        match self
+            .decide(capabilities, changes, tool_call, ctx, &cancel)
+            .await
+        {
             Decision::Deny { reason } => {
                 return ToolResult {
                     outcome: ToolOutcome::PolicyDenied,
                     content: reason,
+                };
+            }
+            // The user may have switched to read-only while a request
+            // awaited approval. An old grant cannot override that change.
+            Decision::Allow if changes && self.read_only() => {
+                return ToolResult {
+                    outcome: ToolOutcome::PolicyDenied,
+                    content: "read-only mode".into(),
                 };
             }
             Decision::Allow if !cancel.is_cancelled() => {}
@@ -171,6 +231,7 @@ impl DefaultPolicyEngine {
             policy_mode,
             approvals: None,
             confirm_changes: false,
+            access: None,
         }
     }
 
@@ -195,6 +256,22 @@ impl DefaultPolicyEngine {
         let rx = self.command_approvals();
         self.confirm_changes = true;
         rx
+    }
+
+    /// Opt in to session-scoped file access. Reads and pre-approved edits
+    /// outside the roots need a one-time approval too. No OS sandbox is implied.
+    pub fn workspace_access(&mut self, initial: WorkspaceAccess) -> watch::Sender<WorkspaceAccess> {
+        let (tx, rx) = watch::channel(initial);
+        self.access = Some(rx);
+        tx
+    }
+
+    fn read_only(&self) -> bool {
+        matches!(self.policy_mode, PolicyMode::ReadOnly)
+            || self
+                .access
+                .as_ref()
+                .is_some_and(|access| access.borrow().read_only)
     }
 
     /// Install a single interactive responder for this engine before sharing it.
@@ -226,11 +303,22 @@ impl DefaultPolicyEngine {
         let Ok(cwd) = working_dir() else {
             return deny("Cannot verify the working directory");
         };
+        let resolve = || {
+            call.arguments
+                .get("path")
+                .and_then(|p| p.as_str())
+                .and_then(|p| resolve_target(&cwd, p))
+        };
+        let target = resolve();
+        if self.access.is_some() && call.arguments.contains_key("path") && target.is_none() {
+            return deny("Cannot verify the file target");
+        }
         let (reply, response) = oneshot::channel();
         let request = ToolApproval {
             key,
             call: call.clone(),
             cwd: cwd.clone(),
+            target: target.clone(),
             cancel: cancel.clone(),
             reply,
         };
@@ -244,8 +332,10 @@ impl DefaultPolicyEngine {
                 tx.send(request).await.ok()?;
                 response.await.ok()
             } => match result {
-                Some(true) if working_dir().ok().as_ref() == Some(&cwd) => Decision::Allow,
-                Some(true) => deny("Working directory changed, request approval again"),
+                Some(true) if working_dir().ok().as_ref() != Some(&cwd) =>
+                    deny("Working directory changed, request approval again"),
+                Some(true) if resolve() == target => Decision::Allow,
+                Some(true) => deny("File target changed, request approval again"),
                 Some(false) => deny("User denied this tool call"),
                 None => deny("Approval unavailable"),
             }
@@ -258,77 +348,80 @@ impl DefaultPolicyEngine {
 
     async fn decide(
         &self,
-        tool: Arc<dyn AgentTool>,
+        capabilities: ToolCapabilities,
+        changes: bool,
         call: &ToolCall,
         ctx: &PolicyContext,
         cancel: &CancellationToken,
     ) -> Decision {
-        let capabilities = tool.description().capabilities;
-        let decision = match self.policy_mode {
-            PolicyMode::ReadOnly => self.handle_readonly_mode(tool, &call.arguments, ctx),
-            PolicyMode::Ask if matches!(call.name.as_str(), "bash" | "python_exec") => {
-                return self.ask(call, ctx, cancel).await;
-            }
-            PolicyMode::AcceptEdits | PolicyMode::Ask => {
-                let blocked = ToolCapabilities::EXECUTE_COMMAND | ToolCapabilities::NETWORK_ACCESS;
-                if capabilities.intersects(blocked) {
-                    Decision::Deny {
-                        reason: format!(
-                            "{} mode denies command execution and network access",
-                            self.policy_mode.as_str()
-                        ),
-                    }
-                } else {
-                    Decision::Allow
-                }
-            }
-            PolicyMode::Auto => Decision::Allow,
-            PolicyMode::BypassPermissions => Decision::Allow,
-        };
-        let changes = ToolCapabilities::WRITE_FILE
-            | ToolCapabilities::EXECUTE_COMMAND
-            | ToolCapabilities::NETWORK_ACCESS;
-        if self.confirm_changes
-            && matches!(decision, Decision::Allow)
-            && matches!(self.policy_mode, PolicyMode::Auto | PolicyMode::Ask)
-            && capabilities.intersects(changes)
+        if changes && self.read_only() {
+            return Decision::Deny {
+                reason: "read-only mode".into(),
+            };
+        }
+        if matches!(self.policy_mode, PolicyMode::Ask)
+            && matches!(call.name.as_str(), "bash" | "python_exec")
         {
             return self.ask(call, ctx, cancel).await;
         }
-        decision
+        if matches!(self.policy_mode, PolicyMode::AcceptEdits | PolicyMode::Ask)
+            && capabilities
+                .intersects(ToolCapabilities::EXECUTE_COMMAND | ToolCapabilities::NETWORK_ACCESS)
+        {
+            return Decision::Deny {
+                reason: format!(
+                    "{} mode denies command execution and network access",
+                    self.policy_mode.as_str()
+                ),
+            };
+        }
+        let confirm_change = self.confirm_changes
+            && changes
+            && matches!(self.policy_mode, PolicyMode::Auto | PolicyMode::Ask);
+        if confirm_change || self.outside_workspace(call, ctx, capabilities) {
+            return self.ask(call, ctx, cancel).await;
+        }
+        Decision::Allow
     }
 
-    fn handle_readonly_mode(
+    fn outside_workspace(
         &self,
-        tool: Arc<dyn AgentTool>,
-        input: &ToolInput,
+        call: &ToolCall,
         ctx: &PolicyContext,
-    ) -> Decision {
-        let _ = input;
-        let _ = ctx;
-
-        debug!("handle_readonly_mode({:?})", tool.description());
-
-        let danger_capabilities = ToolCapabilities::WRITE_FILE
-            | ToolCapabilities::EXECUTE_COMMAND
-            | ToolCapabilities::NETWORK_ACCESS;
-        if tool
-            .description()
-            .capabilities
-            .intersects(danger_capabilities)
+        capabilities: ToolCapabilities,
+    ) -> bool {
+        let Some(access) = &self.access else {
+            return false;
+        };
+        if (matches!(self.policy_mode, PolicyMode::BypassPermissions) && !self.read_only())
+            || !capabilities.intersects(ToolCapabilities::READ_FILE | ToolCapabilities::WRITE_FILE)
         {
-            Decision::Deny {
-                reason: "read-only mode".to_string(),
-            }
-        } else {
-            Decision::Allow
+            return false;
         }
+        let path = call
+            .arguments
+            .get("path")
+            .and_then(|p| p.as_str())
+            .unwrap_or(".");
+        let Some(cwd) = &ctx.workspace else {
+            return true;
+        };
+        let Some(target) = resolve_target(cwd, path) else {
+            return true;
+        };
+        !target.starts_with(cwd)
+            && !access
+                .borrow()
+                .additional_directories
+                .iter()
+                .any(|root| target.starts_with(root))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use knuth_agent::ToolInput;
     use std::path::PathBuf;
     use std::str::FromStr;
 
@@ -428,19 +521,108 @@ mod tests {
         ))
     }
 
-    #[tokio::test]
-    async fn editor_approvals_confirm_writes_once_and_respect_policy_denials() {
+    fn workspace_context(root: &Path) -> PolicyContext {
         use knuth_core::ids::{Generation, StepId, ToolInvocationId, TurnId};
-        let tmp = tempfile::tempdir().unwrap();
-        let ctx = PolicyContext {
-            workspace: Some(tmp.path().to_owned()),
+        PolicyContext {
+            workspace: Some(root.canonicalize().unwrap()),
             invocation: Some(ToolInvocationKey {
                 turn_id: TurnId::new(),
                 step_id: StepId::new(),
                 invocation_id: ToolInvocationId::new(),
                 generation: Generation::new(),
             }),
+        }
+    }
+
+    #[tokio::test]
+    async fn workspace_access_checks_resolved_roots_and_rechecks_stale_grants() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("project");
+        let other = tmp.path().join("project-two");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(other.join("doc"), "external").unwrap();
+        let ctx = workspace_context(&project);
+        let mut engine = DefaultPolicyEngine::with_default_tools(PolicyMode::Auto);
+        let mut requests = engine.tool_approvals();
+        let access = engine.workspace_access(WorkspaceAccess::default());
+        let read = read_call("../project-two/doc");
+        let outside = engine.execute(&read, CancellationToken::new(), &ctx);
+        tokio::pin!(outside);
+        let approval = tokio::select! {
+            request = requests.recv() => request.unwrap(),
+            _ = &mut outside => panic!("read outside roots completed without approval"),
         };
+        assert_eq!(
+            approval.target(),
+            Some(other.canonicalize().unwrap().join("doc").as_path())
+        );
+        assert!(approval.respond(false));
+        assert_eq!(outside.await.outcome, ToolOutcome::PolicyDenied);
+        access.send_modify(|scope| {
+            scope
+                .additional_directories
+                .push(other.canonicalize().unwrap())
+        });
+        let result = tokio::select! {
+            _ = requests.recv() => panic!("extra root should be readable"),
+            result = engine.execute(&read, CancellationToken::new(), &ctx) => result,
+        };
+        assert!(result.content.contains("external"));
+
+        let write = write_call("new/file", "never");
+        let future = engine.execute(&write, CancellationToken::new(), &ctx);
+        tokio::pin!(future);
+        let request = tokio::select! {
+            r = requests.recv() => r.unwrap(),
+            _ = &mut future => panic!("write completed without approval"),
+        };
+        access.send_modify(|scope| scope.read_only = true);
+        assert!(request.respond(true));
+        assert_eq!(future.await.outcome, ToolOutcome::PolicyDenied);
+        assert!(!project.join("new").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn workspace_access_rejects_a_symlink_retargeted_while_waiting() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let link = project.join("link");
+        symlink(tmp.path(), &link).unwrap();
+        let ctx = workspace_context(&project);
+        let mut engine = DefaultPolicyEngine::with_default_tools(PolicyMode::AcceptEdits);
+        let mut requests = engine.tool_approvals();
+        let _access = engine.workspace_access(WorkspaceAccess::default());
+        let write = write_call("link/new/file", "never");
+        let future = engine.execute(&write, CancellationToken::new(), &ctx);
+        tokio::pin!(future);
+        let request = tokio::select! {
+            r = requests.recv() => r.unwrap(),
+            _ = &mut future => panic!("external write completed without approval"),
+        };
+        assert_eq!(
+            request.target(),
+            Some(
+                tmp.path()
+                    .canonicalize()
+                    .unwrap()
+                    .join("new/file")
+                    .as_path()
+            )
+        );
+        std::fs::remove_file(link).unwrap();
+        assert!(request.respond(true));
+        assert_eq!(future.await.outcome, ToolOutcome::PolicyDenied);
+        assert!(!project.join("link").exists());
+    }
+
+    #[tokio::test]
+    async fn editor_approvals_confirm_writes_once_and_respect_policy_denials() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = workspace_context(tmp.path());
         let call = write_call("example", "approved");
         let mut engine = DefaultPolicyEngine::with_default_tools(PolicyMode::ReadOnly);
         let mut requests = engine.tool_approvals();
