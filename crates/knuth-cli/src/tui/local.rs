@@ -9,18 +9,16 @@ use knuth_kit::{
 };
 
 pub(super) const COMMANDS: &[(&str, &str)] = &[
-    (
-        "/status",
-        "Show workspace, model, permissions and session ID",
-    ),
-    (
-        "/usage",
-        "Show reported session tokens, including cache reads and writes",
-    ),
+    ("/help", "Show commands and shortcuts"),
+    ("/status", "Model, permissions and session"),
+    ("/style", "Toggle tool output  ·  ctrl+o"),
+    ("/last", "Inspect the last tool result"),
+    ("/clear", "Clear screen, keep context"),
+    ("/dequeue", "Edit the last queued message"),
+    ("/usage", "Reported session tokens and cache usage"),
     ("/tools", "List registered tools"),
     ("/skills", "List available skills"),
-    ("/help", "Show commands and keyboard shortcuts"),
-    ("/exit", "Exit chat (also /quit)"),
+    ("/exit", "Close this session (also /quit)"),
 ];
 
 pub struct Client {
@@ -70,15 +68,21 @@ pub(crate) fn describe_skills(skills: &SkillSet) -> String {
     skill_list
 }
 
-pub(super) fn status(settings: &UserSettings, cwd: &str, id: SessionId) -> String {
+pub(super) fn status(
+    settings: &UserSettings,
+    cwd: &str,
+    id: SessionId,
+    style: super::OutputStyle,
+) -> String {
     let model = &settings.base.model;
     format!(
-        "Session {id}\nWorkspace  {}\nModel      {}/{}\nPolicy     {}\nOutput     {}\nResume here with  knuth-cli chat --resume {id}\n",
+        "Session {id}\nWorkspace  {}\nModel      {}/{}\nContext    {} tokens\nPolicy     {}\nOutput     {}\nResume here with  knuth-cli chat --resume {id}\n",
         preview_line(cwd, 512),
         preview_line(&model.provider.0, 80),
         preview_line(&model.id, 120),
+        model.context_window,
         settings.base.policy_mode.as_str(),
-        settings.output_style.as_str(),
+        style.as_str(),
     )
 }
 
@@ -99,13 +103,4 @@ pub(super) fn usage(tokens: SessionUsage) -> String {
         tokens.cache_read,
         tokens.cache_write
     )
-}
-
-pub(super) fn help() -> String {
-    let mut out = String::from("Local commands · Tab to complete\n");
-    for (name, description) in COMMANDS {
-        out.push_str(&format!("  {name:<9} {description}\n"));
-    }
-    out.push_str(super::HELP);
-    out
 }

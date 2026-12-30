@@ -56,7 +56,7 @@ struct Args {
     print_config: bool,
 
     /// How tool calls are printed: `default` dumps arguments and results;
-    /// `concise` shows a short summary.
+    /// `concise` shows a short summary (the interactive default).
     #[arg(
         short('s'),
         long,
@@ -120,9 +120,17 @@ async fn main() -> Result<()> {
             images,
             resume,
         } => {
-            let mut user_settings = UserSettings::load(model.as_deref(), config.as_deref())
-                .await
-                .inspect_err(|_| status::report("error"))?;
+            let interactive =
+                input.is_none() && io::stdin().is_terminal() && io::stdout().is_terminal();
+            let fallback = if interactive {
+                OutputStyle::Concise
+            } else {
+                OutputStyle::Default
+            };
+            let mut user_settings =
+                UserSettings::load(model.as_deref(), config.as_deref(), fallback)
+                    .await
+                    .inspect_err(|_| status::report("error"))?;
             if let Some(style) = args.output_style {
                 user_settings.output_style = style;
             }
@@ -174,7 +182,7 @@ fn build_environment() -> String {
 - Today's Date: {current_date}
 - current directory: {current_dir}
 ",
-        format!("{} {}", os.os_type(), os.version())
+        format_args!("{} {}", os.os_type(), os.version())
     )
 }
 

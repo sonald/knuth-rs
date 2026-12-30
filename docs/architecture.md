@@ -16,9 +16,11 @@
 
 [TUI](../crates/knuth-cli/src/tui.rs) 的 queued 负责回显和中断关联，忙时仍交 Actor 接收。中断限定观察到的 Turn 和输入快照。恢复展示原文、已提交回答、未确认结束及失败或取消标记。旧 Pending 实际消费时才回显。[管道](../crates/knuth-cli/src/pipe.rs) 按本次 MessageId 找消费它的 Turn，按 Step 过滤 Live，只等对应结束。输出归属不改变调度或授权。
 
-[交互本地命令](../crates/knuth-cli/src/tui/local.rs)支持 Tab 补全。/status 显示当前配置和会话 ID，/tools 与 /skills 列出本次打开时注册的工具与技能摘要，仍受策略约束。/usage 对已提交的 ModelStepEnded 累计模型报告的 token，打开时从重放快照接续，未报告或全零的步骤只计步数。计数不能推算剩余上下文或账单。命令沿用本地输入历史，不进模型和会话事件。
+[交互本地命令](../crates/knuth-cli/src/tui/local.rs)使用同一份列表渲染筛选菜单和帮助，支持方向键和 Tab 补全。/status 显示当前配置和会话 ID，/tools 与 /skills 列出本次打开时注册的工具与技能摘要，仍受策略约束。/usage 对已提交的 ModelStepEnded 累计模型报告的 token，打开时从重放快照接续，未报告或全零的步骤只计步数。计数不能推算剩余上下文或账单。命令沿用本地输入历史，不进模型和会话事件。
 
-[路径补全](../crates/knuth-cli/src/tui/paths.rs) 在独立词 `@片段` 后按 Tab 触发，按 glob 规则后台枚举至多 20,000 项，按名称和路径优先级给出最多五个相对路径。遇错、非 UTF-8、无法原样安全展示或超过 1024 字节的路径可跳过。菜单中回车只替换该词，不附加正文。修改草稿、粘贴、Esc 或授权请求使旧结果失效，Ctrl+C 仍按原逻辑中断。
+[路径补全](../crates/knuth-cli/src/tui/paths.rs) 在独立词 `@片段` 后短暂停顿或按 Tab 触发，按 glob 规则后台枚举至多 20,000 项，按名称和路径优先级给出最多五个相对路径。遇错、非 UTF-8、无法原样安全展示或超过 1024 字节的路径可跳过。菜单中回车只替换该词，不附加正文。修改草稿、粘贴、Esc 或授权请求使旧结果失效，Ctrl+C 仍按原逻辑中断。
+
+交互端用 Ctrl+O 或 `/style` 切换后续输出。回复按行渲染 Markdown，历史和实时使用相同的显示规则。工具按 InvocationId 匹配已提交回执，`/last` 只保留本次打开后最近一次结果，命令与文件修改沿用有界展示。`/dequeue` 只尝试撤回本次打开后排队的最后一个 MessageId，Actor 确认撤回成功后才恢复草稿。撤回沿用 PendingInputWithdrawn，不改调度或自动重发。
 
 [会话列表](../crates/knuth-cli/src/sessions.rs) 复用原目录的只读 SQLite 摘要。`sessions --search TEXT` 对 ID 和首条接收的文本做不区分大小写的子串过滤，先过滤再按最近工作时间排序和 `-n N` 限量。搜索使用裁剪前的首条文本，只有 `--preview` 展示摘要。不查后续对话、不启动会话。
 

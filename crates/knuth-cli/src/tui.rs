@@ -46,15 +46,15 @@ const HISTORY_LIMIT: usize = 1000;
 /// Same escaping as reedline's `FileBackedHistory`, so the old history file keeps working.
 const NEWLINE_ESCAPE: &str = "<\\n>";
 
-const HELP: &str = "\
-Paths: @name then Tab · ↑/↓ to choose · Enter inserts the path only
-Send: Enter · Newline: Shift+Enter, Alt+Enter, Ctrl+J, or \\ then Enter
-Interrupt: Esc or Ctrl+C (twice to force quit) · Exit: Ctrl+C twice or Ctrl+D on empty input
-Move: Ctrl+B/F char · Alt+B/F or Alt/Ctrl+←/→ word · Ctrl+A/E line · Alt+</> buffer · ↑/↓ or Ctrl+P/N line, then history
-Kill/yank: Ctrl+K/U to line end/start · Ctrl+W word back · Alt+D word forward · Alt+Backspace · Ctrl+Y yank
-Edit: Ctrl+D/H delete · Ctrl+T transpose · Alt+U/L/C case · Ctrl+_ or Ctrl+Z undo · Ctrl+R history search (Ctrl+G cancel) · Ctrl+L clear
-Typing while the agent works queues the message; it is sent when the turn ends.
-";
+mod markdown;
+mod menu;
+mod view;
+
+use menu::Menu;
+
+const ACCENT: Color = Color::AnsiValue(215);
+const MUTED: Color = Color::AnsiValue(245);
+const EDGE: Color = Color::AnsiValue(240);
 
 type Line = Vec<StyledContent<String>>;
 
@@ -68,6 +68,9 @@ fn str_width(s: &str) -> usize {
 
 /// Truncates `s` to at most `max` display columns, marking the cut with `…`.
 fn fit(s: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
     if str_width(s) <= max {
         return s.to_string();
     }
@@ -638,7 +641,8 @@ enum Ansi {
 struct Screen {
     out: Stdout,
     /// Complete lines not yet printed above the live region.
-    committed: Vec<(String, Color)>,
+    committed: Vec<Line>,
+    answer: Option<markdown::Answer>,
     /// Streaming text that has not reached a newline; shown on top of the region.
     pending: String,
     pending_color: Color,
@@ -652,22 +656,22 @@ impl Screen {
         Self {
             out: io::stdout(),
             committed: Vec::new(),
+            answer: None,
             pending: String::new(),
             pending_color: Color::Reset,
             ansi: Ansi::Text,
             cursor_row: 0,
         }
     }
-
     fn echo_user(&mut self, text: &str) {
         let mut echo = String::from("\n");
         for (i, line) in text.lines().enumerate() {
-            echo.push_str(if i == 0 { "› " } else { "  " });
+            echo.push_str(if i == 0 { "❯ " } else { "  " });
             echo.push_str(line);
             echo.push('\n');
         }
         echo.push('\n');
-        self.push(&echo, Color::DarkGrey);
+        self.block(&echo, ACCENT);
     }
 
     /// Queues `text` for output. ANSI escape sequences (e.g. colors in tool
@@ -760,25 +764,68 @@ impl Screen {
         }
     }
 
-    fn commit_pending(&mut self) {
-        let line = std::mem::take(&mut self.pending);
-        self.committed.push((line, self.pending_color));
+    // A self-contained tool result or notice may arrive in the middle of
+    // streaming text. Keep their pending buffers and ANSI states independent.
+    fn block(&mut self, text: &str, color: Color) {
+        let mut block = Screen::new();
+        block.push(text, color);
+        block.end_answer();
+        self.committed.extend(block.committed);
     }
 
-    /// Commits full-width chunks of the pending line so it never wraps inside
-    /// the region (which would throw off the row bookkeeping).
-    fn chunk_pending(&mut self, width: usize) {
-        loop {
-            let mut used = 0;
-            let split = self.pending.char_indices().find_map(|(i, c)| {
-                used += char_width(c);
-                (used > width).then_some(i)
-            });
-            let Some(split) = split else { break };
-            let rest = self.pending.split_off(split);
+    fn commit_pending(&mut self) {
+        let line = std::mem::take(&mut self.pending);
+        self.committed.push(match &mut self.answer {
+            Some(answer) => answer.line(&line),
+            None => vec![line.with(self.pending_color)],
+        });
+    }
+
+    fn end_answer(&mut self) {
+        if !self.pending.is_empty() {
             self.commit_pending();
-            self.pending = rest;
         }
+        self.answer = None;
+        self.ansi = Ansi::Text;
+    }
+
+    // Keep long paragraphs intact in scrollback. While streaming, redraw just
+    // the last few rows and leave the Markdown state untouched until commit.
+    fn preview(&self, width: usize, limit: usize) -> Vec<Line> {
+        if self.pending.is_empty() || limit == 0 {
+            return vec![];
+        }
+        let tail = crate::tail(&self.pending, width * (limit + 1));
+        let spans = match self.answer.clone() {
+            Some(mut answer) if tail.len() == self.pending.len() => answer.line(tail),
+            _ => vec![tail.to_owned().with(self.pending_color)],
+        };
+        let mut rows = vec![];
+        let mut line = Line::new();
+        let mut used = 0;
+        for span in spans {
+            let mut part = String::new();
+            for c in span.content().chars() {
+                let w = char_width(c);
+                if used + w > width {
+                    if !part.is_empty() {
+                        line.push(span.style().apply(std::mem::take(&mut part)));
+                    }
+                    rows.push(std::mem::take(&mut line));
+                    used = 0;
+                }
+                if w <= width {
+                    part.push(c);
+                    used += w;
+                }
+            }
+            if !part.is_empty() {
+                line.push(span.style().apply(part));
+            }
+        }
+        rows.push(line);
+        rows.drain(..rows.len().saturating_sub(limit));
+        rows
     }
 
     /// Ctrl+L: clear the visible screen; the region is redrawn at the top.
@@ -798,33 +845,22 @@ impl Screen {
     }
 
     fn flush_committed(&mut self) -> io::Result<()> {
-        for (line, color) in self.committed.drain(..) {
-            queue!(
-                self.out,
-                PrintStyledContent(line.with(color)),
-                PrintStyledContent("\r\n".to_string().reset())
-            )?;
+        for line in self.committed.drain(..) {
+            for span in line {
+                queue!(self.out, PrintStyledContent(span))?;
+            }
+            queue!(self.out, crossterm::style::Print("\r\n"))?;
         }
         Ok(())
     }
 
-    /// Redraws: flush committed lines, then the pending line and `region`,
+    /// Flush committed lines and redraw the live region (including preview),
     /// leaving the terminal cursor at `cursor` (row, col) within `region`.
-    fn draw(&mut self, width: usize, region: &[Line], cursor: (usize, usize)) -> io::Result<()> {
-        self.chunk_pending(width);
+    fn draw(&mut self, region: &[Line], cursor: (usize, usize)) -> io::Result<()> {
         queue!(self.out, BeginSynchronizedUpdate)?;
         self.erase_region()?;
         self.flush_committed()?;
 
-        let mut rows = 0;
-        if !self.pending.is_empty() {
-            queue!(
-                self.out,
-                PrintStyledContent(self.pending.clone().with(self.pending_color)),
-                PrintStyledContent("\r\n".to_string().reset())
-            )?;
-            rows += 1;
-        }
         for (i, line) in region.iter().enumerate() {
             if i > 0 {
                 queue!(self.out, PrintStyledContent("\r\n".to_string().reset()))?;
@@ -833,8 +869,8 @@ impl Screen {
                 queue!(self.out, PrintStyledContent(span.clone()))?;
             }
         }
-        let last = rows + region.len().saturating_sub(1);
-        let target = rows + cursor.0;
+        let last = region.len().saturating_sub(1);
+        let target = cursor.0;
         if last > target {
             queue!(self.out, cursor::MoveUp((last - target) as u16))?;
         }
@@ -903,7 +939,8 @@ impl Drop for TermGuard {
 
 enum ToolRow {
     Other {
-        id: String,
+        id: ToolInvocationId,
+        started: Instant,
         label: String,
         arguments: Map<String, Value>,
     },
@@ -918,7 +955,8 @@ enum ToolRow {
 struct Turn {
     id: TurnId,
     started: Instant,
-    thinking: Option<String>,
+    thinking: bool,
+    finished: usize,
     step: Option<StepId>,
     drafts: Vec<ToolArgumentPreview>,
     tools: Vec<ToolRow>,
@@ -937,6 +975,12 @@ struct App {
     review: Option<(CommandApproval, Review)>,
     style: OutputStyle,
     model: String,
+    policy: String,
+    provider: String,
+    cwd: String,
+    turns: usize,
+    menu: Menu,
+    last_tool: Option<String>,
     composer: Composer,
     paths: Option<paths::Menu>,
     history_file: Option<PathBuf>,
@@ -1013,6 +1057,9 @@ impl App {
         if c.search.is_some() && c.search_key(key) {
             return Action::None;
         }
+        if self.menu.key(key, c) {
+            return Action::None;
+        }
         match key.code {
             KeyCode::Char('c') if ctrl => {
                 if self.turn.is_some() {
@@ -1029,28 +1076,17 @@ impl App {
             KeyCode::Char('d') if ctrl && c.is_empty() => return Action::Exit,
             KeyCode::Char('r') if ctrl => c.search_start(),
             KeyCode::Char('l') if ctrl => self.screen.clear_all(),
-            KeyCode::Esc if self.turn.is_some() => return Action::Cancel,
-            KeyCode::Tab
-                if c.cursor == c.buf.len()
-                    && c.buf.first() == Some(&'/')
-                    && !c.buf.iter().any(|ch| ch.is_whitespace()) =>
-            {
-                let prefix = c.text();
-                let matches = local::COMMANDS
-                    .iter()
-                    .map(|(name, _)| *name)
-                    .filter(|name| name.starts_with(&prefix))
-                    .collect::<Vec<_>>();
-                match matches.as_slice() {
-                    [] => {}
-                    [name] if *name != prefix => c.insert_step(&name[prefix.len()..]),
-                    [_] => {}
-                    _ => self
-                        .screen
-                        .push(&format!("{}\n", matches.join("  ")), Color::Cyan),
-                }
+            KeyCode::Esc if c.buf == ['?'] => c.clear(),
+            KeyCode::Enter if c.buf == ['?'] && !shift && !alt => {
+                c.take();
+                return Action::Submit("/help".into());
             }
-            KeyCode::Tab => self.paths = paths::Menu::start(c),
+            KeyCode::Esc if self.turn.is_some() => return Action::Cancel,
+            KeyCode::Char('o') if ctrl => {
+                self.toggle_style();
+                return Action::None;
+            }
+            KeyCode::Tab => self.paths = paths::Menu::start(c, false),
             KeyCode::Enter if shift || alt => c.insert_step("\n"),
             KeyCode::Char('j') if ctrl => c.insert_step("\n"),
             KeyCode::Enter => {
@@ -1058,6 +1094,7 @@ impl App {
                     c.backspace();
                     c.insert_step("\n");
                 } else if !c.text().trim().is_empty() {
+                    self.menu = Menu::default();
                     let text = c.take();
                     if c.history.last() != Some(&text) {
                         c.history.push(text.clone());
@@ -1068,9 +1105,42 @@ impl App {
                     return Action::Submit(text);
                 }
             }
-            _ => c.edit_key(key),
+            _ => {
+                c.edit_key(key);
+                if matches!(
+                    key.code,
+                    KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Delete
+                ) && !ctrl
+                    && !alt
+                    && c.buf[..c.cursor]
+                        .iter()
+                        .rev()
+                        .take(257)
+                        .any(|&ch| ch == '@')
+                {
+                    self.paths = paths::Menu::start(c, true);
+                }
+            }
         }
+        self.menu.update(c);
         Action::None
+    }
+
+    fn toggle_style(&mut self) {
+        self.style = match self.style {
+            OutputStyle::Concise => OutputStyle::Default,
+            OutputStyle::Default => OutputStyle::Concise,
+        };
+    }
+
+    // Dispatch can race a withdrawal. Never recreate an already consumed message.
+    fn recall(&mut self, withdrawn: bool) {
+        if withdrawn && let Some(input) = self.queued.pop() {
+            self.composer.set_text(&input.text);
+        } else {
+            self.screen
+                .block("Already dispatched. Nothing withdrawn.", MUTED);
+        }
     }
 
     fn discard_inputs(&mut self, ids: &[MessageId]) {
@@ -1080,15 +1150,24 @@ impl App {
     }
 
     fn show_tool(&mut self, name: &str, outcome: &knuth_core::ToolOutcome, summary: &str) {
-        let color = if outcome.is_success() {
-            Color::Cyan
+        let (mark, color) = if outcome.is_success() {
+            ("✓", Color::Green)
         } else {
-            Color::Red
+            ("✕", Color::Red)
         };
         self.screen
-            .push(&format!("* {name} [{outcome:?}]\n"), color);
+            .block(&format!("{mark} {name} [{outcome:?}]"), color);
         for line in summary.lines() {
-            self.screen.push(&format!("  {line}\n"), color);
+            let color = if !outcome.is_success() {
+                Color::Red
+            } else if knuth_agent::is_file_mutation(name) && line.starts_with('+') {
+                Color::Green
+            } else if knuth_agent::is_file_mutation(name) && line.starts_with('-') {
+                Color::Red
+            } else {
+                MUTED
+            };
+            self.screen.block(&format!("  {line}"), color);
         }
     }
 
@@ -1125,8 +1204,9 @@ impl App {
                     self.screen.push("(Model step failed)\n", Color::Red);
                 }
                 TranscriptEntry::Assistant { text, truncated } => {
-                    self.screen.push(&text, Color::Green);
-                    self.screen.push("\n", Color::Green);
+                    self.screen.answer = Some(markdown::Answer::default());
+                    self.screen.push(&text, Color::Reset);
+                    self.screen.end_answer();
                     if truncated {
                         self.screen.push("(truncated)\n", Color::DarkGrey);
                     }
@@ -1170,10 +1250,12 @@ impl App {
                             self.screen.echo_user(&input.text);
                         }
                     }
+                    self.turns += 1;
                     self.turn = Some(Turn {
                         id: *turn_id,
                         started: Instant::now(),
-                        thinking: None,
+                        thinking: false,
+                        finished: 0,
                         step: None,
                         drafts: Vec::new(),
                         tools: Vec::new(),
@@ -1190,6 +1272,8 @@ impl App {
                     if let Some(turn) = &mut self.turn
                         && turn.step == Some(*step_id)
                     {
+                        self.screen.end_answer();
+                        turn.thinking = false;
                         turn.step = None;
                         turn.drafts.clear();
                     }
@@ -1202,14 +1286,27 @@ impl App {
                     tool_name,
                     arguments,
                     ..
-                } if tool_name == "bash" => {
+                } => {
                     if let Some(turn) = &mut self.turn {
-                        turn.tools.push(ToolRow::Bash {
-                            id: *invocation_id,
-                            label: crate::output::bash_label(*invocation_id, arguments),
-                            started: Instant::now(),
-                            snapshot: String::new(),
-                        });
+                        let started = Instant::now();
+                        let id = *invocation_id;
+                        if tool_name == "bash" {
+                            turn.tools.push(ToolRow::Bash {
+                                id,
+                                started,
+                                label: crate::output::bash_label(id, arguments),
+                                snapshot: String::new(),
+                            });
+                        } else if !crate::output::waits_for_receipt(self.ask, tool_name) {
+                            let label =
+                                format_tool_running(OutputStyle::Concise, tool_name, arguments);
+                            turn.tools.push(ToolRow::Other {
+                                id,
+                                started,
+                                label: crate::output::preview_line(&label, 128),
+                                arguments: arguments.clone(),
+                            });
+                        }
                     }
                 }
                 AgentEvent::ToolResultReceived {
@@ -1219,12 +1316,39 @@ impl App {
                     content,
                     ..
                 } => {
-                    if tool_name == "bash"
-                        && let Some(turn) = &mut self.turn
-                    {
-                        turn.tools
-                            .retain(|t| !matches!(t,ToolRow::Bash{id,..} if id==invocation_id));
-                    }
+                    let row = self.turn.as_mut().and_then(|turn| {
+                        turn.finished += 1;
+                        let index = turn.tools.iter().position(|row| match row {
+                            ToolRow::Other { id, .. } | ToolRow::Bash { id, .. } => {
+                                id == invocation_id
+                            }
+                        })?;
+                        Some(turn.tools.remove(index))
+                    });
+                    let mut args = Map::new();
+                    let elapsed = match row {
+                        Some(ToolRow::Bash {
+                            started, snapshot, ..
+                        }) if !snapshot.is_empty() => Some(started.elapsed()),
+                        Some(ToolRow::Other {
+                            arguments, started, ..
+                        }) => {
+                            args = arguments;
+                            Some(started.elapsed())
+                        }
+                        _ => None,
+                    };
+                    let elapsed = elapsed
+                        .map(|d| {
+                            if d.as_secs() == 0 {
+                                format!("  ·  {}ms", d.as_millis())
+                            } else {
+                                format!("  ·  {:.1}s", d.as_secs_f32())
+                            }
+                        })
+                        .unwrap_or_default();
+                    // Keep the shared, bounded receipt for file mutations and commands.
+                    // Only the durable outcome can show a successful change.
                     if let Some(summary) = crate::output::receipt_summary(
                         self.ask,
                         *invocation_id,
@@ -1233,6 +1357,37 @@ impl App {
                         content,
                     ) {
                         self.show_tool(tool_name, outcome, &summary);
+                        self.last_tool = Some(format!("{tool_name} [{outcome:?}]\n{summary}"));
+                    } else {
+                        let heading = format_tool_running(self.style, tool_name, &args);
+                        let body = if self.style == OutputStyle::Concise {
+                            crate::output::concise_body(tool_name, content)
+                        } else {
+                            content.clone()
+                        };
+                        let (mark, color) = if outcome.is_success() {
+                            ("✓", Color::Green)
+                        } else {
+                            ("✕", Color::Red)
+                        };
+                        self.screen
+                            .block(&format!("{mark} {heading}{elapsed}"), color);
+                        self.screen.block(
+                            &body,
+                            if !outcome.is_success() {
+                                Color::Red
+                            } else if self.style == OutputStyle::Concise {
+                                MUTED
+                            } else {
+                                Color::Reset
+                            },
+                        );
+                        self.last_tool = Some(format_tool_finished(
+                            OutputStyle::Default,
+                            tool_name,
+                            &args,
+                            content,
+                        ));
                     }
                 }
                 AgentEvent::ErrorOccurred { message, details } => {
@@ -1244,13 +1399,28 @@ impl App {
                     {
                         self.discard_inputs(&failure.message_ids);
                     }
-                    self.screen.push(&format!("{message}\n"), Color::Red);
+                    self.screen.block(&format!("✕ {message}"), Color::Red);
                 }
                 AgentEvent::AgentTurnEnded { turn_id } => {
-                    if let Some(turn) = self.turn.take_if(|turn| turn.id == *turn_id)
-                        && turn.cancel_requested
-                    {
-                        self.screen.push("(interrupted)\n", Color::DarkGrey);
+                    if let Some(turn) = self.turn.take_if(|turn| turn.id == *turn_id) {
+                        self.screen.end_answer();
+                        let elapsed = turn.started.elapsed().as_secs();
+                        let count = turn.finished;
+                        let label = if turn.cancel_requested {
+                            "Interrupted"
+                        } else {
+                            "Elapsed"
+                        };
+                        if elapsed >= 2 || count > 0 || turn.cancel_requested {
+                            let mut summary = format!("  {label} {elapsed}s");
+                            if count > 0 {
+                                summary.push_str(&format!(
+                                    "  ·  {count} tool call{}",
+                                    if count == 1 { "" } else { "s" }
+                                ));
+                            }
+                            self.screen.block(&summary, MUTED);
+                        }
                     }
                 }
                 _ => {}
@@ -1260,28 +1430,28 @@ impl App {
 
     fn on_live(&mut self, event: &LiveEvent) {
         match event {
+            LiveEvent::AssistantMessageTextStarted { .. } => {
+                self.screen.end_answer();
+                self.screen.answer = Some(markdown::Answer::default());
+            }
             LiveEvent::AssistantMessageTextDelta { delta, .. } => {
-                self.screen.push(delta, Color::Green);
+                self.screen.answer.get_or_insert_default();
+                self.screen.push(delta, Color::Reset);
             }
-            LiveEvent::AssistantMessageTextCompleted { .. } => {
-                self.screen.push("\n", Color::Green);
-            }
-            LiveEvent::AssistantMessageThinkingStarted { .. } => {
+            LiveEvent::AssistantMessageTextCompleted { .. } => self.screen.end_answer(),
+            LiveEvent::AssistantMessageThinkingStarted { .. }
+            | LiveEvent::AssistantMessageThinkingDelta { .. } => {
                 if let Some(turn) = &mut self.turn {
-                    turn.thinking = Some(String::new());
-                }
-            }
-            LiveEvent::AssistantMessageThinkingDelta { delta, .. } => {
-                if let Some(turn) = &mut self.turn {
-                    turn.thinking.get_or_insert_default().push_str(delta);
+                    turn.thinking = true;
                 }
             }
             LiveEvent::AssistantMessageThinkingCompleted { content, .. } => {
                 if let Some(turn) = &mut self.turn {
-                    turn.thinking = None;
+                    turn.thinking = false;
                 }
-                self.screen
-                    .push(&format!("* Thinking:\n{content}\n"), Color::Blue);
+                if self.style == OutputStyle::Default && !content.is_empty() {
+                    self.screen.block(&format!("Thinking\n{content}"), MUTED);
+                }
             }
             LiveEvent::ToolArgumentPreviews { step_id, previews } => {
                 if let Some(turn) = &mut self.turn
@@ -1291,56 +1461,8 @@ impl App {
                     turn.drafts.clone_from(previews);
                 }
             }
-            LiveEvent::ToolExecutionStarted {
-                tool_call_id,
-                tool_name,
-                arguments,
-                ..
-            } => {
-                if crate::output::waits_for_receipt(self.ask, tool_name) {
-                    return;
-                }
-                if let Some(turn) = &mut self.turn {
-                    turn.tools.push(ToolRow::Other {
-                        id: tool_call_id.clone(),
-                        label: format_tool_running(self.style, tool_name, arguments),
-                        arguments: arguments.clone(),
-                    });
-                }
-            }
-            LiveEvent::ToolExecutionEnded {
-                tool_call_id,
-                tool_name,
-                result,
-                ..
-            } => {
-                if crate::output::waits_for_receipt(self.ask, tool_name) {
-                    return;
-                }
-                let arguments = self.turn.as_mut().and_then(|turn| {
-                    let index = turn
-                        .tools
-                        .iter()
-                        .position(|t| matches!(t,ToolRow::Other{id,..} if id==tool_call_id))?;
-                    let ToolRow::Other { arguments, .. } = turn.tools.remove(index) else {
-                        unreachable!()
-                    };
-                    Some(arguments)
-                });
-                if knuth_agent::is_file_mutation(tool_name) {
-                    return;
-                }
-                let text = match (self.style, arguments) {
-                    (OutputStyle::Default, None) => format!("* Result:\n{result}\n"),
-                    (style, arguments) => format_tool_finished(
-                        style,
-                        tool_name,
-                        &arguments.unwrap_or_default(),
-                        result,
-                    ),
-                };
-                self.screen.push(&text, Color::Cyan);
-            }
+            // Tool rows follow committed invocation IDs, including duplicate model IDs.
+            LiveEvent::ToolExecutionStarted { .. } | LiveEvent::ToolExecutionEnded { .. } => {}
             LiveEvent::ToolExecutionUpdated {
                 invocation_id,
                 snapshot,
@@ -1363,161 +1485,7 @@ impl App {
                     }
                 }
             }
-            LiveEvent::AssistantMessageTextStarted { .. } => {}
         }
-    }
-
-    /// Builds the live region and the cursor position inside it.
-    fn region(&self, width: usize, height: usize) -> (Vec<Line>, (usize, usize)) {
-        let mut lines: Vec<Line> = Vec::new();
-        if let Some(turn) = &self.turn {
-            // Requested precedes permission checks. Only a snapshot confirms execution.
-            let visible = turn
-                .tools
-                .iter()
-                .filter(|row| !matches!(row, ToolRow::Bash {snapshot, ..} if snapshot.is_empty()));
-            let count = visible.clone().count();
-            let elapsed = turn.started.elapsed();
-            let frame = SPINNER[(elapsed.as_millis() / 80) as usize % SPINNER.len()];
-            let label = if turn.cancel_requested {
-                "Interrupting…"
-            } else if turn.thinking.is_some() {
-                "Thinking…"
-            } else if count > 0 {
-                "Running…"
-            } else {
-                "Working…"
-            };
-            let interrupt = if self.paths.is_some() {
-                "ctrl+c"
-            } else {
-                "esc"
-            };
-            let meta = format!(" ({}s · {interrupt} to interrupt)", elapsed.as_secs());
-            let mut line = vec![
-                frame.to_string().cyan(),
-                format!(" {label}").bold(),
-                meta.clone().dark_grey(),
-            ];
-            if let Some(thinking) = turn.thinking.as_deref().filter(|t| !t.is_empty()) {
-                let room = width.saturating_sub(str_width(label) + str_width(&meta) + 4);
-                if room > 8 {
-                    let preview = thinking.split_whitespace().collect::<Vec<_>>().join(" ");
-                    let preview = super::tail(&preview, room);
-                    line.push(format!(" {}", fit(preview, room)).dark_grey());
-                }
-            }
-            lines.push(line);
-            for draft in turn.drafts.iter().take(MAX_TOOL_ROWS) {
-                let path = draft.path.as_deref().unwrap_or("…");
-                let snippet = draft.snippet.as_deref().unwrap_or_default();
-                let row = format!(
-                    "Preparing {} · {} B args · {path}  {snippet}",
-                    draft.tool_name, draft.argument_bytes
-                );
-                let row = crate::output::preview_line(&row, width);
-                lines.push(vec![fit(&row, width.saturating_sub(1)).dark_grey()]);
-            }
-            for tool in visible.take(MAX_TOOL_ROWS) {
-                let room = width.saturating_sub(1);
-                match tool {
-                    ToolRow::Other { label, .. } => {
-                        lines.push(vec![fit(&format!("  ⎿ {label}"), room).cyan()])
-                    }
-                    ToolRow::Bash {
-                        label,
-                        started,
-                        snapshot,
-                        ..
-                    } => {
-                        lines.push(vec![
-                            fit(
-                                &format!("  ⎿ {}s {label}", started.elapsed().as_secs()),
-                                room,
-                            )
-                            .cyan(),
-                        ]);
-                        if !turn.cancel_requested {
-                            for stream in snapshot.lines().take(2) {
-                                let row = crate::output::preview_line(stream, 256);
-                                let Some((name, text)) = row.split_once(": ") else {
-                                    continue;
-                                };
-                                let tail = super::tail(text, room.saturating_sub(14));
-                                lines.push(vec![
-                                    fit(&format!("    {name}: {tail}"), room).dark_grey(),
-                                ]);
-                            }
-                        }
-                    }
-                }
-            }
-            if count > MAX_TOOL_ROWS {
-                lines.push(vec![
-                    format!("  … +{} more", count - MAX_TOOL_ROWS).dark_grey(),
-                ]);
-            }
-        }
-        for queued in &self.queued {
-            let first = queued.text.lines().next().unwrap_or_default();
-            lines.push(vec![
-                fit(&format!("↳ queued: {first}"), width.saturating_sub(1)).dark_grey(),
-            ]);
-        }
-
-        if let Some(search) = &self.composer.search {
-            let label = if search.failed {
-                "failing reverse-i-search"
-            } else {
-                "reverse-i-search"
-            };
-            lines.push(vec![
-                fit(
-                    &format!("({label})`{}'", search.query),
-                    width.saturating_sub(1),
-                )
-                .yellow(),
-            ]);
-        }
-
-        if let Some(menu) = &self.paths {
-            menu.draw(&mut lines, width.saturating_sub(1));
-        }
-        let rule = || vec!["─".repeat(width.saturating_sub(1)).dark_grey()];
-        lines.push(rule());
-        let (rows, (cur_row, cur_col)) = self.composer.layout(width.saturating_sub(3));
-        let reserved = lines.len() + 2 + 1; // rules, footer, pending line
-        let max_rows = height.saturating_sub(reserved + 1).clamp(1, MAX_INPUT_ROWS);
-        let start = (cur_row + 1).saturating_sub(max_rows);
-        let input_top = lines.len();
-        if self.composer.is_empty() {
-            let hint = if self.turn.is_some() {
-                "Type to queue a message"
-            } else {
-                "Type a message · /help for keys"
-            };
-            lines.push(vec!["› ".to_string().bold(), hint.to_string().dark_grey()]);
-        } else {
-            for (i, row) in rows.iter().enumerate().skip(start).take(max_rows) {
-                let prefix = if i == 0 { "› " } else { "  " };
-                lines.push(vec![prefix.to_string().bold(), row.clone().reset()]);
-            }
-        }
-        let cursor = (input_top + cur_row - start, cur_col + 2);
-        lines.push(rule());
-
-        let hint = if self.exit_armed {
-            "Press Ctrl+C again to exit"
-        } else if self.paths.is_some() {
-            "esc to dismiss · ctrl+c to interrupt"
-        } else if self.turn.is_some() {
-            "enter to queue · esc to interrupt"
-        } else {
-            "enter to send · shift+enter newline · ctrl+d exit"
-        };
-        let footer = format!("  {} · {hint}", self.model);
-        lines.push(vec![fit(&footer, width.saturating_sub(1)).dark_grey()]);
-        (lines, cursor)
     }
 
     fn draw(&mut self) -> io::Result<()> {
@@ -1530,7 +1498,7 @@ impl App {
         } else {
             self.region(w as usize, h as usize)
         };
-        self.screen.draw(w as usize, &region, cursor)
+        self.screen.draw(&region, cursor)
     }
 }
 
@@ -1554,7 +1522,13 @@ pub async fn run(
         review: None,
         paths: None,
         style: settings.output_style,
-        model: settings.base.model.id.clone(),
+        model: crate::output::preview_line(&settings.base.model.id, 120),
+        policy: settings.base.policy_mode.as_str().into(),
+        provider: crate::output::preview_line(&settings.base.model.provider.0, 80),
+        cwd: crate::output::preview_line(&std::env::current_dir()?.display().to_string(), 512),
+        turns: usize::from(transcript.is_some()),
+        menu: Menu::default(),
+        last_tool: None,
         composer: Composer {
             history: history_file.as_ref().map(load_history).unwrap_or_default(),
             ..Composer::default()
@@ -1566,11 +1540,10 @@ pub async fn run(
         exit_armed: false,
         screen: Screen::new(),
     };
-    let cwd = std::env::current_dir()
-        .map(|d| d.display().to_string())
-        .unwrap_or_default();
+    let (width, height) = terminal::size()?;
     app.screen
-        .push(&format!("knuth · {} · {cwd}\n", app.model), Color::DarkGrey);
+        .committed
+        .extend(app.banner(width as usize, height as usize));
     if app.ask {
         app.screen.push(
             "Ask mode · file edits allowed · Bash and Python require approval\n",
@@ -1591,13 +1564,15 @@ pub async fn run(
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     let result: Result<()> = async {
+        let mut redraw = true;
         loop {
             // An accepted input can precede its start (or dispatch failure).
             // Avoid an idle flash or targeting Ctrl+C without a known turn ID.
             let awaiting_start = app.turn.is_none() && !app.queued.is_empty();
-            if !awaiting_start {
+            if !awaiting_start && redraw {
                 app.draw()?;
             }
+            redraw = true;
             let action = tokio::select! {
                 event = events.next(), if !awaiting_start => {
                     if !app.busy() && outcome != "idle"
@@ -1613,6 +1588,8 @@ pub async fn run(
                         Some(Ok(Event::Key(key))) => app.on_key(key),
                         Some(Ok(Event::Paste(text))) => {
                             app.paths = None;
+                            app.menu = Menu::default();
+                            app.composer.search = None;
                             app.composer.insert_step(&sanitize_input(&text));
                             Action::None
                         }
@@ -1627,6 +1604,7 @@ pub async fn run(
                         request_number += 1;
                         let prompt = Review::new(&request, request_number);
                         app.paths = None;
+                        app.menu = Menu::default();
                         app.review = Some((request, prompt));
                     } else {
                         approvals = None;
@@ -1643,6 +1621,12 @@ pub async fn run(
                     }
                     let was_busy = app.busy();
                     let cancelled = app.turn.as_ref().is_some_and(|turn| turn.cancel_requested);
+                    // Coalesce streaming deltas at the spinner cadence. Approval
+                    // prompts, keyboard input and durable events repaint immediately.
+                    redraw = !matches!(event, SessionEvent::Live(
+                        LiveEvent::AssistantMessageTextDelta { .. } |
+                        LiveEvent::AssistantMessageThinkingDelta { .. }
+                    ));
                     app.on_agent_event(&event);
                     if was_busy && !app.busy() {
                         if cancelled {
@@ -1661,6 +1645,7 @@ pub async fn run(
                 Action::Cancel => {
                     let Some(turn) = &mut app.turn else { continue };
                     if turn.cancel_requested {
+                        app.screen.end_answer();
                         app.screen.push("force quit\n", Color::Red);
                         let _ = app.screen.finish();
                         restore_terminal(guard.enhanced); // exit() skips Drop
@@ -1681,11 +1666,31 @@ pub async fn run(
                 }
                 Action::Submit(text) => match text.trim() {
                     "/exit" | "/quit" => return Ok(()),
-                    "/help" => app.screen.push(&local::help(), Color::DarkGrey),
-                    "/status" => app.screen.push(&local::status(settings, &cwd, session.id), Color::Cyan),
-                    "/usage" => app.screen.push(&local::usage(usage), Color::Cyan),
-                    "/tools" => app.screen.push(&tools, Color::Cyan),
-                    "/skills" => app.screen.push(&skills, Color::Cyan),
+                    "/help" => app.help(),
+                    "/status" => {
+                        app.screen.block(&local::status(settings, &app.cwd, session.id, app.style), Color::Cyan);
+                        app.screen.block(&local::usage(usage), MUTED);
+                    }
+                    "/usage" => app.screen.block(&local::usage(usage), Color::Cyan),
+                    "/tools" => app.screen.block(&tools, Color::Cyan),
+                    "/skills" => app.screen.block(&skills, Color::Cyan),
+                    "/clear" => app.screen.clear_all(),
+                    "/style" => app.toggle_style(),
+                    "/last" => app.screen.block(
+                        app.last_tool.as_deref().unwrap_or("No completed tools in this run."),
+                        Color::Reset,
+                    ),
+                    "/dequeue" => {
+                        if let Some(input) = app.queued.last() {
+                            let result = session.withdraw_pending_input(input.id).await;
+                            match result {
+                                Ok(withdrawn) => app.recall(withdrawn),
+                                Err(err) => app.screen.block(&format!("Withdrawal failed: {err}"), Color::Red),
+                            }
+                        } else {
+                            app.screen.block("The queue is empty.", MUTED);
+                        }
+                    }
                     _ => {
                         let id = session.submit_input(text.clone(), vec![]).await?;
                         if !app.busy() {
@@ -1709,8 +1714,15 @@ pub async fn run(
 }
 
 #[cfg(test)]
+mod interaction_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    fn plain(line: &Line) -> String {
+        line.iter().map(|span| span.content().as_str()).collect()
+    }
 
     pub(super) fn queued_app(ids: &[MessageId]) -> App {
         App {
@@ -1719,6 +1731,12 @@ mod tests {
             paths: None,
             style: OutputStyle::default(),
             model: "test".into(),
+            policy: "auto".into(),
+            provider: "provider".into(),
+            cwd: "/work".into(),
+            menu: Menu::default(),
+            turns: 0,
+            last_tool: None,
             composer: Composer::default(),
             history_file: None,
             turn: None,
@@ -1736,7 +1754,7 @@ mod tests {
         }
     }
 
-    fn durable(event: AgentEvent) -> SessionEvent {
+    pub(super) fn durable(event: AgentEvent) -> SessionEvent {
         SessionEvent::Durable(knuth_core::StoredEvent::new(event, 0, None).unwrap())
     }
 
@@ -1853,8 +1871,8 @@ mod tests {
         let live = rows(&app);
         assert!(live.contains("first") && !live.contains("second") && !live.contains("late"));
         assert_eq!(app.screen.committed.len(), 2);
-        assert!(app.screen.committed[0].0.contains("bash [Error]"));
-        assert!(app.screen.committed[1].0.ends_with(" committed"));
+        assert!(plain(&app.screen.committed[0]).contains("bash [Error]"));
+        assert!(plain(&app.screen.committed[1]).ends_with(" committed"));
         app.turn.as_mut().unwrap().cancel_requested = true;
         app.on_agent_event(&progress(a, "more"));
         let live = rows(&app);
@@ -1875,7 +1893,13 @@ mod tests {
             assert_eq!(app.composer.text(), expected);
         }
         assert!(local::usage(Default::default()).contains("unavailable"));
-        assert!(local::help().contains("/skills"));
+        app.help();
+        assert!(
+            app.screen
+                .committed
+                .iter()
+                .any(|l| plain(l).contains("/skills"))
+        );
     }
 
     #[test]
@@ -1915,12 +1939,8 @@ mod tests {
             result: "denied".into(),
         });
         assert_eq!(app.screen.committed.len(), 2);
-        assert!(
-            app.screen.committed[0]
-                .0
-                .contains("python_exec [PolicyDenied]")
-        );
-        assert!(app.screen.committed[1].0.ends_with("denied"));
+        assert!(plain(&app.screen.committed[0]).contains("python_exec [PolicyDenied]"));
+        assert!(plain(&app.screen.committed[1]).ends_with("denied"));
     }
 
     #[test]
@@ -1950,13 +1970,16 @@ mod tests {
             app.on_agent_event(&end);
             let lines = &app.screen.committed;
             assert_eq!(
-                lines.iter().filter(|(s, _)| s.contains("+changed")).count(),
+                lines
+                    .iter()
+                    .filter(|line| plain(line).contains("+changed"))
+                    .count(),
                 usize::from(outcome.is_success())
             );
             assert_eq!(
                 lines
                     .iter()
-                    .filter(|(s, _)| s.contains("edit_file"))
+                    .filter(|line| plain(line).contains("edit_file"))
                     .count(),
                 1
             );
@@ -1992,19 +2015,14 @@ mod tests {
                 text: "pending".into(),
             }],
         });
-        let lines: Vec<_> = app
-            .screen
-            .committed
-            .iter()
-            .map(|(s, _)| s.as_str())
-            .collect();
+        let lines: Vec<_> = app.screen.committed.iter().map(plain).collect();
         assert!(lines.windows(7).any(|w| w
             == [
-                "› one",
+                "❯ one",
                 "",
-                "two",
+                "● two",
                 "(truncated)",
-                "* read_file [PolicyDenied]",
+                "✕ read_file [PolicyDenied]",
                 "  safe",
                 "Pending inputs: 1 (not started)"
             ]));
@@ -2039,7 +2057,7 @@ mod tests {
             .screen
             .committed
             .iter()
-            .map(|(text, _)| text.as_str())
+            .map(plain)
             .filter(|s| !s.is_empty())
             .collect();
         let marker = "(No confirmed end for this turn)";
@@ -2047,15 +2065,15 @@ mod tests {
             lines,
             [
                 "── Previous conversation ──",
-                "› same",
-                "› same",
+                "❯ same",
+                "❯ same",
                 marker,
                 "(Model step cancelled)",
-                "› same",
+                "❯ same",
                 "(Model step failed)",
-                "› same",
+                "❯ same",
                 marker,
-                "saved reply",
+                "● saved reply",
                 "── Resumed ──"
             ]
         );
@@ -2100,7 +2118,7 @@ mod tests {
             .screen
             .committed
             .iter()
-            .filter_map(|(text, _)| text.strip_prefix("› "))
+            .filter_map(|line| plain(line).strip_prefix("❯ ").map(str::to_owned))
             .collect();
         assert_eq!(echoes, ["same", "same", "same", "new"]);
     }
@@ -2124,7 +2142,7 @@ mod tests {
             .screen
             .committed
             .iter()
-            .filter_map(|(text, _)| text.strip_prefix("› "))
+            .filter_map(|line| plain(line).strip_prefix("❯ ").map(str::to_owned))
             .collect();
         assert_eq!(echoes, ["M1", "M3"]);
         app.on_agent_event(&durable(AgentEvent::AgentTurnEnded {
@@ -2287,16 +2305,15 @@ mod tests {
     }
 
     #[test]
-    fn screen_commits_complete_lines_and_chunks_long_pending() {
+    fn screen_commits_complete_lines_and_previews_long_pending() {
         let mut s = Screen::new();
         s.push("hello\nwor\x1b[31mld", Color::Green);
-        assert_eq!(s.committed, vec![("hello".to_string(), Color::Green)]);
+        assert_eq!(s.committed, vec![vec!["hello".to_string().green()]]);
         assert_eq!(s.pending, "world");
-        s.chunk_pending(4);
-        assert_eq!(s.committed.len(), 2);
-        assert_eq!(s.pending, "d");
+        assert_eq!(s.preview(4, 1), vec![vec!["d".to_string().green()]]);
+        assert_eq!(s.pending, "world");
         s.push("x", Color::Red); // color change commits the pending line
-        assert_eq!(s.committed.last().unwrap().0, "d");
+        assert_eq!(s.committed.last().unwrap()[0].content(), "world");
         assert_eq!(s.pending, "x");
     }
 
@@ -2318,7 +2335,7 @@ mod tests {
         // A newline inside a CSI aborts it and still breaks the line.
         let mut s = Screen::new();
         s.push("x\x1b[3\ny", Color::Reset);
-        assert_eq!(s.committed.last().unwrap().0, "x");
+        assert_eq!(s.committed.last().unwrap()[0].content(), "x");
         assert_eq!(s.pending, "y");
     }
 

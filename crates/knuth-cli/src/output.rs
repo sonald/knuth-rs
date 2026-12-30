@@ -111,7 +111,7 @@ pub fn format_tool_finished(
         }
         OutputStyle::Concise => {
             let heading = compact_invocation(tool_name, arguments);
-            let body = indent_result(&concise_result_body(tool_name, result));
+            let body = concise_body(tool_name, result);
             format!("* {heading}\n{body}\n")
         }
     }
@@ -177,6 +177,10 @@ fn heading_preview(text: &str) -> String {
         .find(|line| !line.is_empty())
         .unwrap_or("");
     truncate_chars(line, CONCISE_ARG_CHARS)
+}
+
+pub fn concise_body(tool_name: &str, result: &str) -> String {
+    indent_result(&concise_result_body(tool_name, result))
 }
 
 fn concise_result_body(tool_name: &str, result: &str) -> String {

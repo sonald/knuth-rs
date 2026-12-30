@@ -15,6 +15,7 @@ impl UserSettings {
     pub async fn load(
         model_override: Option<&str>,
         config_override: Option<&Path>,
+        fallback: OutputStyle,
     ) -> Result<Self> {
         let base = Settings::load(model_override, config_override).await?;
         let from_file: Option<OutputStyle> = base.section("output_style")?;
@@ -23,7 +24,7 @@ impl UserSettings {
             .transpose()
             .map_err(|e| anyhow!("KNUTH_OUTPUT_STYLE: {e}"))?
             .or(from_file)
-            .unwrap_or_default();
+            .unwrap_or(fallback);
         Ok(Self { base, output_style })
     }
 }
@@ -73,7 +74,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn output_style_defaults_to_default_and_env_overrides_yaml() {
+    async fn output_style_prefers_env_then_yaml_then_mode_fallback() {
         let dir = env::temp_dir().join(format!("knuth-output-style-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         let config_path = dir.join("knuth.yaml");
@@ -99,8 +100,19 @@ output_style: concise
             ("KNUTH_POLICY_MODE", None),
             ("KNUTH_OUTPUT_STYLE", None),
         ]);
-        let settings = UserSettings::load(None, Some(&config_path)).await.unwrap();
+        let settings = UserSettings::load(None, Some(&config_path), OutputStyle::Default)
+            .await
+            .unwrap();
         assert_eq!(settings.output_style, OutputStyle::Concise);
+        let contents = fs::read_to_string(&config_path).unwrap();
+        fs::write(&config_path, contents.replace("output_style: concise", "")).unwrap();
+        for fallback in [OutputStyle::Default, OutputStyle::Concise] {
+            let settings = UserSettings::load(None, Some(&config_path), fallback)
+                .await
+                .unwrap();
+            assert_eq!(settings.output_style, fallback);
+        }
+        fs::write(&config_path, contents).unwrap();
         drop(_env);
 
         let _env = EnvGuard::set(&[
@@ -110,7 +122,9 @@ output_style: concise
             ("KNUTH_CONFIG", None),
             ("KNUTH_BASE_URL", None),
         ]);
-        let settings = UserSettings::load(None, Some(&config_path)).await.unwrap();
+        let settings = UserSettings::load(None, Some(&config_path), OutputStyle::Default)
+            .await
+            .unwrap();
         assert_eq!(settings.output_style, OutputStyle::Default);
 
         fs::remove_dir_all(dir).unwrap();

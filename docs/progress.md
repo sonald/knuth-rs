@@ -4,8 +4,8 @@
 
 ## 当前事项
 
-- **本批基线**　F5 `71d6e22`。最新提交按上方 Git 核对。
-- **本批已完成**　[日常使用](../README.md)补齐 grep 选项、本地会话信息、命令与项目路径补全及历史会话查找。权限、执行调度与持久化语义不变。
+- **本批基线**　`49d35ef`。最新提交按上方 Git 核对。
+- **本批已完成**　[日常使用](../README.md)更新交互界面、命令与路径菜单、流式回复、工具结果和消息撤回。权限、执行调度与持久化语义不变。
 - **下一步**　差异化功能待讨论和确认，尚无新授权。F6 长上下文未启动，模型失败后继续仍是候选。11B 和 12D-2 暂缓，11B-1 已否决。
 - **后续文件工具候选**　超长单行超过读取上限时获取版本，长行 diff 裁剪时保留实际变化位置。本轮只记录。
 
@@ -34,6 +34,7 @@
 | grep 忽略大小写、上下文及文件列表 | `8b07d5e` | `grep_context`、`exploration` |
 | 交互端状态、用量、工具及技能 | `47edee5` | `local_command_completion`、`session_usage` |
 | 项目路径补全 | `b9d8d71` | `path_selection`、`path_choices`、`exploration_reports_links` |
+| 交互式命令菜单、流式回复、工具回执和队列撤回 | `git log -1 --grep="^Refresh interactive chat"` | `interaction_tests`、`path_selection`、`bash_rows` |
 | 当前目录按首条输入或 ID 查找会话、结果限量 | `git log -1 --grep="^Filter saved sessions"` | `session_search`、`preview_is_one` |
 
 ## 证据及限制
