@@ -138,9 +138,9 @@ async fn sqlite_strict_resume_keeps_last_prompt_and_does_not_dispatch() {
         .collect();
     assert_eq!(prompts, ["P0", "P1", ""]);
     assert_eq!(events.len(), 10);
-    for pair in events[6..].chunks_exact(2) {
-        assert!(matches!(pair[0].event, AgentEvent::SessionStarted { .. }));
-        assert!(matches!(pair[1].event, AgentEvent::SessionEnded { .. }));
+    for [start, end] in events[6..].as_chunks::<2>().0 {
+        assert!(matches!(start.event, AgentEvent::SessionStarted { .. }));
+        assert!(matches!(end.event, AgentEvent::SessionEnded { .. }));
     }
     let mut log = EventLog::new(Box::new(db));
     log.recover().await.unwrap();

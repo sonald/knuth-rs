@@ -56,7 +56,7 @@ pub enum AgentSessionError {
     StoreError(#[from] EventStoreError),
 
     #[error("Failed to send event to store: {0}")]
-    ChannelSendError(#[from] SendError<AgentEvent>),
+    ChannelSendError(#[source] Box<SendError<AgentEvent>>),
 
     #[error("Actor task failed: {0}")]
     ActorTaskFailed(#[from] tokio::task::JoinError),
@@ -72,6 +72,14 @@ pub enum AgentSessionError {
 
     #[error("Hook error: {0}")]
     HookError(#[from] HookError),
+}
+
+// SendError owns the entire undelivered event. Keep it recoverable without
+// making every actor reply reserve space for the largest event variant.
+impl From<SendError<AgentEvent>> for AgentSessionError {
+    fn from(error: SendError<AgentEvent>) -> Self {
+        Self::ChannelSendError(Box::new(error))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1358,8 +1366,9 @@ fn build_message_from_hints(hints: Vec<UserContent>) -> Option<UserContent> {
             UserContent::Blocks(blocks) => blocks,
         })
         .map(|b| match b {
-            UserContentBlock::Text(text) => UserContentBlock::text(format! {
-            r"<system-reminder>{}</system-reminder>", text.text}),
+            UserContentBlock::Text(text) => {
+                UserContentBlock::text(format!("<system-reminder>{}</system-reminder>", text.text))
+            }
             _ => unreachable!("unexpected hint type"),
         })
         .collect();
@@ -1754,6 +1763,20 @@ mod tests {
     mod execution;
     mod sqlite;
     use super::*;
+
+    #[test]
+    fn send_failure_keeps_the_event_outside_the_command_reply() {
+        let id = SessionId::new();
+        let error: AgentSessionError =
+            SendError(AgentEvent::SessionStarted { session_id: id }).into();
+        let AgentSessionError::ChannelSendError(undelivered) = error else {
+            panic!("missing undelivered event");
+        };
+        assert!(
+            matches!(undelivered.0, AgentEvent::SessionStarted { session_id } if session_id == id)
+        );
+        assert!(size_of::<Result<bool, AgentSessionError>>() < size_of::<AgentEvent>());
+    }
 
     #[test]
     fn hints_without_blocks_yield_no_message() {

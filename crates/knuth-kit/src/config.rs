@@ -213,9 +213,9 @@ where
 {
     #[cfg(target_os = "windows")]
     {
-        return env_var("APPDATA")
+        env_var("APPDATA")
             .or_else(|| env_var("USERPROFILE").map(|home| format!("{home}\\AppData\\Roaming")))
-            .map(PathBuf::from);
+            .map(PathBuf::from)
     }
 
     #[cfg(target_os = "macos")]
@@ -227,9 +227,9 @@ where
 
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        return env_var("XDG_CONFIG_HOME")
+        env_var("XDG_CONFIG_HOME")
             .map(PathBuf::from)
-            .or_else(|| env_var("HOME").map(|home| PathBuf::from(home).join(".config")));
+            .or_else(|| env_var("HOME").map(|home| PathBuf::from(home).join(".config")))
     }
 
     #[cfg(not(any(unix, target_os = "windows")))]
