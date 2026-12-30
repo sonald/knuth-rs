@@ -238,7 +238,7 @@ async fn build_session(
         model: user_settings.base.model.clone(),
         options: user_settings.base.options.clone(),
         policy_engine: Arc::new(policy_engine),
-        policy_context: PolicyContext {},
+        policy_context: PolicyContext::default(),
         hooks: Arc::new(hooks),
         workspace,
         session_dir,

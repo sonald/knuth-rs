@@ -5,7 +5,10 @@ use tokio_util::sync::CancellationToken;
 use crate::{ToolProgress, ToolResult};
 
 #[derive(Clone, Debug, Default)]
-pub struct PolicyContext {}
+pub struct PolicyContext {
+    /// Set by the harness for the effective call, independent of live progress.
+    pub invocation: Option<crate::ToolInvocationKey>,
+}
 
 #[async_trait]
 pub trait PolicyEngineTrait: Send + Sync {

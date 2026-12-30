@@ -1,13 +1,45 @@
 use ai::{Tool, ToolCall};
 use async_trait::async_trait;
+use knuth_agent::ToolInvocationKey;
 use knuth_agent::{
     AgentTool, AgentToolRegistry, ToolCapabilities, ToolError, ToolInput, ToolResult,
     policy::{PolicyContext, PolicyEngineTrait},
 };
 use knuth_core::ToolOutcome;
+use std::path::{Path, PathBuf};
 use std::{str::FromStr, sync::Arc};
+use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
+
+/// Only the owner of this request can answer its invocation. A dropped
+/// request denies the call. No lookup by model ID or reusable grant.
+pub struct CommandApproval {
+    key: ToolInvocationKey,
+    call: ToolCall,
+    cwd: PathBuf,
+    cancel: CancellationToken,
+    reply: oneshot::Sender<bool>,
+}
+
+impl CommandApproval {
+    pub fn key(&self) -> ToolInvocationKey {
+        self.key
+    }
+    pub fn call(&self) -> &ToolCall {
+        &self.call
+    }
+    pub fn cwd(&self) -> &Path {
+        &self.cwd
+    }
+    pub fn pending(&self) -> bool {
+        !self.cancel.is_cancelled() && !self.reply.is_closed()
+    }
+    /// Reports delivery, not execution. Only the receipt describes the result.
+    pub fn respond(self, allow_once: bool) -> bool {
+        self.pending() && self.reply.send(allow_once).is_ok()
+    }
+}
 
 #[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -16,6 +48,7 @@ pub enum PolicyMode {
     ReadOnly,
     #[serde(alias = "accept_edits", alias = "acceptedits")]
     AcceptEdits,
+    Ask,
     #[default]
     #[serde(alias = "default")]
     Auto,
@@ -29,6 +62,7 @@ impl PolicyMode {
         match self {
             PolicyMode::ReadOnly => "read-only",
             PolicyMode::AcceptEdits => "accept-edits",
+            PolicyMode::Ask => "ask",
             PolicyMode::Auto => "auto",
             PolicyMode::BypassPermissions => "bypass-permissions",
         }
@@ -42,6 +76,7 @@ impl FromStr for PolicyMode {
         match s.trim().to_ascii_lowercase().as_str() {
             "read-only" | "read_only" | "readonly" => Ok(PolicyMode::ReadOnly),
             "accept-edits" | "accept_edits" | "acceptedits" => Ok(PolicyMode::AcceptEdits),
+            "ask" => Ok(PolicyMode::Ask),
             "auto" | "default" => Ok(PolicyMode::Auto),
             "bypass-permissions" | "bypass_permissions" | "bypass" => {
                 Ok(PolicyMode::BypassPermissions)
@@ -54,12 +89,14 @@ impl FromStr for PolicyMode {
 #[derive(Debug)]
 enum Decision {
     Allow,
+    Cancelled,
     Deny { reason: String },
 }
 
 pub struct DefaultPolicyEngine {
     tool_registry: AgentToolRegistry,
     policy_mode: PolicyMode,
+    approvals: Option<mpsc::Sender<CommandApproval>>,
 }
 
 #[async_trait]
@@ -92,14 +129,21 @@ impl PolicyEngineTrait for DefaultPolicyEngine {
             };
         };
 
-        match self.decide(tool.clone(), &tool_call.arguments, ctx).await {
+        match self.decide(tool.clone(), tool_call, ctx, &cancel).await {
             Decision::Deny { reason } => {
                 return ToolResult {
                     outcome: ToolOutcome::PolicyDenied,
                     content: reason,
                 };
             }
-            Decision::Allow => {}
+            Decision::Allow
+                if !matches!(self.policy_mode, PolicyMode::Ask) || !cancel.is_cancelled() => {}
+            Decision::Cancelled | Decision::Allow => {
+                return ToolResult {
+                    outcome: ToolOutcome::Cancelled,
+                    content: "Cancelled before tool execution".into(),
+                };
+            }
         }
 
         let result = tool
@@ -121,6 +165,7 @@ impl DefaultPolicyEngine {
         Self {
             tool_registry,
             policy_mode,
+            approvals: None,
         }
     }
 
@@ -130,6 +175,54 @@ impl DefaultPolicyEngine {
         Self::new(registry, policy_mode)
     }
 
+    /// Install a single interactive responder for this engine before sharing it.
+    pub fn command_approvals(&mut self) -> mpsc::Receiver<CommandApproval> {
+        let (tx, rx) = mpsc::channel(1);
+        self.approvals = Some(tx);
+        rx
+    }
+
+    async fn ask(
+        &self,
+        call: &ToolCall,
+        ctx: &PolicyContext,
+        cancel: &CancellationToken,
+    ) -> Decision {
+        let deny = |reason: &str| Decision::Deny {
+            reason: reason.into(),
+        };
+        let (Some(tx), Some(key)) = (&self.approvals, ctx.invocation) else {
+            return deny("ask mode requires an interactive command approval");
+        };
+        let Ok(cwd) = std::env::current_dir() else {
+            return deny("Cannot verify the working directory");
+        };
+        let (reply, response) = oneshot::channel();
+        let request = CommandApproval {
+            key,
+            call: call.clone(),
+            cwd: cwd.clone(),
+            cancel: cancel.clone(),
+            reply,
+        };
+        // The worker can wait for capacity or a human. Neither the actor nor
+        // other workers wait on this queue to cancel or commit a result.
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Decision::Cancelled,
+            _ = tx.closed() => deny("Approval channel closed"),
+            result = async {
+                tx.send(request).await.ok()?;
+                response.await.ok()
+            } => match result {
+                Some(true) if std::env::current_dir().ok().as_ref() == Some(&cwd) => Decision::Allow,
+                Some(true) => deny("Working directory changed, request approval again"),
+                Some(false) => deny("User denied this command"),
+                None => deny("Approval unavailable"),
+            }
+        }
+    }
+
     pub fn register(&mut self, tool: Arc<dyn AgentTool>) {
         self.tool_registry.register(tool);
     }
@@ -137,17 +230,23 @@ impl DefaultPolicyEngine {
     async fn decide(
         &self,
         tool: Arc<dyn AgentTool>,
-        input: &ToolInput,
+        call: &ToolCall,
         ctx: &PolicyContext,
+        cancel: &CancellationToken,
     ) -> Decision {
         match self.policy_mode {
-            PolicyMode::ReadOnly => self.handle_readonly_mode(tool, input, ctx),
-            PolicyMode::AcceptEdits => {
+            PolicyMode::ReadOnly => self.handle_readonly_mode(tool, &call.arguments, ctx),
+            PolicyMode::Ask if matches!(call.name.as_str(), "bash" | "python_exec") => {
+                self.ask(call, ctx, cancel).await
+            }
+            PolicyMode::AcceptEdits | PolicyMode::Ask => {
                 let blocked = ToolCapabilities::EXECUTE_COMMAND | ToolCapabilities::NETWORK_ACCESS;
                 if tool.description().capabilities.intersects(blocked) {
                     Decision::Deny {
-                        reason: "accept-edits mode denies command execution and network access"
-                            .into(),
+                        reason: format!(
+                            "{} mode denies command execution and network access",
+                            self.policy_mode.as_str()
+                        ),
                     }
                 } else {
                     Decision::Allow
@@ -244,7 +343,7 @@ mod tests {
     }
 
     fn ctx() -> PolicyContext {
-        PolicyContext {}
+        PolicyContext::default()
     }
 
     fn write_call(path: &str, content: &str) -> ToolCall {
@@ -286,6 +385,50 @@ mod tests {
             "knuth-cli-policy-{label}-{}.txt",
             uuid::Uuid::new_v4()
         ))
+    }
+
+    #[tokio::test]
+    async fn ask_fails_closed_and_cancel_wins_over_a_ready_reply() {
+        use knuth_core::ids::{Generation, StepId, ToolInvocationId, TurnId};
+
+        let mut engine = DefaultPolicyEngine::with_default_tools("ask".parse().unwrap());
+        let ctx = PolicyContext {
+            invocation: Some(ToolInvocationKey {
+                turn_id: TurnId::new(),
+                step_id: StepId::new(),
+                invocation_id: ToolInvocationId::new(),
+                generation: Generation::new(),
+            }),
+        };
+        let call = bash_call("printf should-not-run");
+        let denied = engine.execute(&call, CancellationToken::new(), &ctx).await;
+        assert_eq!(denied.outcome, ToolOutcome::PolicyDenied);
+        let mut requests = engine.command_approvals();
+        let denied = engine
+            .execute(&call, CancellationToken::new(), &PolicyContext::default())
+            .await;
+        assert_eq!(denied.outcome, ToolOutcome::PolicyDenied);
+        for cancel in [false, true] {
+            let token = CancellationToken::new();
+            let (result, ()) = tokio::join!(engine.execute(&call, token.clone(), &ctx), async {
+                let request = requests.recv().await.unwrap();
+                if cancel {
+                    assert!(request.respond(true));
+                    token.cancel();
+                } // Otherwise drop the unanswered request.
+            });
+            assert_eq!(
+                result.outcome,
+                if cancel {
+                    ToolOutcome::Cancelled
+                } else {
+                    ToolOutcome::PolicyDenied
+                }
+            );
+        }
+        drop(requests);
+        let denied = engine.execute(&call, CancellationToken::new(), &ctx).await;
+        assert_eq!(denied.outcome, ToolOutcome::PolicyDenied);
     }
 
     #[tokio::test]
@@ -430,6 +573,7 @@ mod tests {
             for (mode, allowed) in [
                 (PolicyMode::ReadOnly, read_only),
                 (PolicyMode::AcceptEdits, files_only),
+                (PolicyMode::Ask, files_only),
                 (PolicyMode::Auto, true),
                 (PolicyMode::BypassPermissions, true),
             ] {

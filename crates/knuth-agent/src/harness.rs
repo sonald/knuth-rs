@@ -1151,7 +1151,8 @@ impl AgentActor {
         .await?;
 
         let policy_engine = Arc::clone(&self.config.policy_engine);
-        let policy_context = self.config.policy_context.clone();
+        let mut policy_context = self.config.policy_context.clone();
+        policy_context.invocation = Some(key);
 
         tokio::spawn(async move {
             let progress = ToolProgress {
@@ -1949,7 +1950,7 @@ mod tests {
             model: faux_model(),
             options: StreamOptions::default(),
             policy_engine,
-            policy_context: PolicyContext {},
+            policy_context: PolicyContext::default(),
             hooks: Arc::new(hooks),
             workspace: PathBuf::from("/knuth-test-workspace"),
             session_dir: PathBuf::from("/knuth-test-workspace/.knuth/sessions/test"),
