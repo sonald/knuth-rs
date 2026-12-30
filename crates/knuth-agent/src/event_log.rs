@@ -5,7 +5,8 @@ mod transcript;
 
 pub use recovery::*;
 pub use transcript::{
-    InputEcho, ResumeTranscript, TranscriptEntry, file_mutation_summary, is_file_mutation,
+    InputEcho, ResumeTranscript, TranscriptEntry, committed_tool_summary, file_mutation_summary,
+    is_file_mutation,
 };
 
 use ai::{Message, ToolResultMessage, ToolResultRole, UserContentBlock, UserMessage, UserRole};

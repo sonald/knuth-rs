@@ -111,6 +111,7 @@ impl ResumeTranscript {
                 }
             }
             AgentEvent::ToolResultReceived {
+                invocation_id,
                 tool_name,
                 outcome,
                 content,
@@ -119,13 +120,36 @@ impl ResumeTranscript {
                 self.entries.push(TranscriptEntry::Tool {
                     name: tool_name.clone(),
                     outcome: outcome.clone(),
-                    summary: file_mutation_summary(tool_name, outcome, content)
+                    summary: committed_tool_summary(*invocation_id, tool_name, outcome, content)
                         .unwrap_or_else(|| history_summary(tool_name, content)),
                 });
             }
             _ => {}
         }
     }
+}
+
+/// Tools whose final display comes from the committed receipt in every client.
+pub fn committed_tool_summary(
+    id: knuth_core::ids::ToolInvocationId,
+    name: &str,
+    outcome: &ToolOutcome,
+    content: &str,
+) -> Option<String> {
+    if name != "bash" {
+        return file_mutation_summary(name, outcome, content);
+    }
+    // Current results already bound both streams. Limit older or hook-replaced payloads.
+    let text = if content.len() <= 4000 && content.lines().count() <= 76 {
+        content.to_owned()
+    } else {
+        summarize(content)
+    };
+    Some(format!(
+        "{} {}",
+        id.short(),
+        crate::tools::bash::safe_display(&text)
+    ))
 }
 
 pub fn is_file_mutation(name: &str) -> bool {

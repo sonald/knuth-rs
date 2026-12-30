@@ -52,6 +52,7 @@
 - [Bash](../crates/knuth-agent/src/tools/bash/run.rs)并发排空两路管道，stdin 关闭。各流独立保留首尾各 800 字节，超过 32 行或字节预算时标明截断和原始字节数。无跨流顺序保证。外壳退出后再排空最多 500 ms，继承管道未关闭会标记不完整。
 - Unix 新建进程组。执行中取消先 TERM，200 ms 后 KILL，再回收直接子进程。脱组进程、外壳退出后的后台任务和已有副作用不在保证内。其他平台只处理直接子进程。需要常驻服务或交互时再评独立任务管理。
 - 工具与策略可选实现 execute_with_progress，默认沿用 execute，先过权限检查。Bash 每 100 ms 合并有变化的两路尾部，单路最多 256 字节。用非阻塞预留只向空 mailbox 投递，另留一个位置。Actor 核对 Turn、Step、InvocationId、代次和执行状态，取消后丢弃。Live 的 ToolExecutionUpdated 改为带 InvocationId 的 snapshot，替换原预留 delta 字段。调用方按需适配，不涉及持久化。与参数预览共用订阅队列额外一格，积压就丢进度。普通事件本身超出原缓冲时仍可掉订阅。
+- ToolExecutionRequested 发生在权限检查之前，只登记归属。进程启动后首个 100 ms 周期报告进度，静默时约每秒刷新一次，短命令可能只有结果。TUI 按 InvocationId 替换临时行，管道只在 stderr 是终端时显示进度。已提交的 ToolResultReceived 决定最终状态和内容，实时、管道与恢复复用同一有界展示。Live 结束不再重复打印。不会持久保存完整命令输出，若长日志诊断需要全文再评单独留存。
 
 ## 产品决定与重评条件
 

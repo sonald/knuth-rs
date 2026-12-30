@@ -292,11 +292,17 @@ struct InFlightTool {
     arguments: serde_json::Map<String, Value>,
 }
 
+struct BashSpinner {
+    label: String,
+    bar: Option<ProgressBar>,
+}
+
 struct CliRenderer {
     progress: MultiProgress,
     thinking: Option<ProgressBar>,
     thinking_content: String,
     tools: HashMap<String, InFlightTool>,
+    bash: HashMap<knuth_core::ids::ToolInvocationId, BashSpinner>,
     style: OutputStyle,
 }
 
@@ -311,6 +317,7 @@ impl CliRenderer {
             thinking: None,
             thinking_content: String::new(),
             tools: HashMap::new(),
+            bash: HashMap::new(),
             style,
         }
     }
@@ -380,6 +387,9 @@ impl CliRenderer {
                 arguments,
                 ..
             } => {
+                if tool_name == "bash" {
+                    return;
+                }
                 let message = format_tool_running(self.style, tool_name, arguments);
                 self.tools.insert(
                     tool_call_id.clone(),
@@ -395,6 +405,9 @@ impl CliRenderer {
                 result,
                 ..
             } => {
+                if tool_name == "bash" {
+                    return;
+                }
                 let arguments = self.tools.remove(tool_call_id).map(|tool| {
                     tool.spinner.finish_and_clear();
                     tool.arguments
@@ -415,24 +428,63 @@ impl CliRenderer {
                 }
             }
             LiveEvent::ToolArgumentPreviews { .. } => {}
-            LiveEvent::AssistantMessageTextStarted { .. }
-            | LiveEvent::ToolExecutionUpdated { .. } => {
+            LiveEvent::ToolExecutionUpdated {
+                invocation_id,
+                snapshot,
+                ..
+            } => {
+                if let Some(running) = self.bash.get_mut(invocation_id) {
+                    let bar = running.bar.get_or_insert_with(|| {
+                        let bar = self.progress.add(ProgressBar::new_spinner());
+                        bar.set_style(
+                            ProgressStyle::with_template(
+                                "{spinner:.cyan} {elapsed_precise} {prefix} {wide_msg}",
+                            )
+                            .expect("valid Bash spinner template"),
+                        );
+                        bar.set_prefix(running.label.clone());
+                        bar.enable_steady_tick(Duration::from_millis(100));
+                        bar
+                    });
+                    bar.set_message(output::preview_line(snapshot, 120));
+                }
+            }
+            LiveEvent::AssistantMessageTextStarted { .. } => {
                 debug!("Live: {}", format!("{event}").dark_yellow());
             }
         }
     }
 
-    /// File changes need the committed outcome. The live end only clears their spinner.
+    /// Only the durable outcome can finalize Bash or file changes.
     fn render_durable(&mut self, event: &AgentEvent) {
         match event {
+            AgentEvent::ToolExecutionRequested {
+                invocation_id,
+                tool_name,
+                arguments,
+                ..
+            } if tool_name == "bash" && io::stderr().is_terminal() => {
+                // Wait for actual progress before showing a spinner on the terminal.
+                self.bash.insert(
+                    *invocation_id,
+                    BashSpinner {
+                        label: output::bash_label(*invocation_id, arguments),
+                        bar: None,
+                    },
+                );
+            }
             AgentEvent::ToolResultReceived {
+                invocation_id,
                 tool_name,
                 outcome,
                 content,
                 ..
             } => {
+                if let Some(bar) = self.bash.remove(invocation_id).and_then(|b| b.bar) {
+                    bar.finish_and_clear();
+                }
                 if let Some(summary) =
-                    knuth_agent::file_mutation_summary(tool_name, outcome, content)
+                    knuth_agent::committed_tool_summary(*invocation_id, tool_name, outcome, content)
                 {
                     let block = format!("* {tool_name} [{outcome:?}]\n{summary}\n");
                     self.print(if outcome.is_success() {
@@ -443,7 +495,7 @@ impl CliRenderer {
                 }
             }
             AgentEvent::ErrorOccurred { message, details } => {
-                if output::redundant_file_error(details) {
+                if output::redundant_tool_error(details) {
                     return;
                 }
                 self.progress
@@ -460,6 +512,9 @@ impl Drop for CliRenderer {
     fn drop(&mut self) {
         if let Some(spinner) = self.thinking.take() {
             spinner.finish_and_clear();
+        }
+        for bar in self.bash.drain().filter_map(|(_, b)| b.bar) {
+            bar.finish_and_clear();
         }
         for (_, tool) in self.tools.drain() {
             tool.spinner.finish_and_clear();
@@ -844,7 +899,7 @@ mod tests {
         renderer.render_live(&LiveEvent::ToolExecutionStarted {
             step_id,
             tool_call_id: "call-1".to_string(),
-            tool_name: "bash".to_string(),
+            tool_name: "python_exec".to_string(),
             arguments: serde_json::Map::new(),
         });
         assert!(renderer.tools.contains_key("call-1"));
@@ -852,7 +907,7 @@ mod tests {
         renderer.render_live(&LiveEvent::ToolExecutionEnded {
             step_id,
             tool_call_id: "call-1".to_string(),
-            tool_name: "bash".to_string(),
+            tool_name: "python_exec".to_string(),
             result: "ok".to_string(),
         });
         assert!(renderer.tools.is_empty());

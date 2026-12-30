@@ -160,6 +160,9 @@ async fn parallel() -> anyhow::Result<()> {
         {
             let (step, alpha) = active[invocation_id];
             assert_eq!(*step_id, step);
+            if snapshot == "stdout: \nstderr: " {
+                continue;
+            } // Waiting on the other command.
             assert_eq!(snapshot.contains("alpha"), alpha);
             assert_eq!(snapshot.contains("beta"), !alpha);
             assert!(snapshot.len() <= 1024);
@@ -215,14 +218,23 @@ async fn parallel() -> anyhow::Result<()> {
     let (session, _, history) =
         AgentSession::resume_with_transcript(id, "test".into(), String::new(), make_config())
             .await?;
-    assert_eq!(
-        history
-            .entries
-            .iter()
-            .filter(|e| matches!(e, TranscriptEntry::Tool { .. }))
-            .count(),
-        3
-    );
+    let restored: Vec<_> = history
+        .entries
+        .iter()
+        .filter_map(|entry| match entry {
+            TranscriptEntry::Tool {
+                name,
+                outcome,
+                summary,
+            } if name == "bash" => Some((outcome, summary)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(restored.len(), receipts.len());
+    for ((outcome, summary), (expected, text)) in restored.into_iter().zip(&receipts) {
+        assert_eq!(outcome, expected);
+        assert!(summary.ends_with(text));
+    }
     session.close().await?;
     assert!(!root.join("fixture").exists());
     let after = inspect_recovery(id, sessions, root).await?;

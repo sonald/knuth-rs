@@ -22,7 +22,7 @@ use futures::StreamExt;
 use knuth_agent::{
     DispatchFailure, InputEcho, ResumeTranscript, TranscriptEntry, harness::AgentSession,
 };
-use knuth_core::ids::{MessageId, StepId, TurnId};
+use knuth_core::ids::{MessageId, StepId, ToolInvocationId, TurnId};
 use knuth_core::{AgentEvent, AgentSubscription, LiveEvent, SessionEvent, ToolArgumentPreview};
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -894,10 +894,18 @@ impl Drop for TermGuard {
 // App: chat state, key handling, agent event rendering.
 // ---------------------------------------------------------------------------
 
-struct ToolRow {
-    id: String,
-    label: String,
-    arguments: Map<String, Value>,
+enum ToolRow {
+    Other {
+        id: String,
+        label: String,
+        arguments: Map<String, Value>,
+    },
+    Bash {
+        id: ToolInvocationId,
+        label: String,
+        started: Instant,
+        snapshot: String,
+    },
 }
 
 struct Turn {
@@ -1107,20 +1115,45 @@ impl App {
                 AgentEvent::PendingInputWithdrawn { message_id } => {
                     self.discard_inputs(&[*message_id]);
                 }
+                AgentEvent::ToolExecutionRequested {
+                    invocation_id,
+                    tool_name,
+                    arguments,
+                    ..
+                } if tool_name == "bash" => {
+                    if let Some(turn) = &mut self.turn {
+                        turn.tools.push(ToolRow::Bash {
+                            id: *invocation_id,
+                            label: crate::output::bash_label(*invocation_id, arguments),
+                            started: Instant::now(),
+                            snapshot: String::new(),
+                        });
+                    }
+                }
                 AgentEvent::ToolResultReceived {
+                    invocation_id,
                     tool_name,
                     outcome,
                     content,
                     ..
                 } => {
-                    if let Some(summary) =
-                        knuth_agent::file_mutation_summary(tool_name, outcome, content)
+                    if tool_name == "bash"
+                        && let Some(turn) = &mut self.turn
                     {
+                        turn.tools
+                            .retain(|t| !matches!(t,ToolRow::Bash{id,..} if id==invocation_id));
+                    }
+                    if let Some(summary) = knuth_agent::committed_tool_summary(
+                        *invocation_id,
+                        tool_name,
+                        outcome,
+                        content,
+                    ) {
                         self.show_tool(tool_name, outcome, &summary);
                     }
                 }
                 AgentEvent::ErrorOccurred { message, details } => {
-                    if crate::output::redundant_file_error(details) {
+                    if crate::output::redundant_tool_error(details) {
                         return;
                     }
                     if let Some(details) = details
@@ -1181,8 +1214,11 @@ impl App {
                 arguments,
                 ..
             } => {
+                if tool_name == "bash" {
+                    return;
+                }
                 if let Some(turn) = &mut self.turn {
-                    turn.tools.push(ToolRow {
+                    turn.tools.push(ToolRow::Other {
                         id: tool_call_id.clone(),
                         label: format_tool_running(self.style, tool_name, arguments),
                         arguments: arguments.clone(),
@@ -1195,9 +1231,18 @@ impl App {
                 result,
                 ..
             } => {
+                if tool_name == "bash" {
+                    return;
+                }
                 let arguments = self.turn.as_mut().and_then(|turn| {
-                    let index = turn.tools.iter().position(|t| &t.id == tool_call_id)?;
-                    Some(turn.tools.remove(index).arguments)
+                    let index = turn
+                        .tools
+                        .iter()
+                        .position(|t| matches!(t,ToolRow::Other{id,..} if id==tool_call_id))?;
+                    let ToolRow::Other { arguments, .. } = turn.tools.remove(index) else {
+                        unreachable!()
+                    };
+                    Some(arguments)
                 });
                 if knuth_agent::is_file_mutation(tool_name) {
                     return;
@@ -1213,8 +1258,29 @@ impl App {
                 };
                 self.screen.push(&text, Color::Cyan);
             }
-            LiveEvent::AssistantMessageTextStarted { .. }
-            | LiveEvent::ToolExecutionUpdated { .. } => {}
+            LiveEvent::ToolExecutionUpdated {
+                invocation_id,
+                snapshot,
+                ..
+            } => {
+                if let Some(turn) = &mut self.turn
+                    && !turn.cancel_requested
+                {
+                    for tool in &mut turn.tools {
+                        if let ToolRow::Bash {
+                            id,
+                            snapshot: current,
+                            ..
+                        } = tool
+                            && id == invocation_id
+                        {
+                            current.clone_from(snapshot);
+                            break;
+                        }
+                    }
+                }
+            }
+            LiveEvent::AssistantMessageTextStarted { .. } => {}
         }
     }
 
@@ -1222,13 +1288,19 @@ impl App {
     fn region(&self, width: usize, height: usize) -> (Vec<Line>, (usize, usize)) {
         let mut lines: Vec<Line> = Vec::new();
         if let Some(turn) = &self.turn {
+            // Requested precedes permission checks. Only a snapshot confirms execution.
+            let visible = turn
+                .tools
+                .iter()
+                .filter(|row| !matches!(row, ToolRow::Bash {snapshot, ..} if snapshot.is_empty()));
+            let count = visible.clone().count();
             let elapsed = turn.started.elapsed();
             let frame = SPINNER[(elapsed.as_millis() / 80) as usize % SPINNER.len()];
             let label = if turn.cancel_requested {
                 "Interrupting…"
             } else if turn.thinking.is_some() {
                 "Thinking…"
-            } else if !turn.tools.is_empty() {
+            } else if count > 0 {
                 "Running…"
             } else {
                 "Working…"
@@ -1258,14 +1330,43 @@ impl App {
                 let row = crate::output::preview_line(&row, width);
                 lines.push(vec![fit(&row, width.saturating_sub(1)).dark_grey()]);
             }
-            for tool in turn.tools.iter().take(MAX_TOOL_ROWS) {
-                lines.push(vec![
-                    fit(&format!("  ⎿ {}", tool.label), width.saturating_sub(1)).cyan(),
-                ]);
+            for tool in visible.take(MAX_TOOL_ROWS) {
+                let room = width.saturating_sub(1);
+                match tool {
+                    ToolRow::Other { label, .. } => {
+                        lines.push(vec![fit(&format!("  ⎿ {label}"), room).cyan()])
+                    }
+                    ToolRow::Bash {
+                        label,
+                        started,
+                        snapshot,
+                        ..
+                    } => {
+                        lines.push(vec![
+                            fit(
+                                &format!("  ⎿ {}s {label}", started.elapsed().as_secs()),
+                                room,
+                            )
+                            .cyan(),
+                        ]);
+                        if !turn.cancel_requested {
+                            for stream in snapshot.lines().take(2) {
+                                let row = crate::output::preview_line(stream, 256);
+                                let Some((name, text)) = row.split_once(": ") else {
+                                    continue;
+                                };
+                                let tail = super::tail(text, room.saturating_sub(14));
+                                lines.push(vec![
+                                    fit(&format!("    {name}: {tail}"), room).dark_grey(),
+                                ]);
+                            }
+                        }
+                    }
+                }
             }
-            if turn.tools.len() > MAX_TOOL_ROWS {
+            if count > MAX_TOOL_ROWS {
                 lines.push(vec![
-                    format!("  … +{} more", turn.tools.len() - MAX_TOOL_ROWS).dark_grey(),
+                    format!("  … +{} more", count - MAX_TOOL_ROWS).dark_grey(),
                 ]);
             }
         }
@@ -1543,6 +1644,79 @@ mod tests {
         }));
         app.on_agent_event(&draft);
         assert!(!rows(&app).contains("a.html"));
+    }
+
+    #[test]
+    fn bash_rows_use_invocations_and_only_receipts_reach_scrollback() {
+        let mut app = queued_app(&[]);
+        app.on_agent_event(&durable(AgentEvent::AgentTurnStarted {
+            turn_id: TurnId::new(),
+            trigger_message_ids: vec![],
+            content: serde_json::from_value(serde_json::json!("go")).unwrap(),
+        }));
+        let step_id = StepId::new();
+        let a = ToolInvocationId::new();
+        let b = ToolInvocationId::new();
+        for id in [a, b] {
+            app.on_agent_event(&durable(AgentEvent::ToolExecutionRequested {
+                invocation_id: id,
+                step_id,
+                tool_call_id: "same".into(),
+                tool_name: "bash".into(),
+                arguments: serde_json::json!({"command":"run"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            }));
+        }
+        let progress = |invocation_id, s: &str| {
+            SessionEvent::Live(LiveEvent::ToolExecutionUpdated {
+                step_id,
+                invocation_id,
+                tool_call_id: "same".into(),
+                snapshot: format!("stdout: {s}\nstderr: "),
+            })
+        };
+        let rows = |app: &App| {
+            app.region(90, 30)
+                .0
+                .into_iter()
+                .flatten()
+                .map(|span| span.content().clone())
+                .collect::<String>()
+        };
+        assert!(!rows(&app).contains("Running"));
+        app.on_agent_event(&progress(b, ""));
+        assert!(rows(&app).contains("Running"));
+        app.on_agent_event(&progress(b, "second"));
+        app.on_agent_event(&progress(a, "first\x1b\u{202e}"));
+        let live = rows(&app);
+        assert!(live.find("first").unwrap() < live.find("second").unwrap());
+        assert!(!live.contains(['\x1b', '\u{202e}']));
+        app.on_agent_event(&SessionEvent::Live(LiveEvent::ToolExecutionEnded {
+            step_id,
+            tool_call_id: "same".into(),
+            tool_name: "bash".into(),
+            result: "uncommitted".into(),
+        }));
+        assert!(app.screen.committed.is_empty());
+        app.on_agent_event(&durable(AgentEvent::ToolResultReceived {
+            invocation_id: b,
+            tool_call_id: "same".into(),
+            tool_name: "bash".into(),
+            outcome: knuth_core::ToolOutcome::Error,
+            content: "committed".into(),
+        }));
+        app.on_agent_event(&progress(b, "late"));
+        let live = rows(&app);
+        assert!(live.contains("first") && !live.contains("second") && !live.contains("late"));
+        assert_eq!(app.screen.committed.len(), 2);
+        assert!(app.screen.committed[0].0.contains("bash [Error]"));
+        assert!(app.screen.committed[1].0.ends_with(" committed"));
+        app.turn.as_mut().unwrap().cancel_requested = true;
+        app.on_agent_event(&progress(a, "more"));
+        let live = rows(&app);
+        assert!(!live.contains("first") && !live.contains("more"));
     }
 
     #[test]

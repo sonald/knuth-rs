@@ -71,12 +71,23 @@ impl Output {
 }
 
 fn safe(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes).replace("\r\n","\n").chars().map(|c| match c {
-        '\n' | '\t' => c,
-        '\r' => '\n',
-        c if c.is_control() || matches!(c, '\u{061c}'|'\u{200e}'..='\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}') => ' ',
-        _ => c,
-    }).collect()
+    safe_display(&String::from_utf8_lossy(bytes))
+}
+
+pub(crate) fn safe_display(text: &str) -> String {
+    text.replace("\r\n", "\n")
+        .chars()
+        .map(|c| match c {
+            '\n' | '\t' => c,
+            '\r' => '\n',
+            c if c.is_control()
+                || matches!(c, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') =>
+            {
+                ' '
+            }
+            _ => c,
+        })
+        .collect()
 }
 
 #[cfg(test)]

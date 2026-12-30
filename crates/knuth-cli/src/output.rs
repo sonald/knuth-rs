@@ -43,13 +43,22 @@ const CONCISE_PREVIEW_LINES: usize = 5;
 const CONCISE_LINE_CHARS: usize = 120;
 
 // The matching committed ToolResultReceived carries the outcome and message.
-pub fn redundant_file_error(details: &Option<Value>) -> bool {
+pub fn redundant_tool_error(details: &Option<Value>) -> bool {
     details.as_ref().is_some_and(|d| {
         d["phase"] == "after_tool_use"
             && d["tool_name"]
                 .as_str()
-                .is_some_and(knuth_agent::is_file_mutation)
+                .is_some_and(|name| name == "bash" || knuth_agent::is_file_mutation(name))
     })
+}
+
+pub fn bash_label(id: knuth_core::ids::ToolInvocationId, arguments: &Map<String, Value>) -> String {
+    let command = string_arg(arguments, "command").unwrap_or_default();
+    format!(
+        "bash {} · {}",
+        id.short(),
+        preview_line(command, CONCISE_ARG_CHARS)
+    )
 }
 
 /// Spinner label while a tool is running.

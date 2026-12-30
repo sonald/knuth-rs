@@ -8,6 +8,7 @@ use crate::{ToolCapabilities, ToolDescription, ToolError};
 use super::{AgentTool, ToolInput, ToolResult, required_string};
 
 mod output;
+pub(crate) use output::safe_display;
 mod run;
 
 pub struct BashTool {}

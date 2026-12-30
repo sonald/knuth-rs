@@ -81,7 +81,10 @@ pub(super) async fn run(
     let (mut a, mut b) = ([0; 8192], [0; 8192]);
     let (mut out_open, mut err_open) = (true, true);
     let mut status = None;
-    let mut dirty = false;
+    // First tick confirms a real spawn even for silent commands. Refresh an
+    // idle snapshot slowly so a dropped first update need not hide the tool.
+    let mut dirty = true;
+    let mut refresh = Instant::now();
     let mut tick = time::interval(Duration::from_millis(100));
     tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     tick.tick().await;
@@ -112,9 +115,10 @@ pub(super) async fn run(
                 dirty |= err_open;
             }
             _ = tick.tick() => {
-                if dirty {
+                if dirty || Instant::now() >= refresh {
                     preview(format!("stdout: {}\nstderr: {}", out.preview(), err.preview()));
                     dirty = false;
+                    refresh = Instant::now() + Duration::from_secs(1);
                 }
             }
         }
@@ -184,7 +188,7 @@ mod tests {
         let result = timeout(
             Duration::from_secs(4),
             run(&command, CancellationToken::new(), |text| {
-                if text.contains("测试") && text.contains("err") {
+                if text.contains("测试") && text.contains("stderr: err") {
                     shown = true;
                     std::fs::write(&gate, "").unwrap();
                 }

@@ -1194,7 +1194,11 @@ impl AgentActor {
             (
                 ToolResult {
                     outcome: ToolOutcome::Cancelled,
-                    content: "Tool post processing cancelled".to_string(),
+                    content: if effective.name == "bash" {
+                        "Command cancelled. Side effects may have occurred.".into()
+                    } else {
+                        "Tool post processing cancelled".into()
+                    },
                 },
                 vec![],
             )
