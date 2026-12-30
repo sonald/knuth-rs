@@ -38,6 +38,19 @@ fn exploration_listing_is_sorted_and_shallow_but_search_respects_ignores() {
     fs::write(root.join(".gitignore"), "excluded.rs\n").unwrap();
     fs::write(root.join(".ignore"), "ignored.rs\n").unwrap();
     fs::write(root.join("src/.gitignore"), "skip.rs\n").unwrap();
+    assert_eq!(
+        workspace_paths(root).collect::<Vec<_>>(),
+        [
+            "empty",
+            "src",
+            "src/a.rs",
+            "src/子目录",
+            "src/子目录/中文.rs",
+            "tests",
+            "tests/a.rs"
+        ]
+        .map(PathBuf::from)
+    );
     let src = root.join("src");
     let dirs = run(Kind::List, json!({"path":src}));
     assert_eq!(
@@ -85,6 +98,7 @@ fn exploration_reports_links_without_following_them() {
     symlink(&file, root.join("link")).unwrap();
     symlink(tmp.path(), root.join("loop")).unwrap();
     symlink("missing", root.join("broken")).unwrap();
+    assert!(workspace_paths(&root).next().is_none());
     let page = run(Kind::List, json!({"path":root}));
     let rows = page["results"].as_array().unwrap();
     assert_eq!(rows.len(), 3);

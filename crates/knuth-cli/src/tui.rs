@@ -35,6 +35,7 @@ use knuth_kit::policy::CommandApproval;
 use tokio::sync::mpsc::Receiver;
 mod approval;
 mod local;
+mod paths;
 use approval::{Choice, Review};
 pub(crate) use local::{Client, describe_skills};
 
@@ -46,6 +47,7 @@ const HISTORY_LIMIT: usize = 1000;
 const NEWLINE_ESCAPE: &str = "<\\n>";
 
 const HELP: &str = "\
+Paths: @name then Tab · ↑/↓ to choose · Enter inserts the path only
 Send: Enter · Newline: Shift+Enter, Alt+Enter, Ctrl+J, or \\ then Enter
 Interrupt: Esc or Ctrl+C (twice to force quit) · Exit: Ctrl+C twice or Ctrl+D on empty input
 Move: Ctrl+B/F char · Alt+B/F or Alt/Ctrl+←/→ word · Ctrl+A/E line · Alt+</> buffer · ↑/↓ or Ctrl+P/N line, then history
@@ -936,6 +938,7 @@ struct App {
     style: OutputStyle,
     model: String,
     composer: Composer,
+    paths: Option<paths::Menu>,
     history_file: Option<PathBuf>,
     turn: Option<Turn>,
     // Display only. The actor owns dispatch and determines the turn boundaries.
@@ -1004,6 +1007,9 @@ impl App {
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         let exit_armed = std::mem::take(&mut self.exit_armed);
         let c = &mut self.composer;
+        if paths::Menu::key(&mut self.paths, key.code, c) {
+            return Action::None;
+        }
         if c.search.is_some() && c.search_key(key) {
             return Action::None;
         }
@@ -1024,7 +1030,11 @@ impl App {
             KeyCode::Char('r') if ctrl => c.search_start(),
             KeyCode::Char('l') if ctrl => self.screen.clear_all(),
             KeyCode::Esc if self.turn.is_some() => return Action::Cancel,
-            KeyCode::Tab if c.cursor == c.buf.len() && c.buf.first() == Some(&'/') => {
+            KeyCode::Tab
+                if c.cursor == c.buf.len()
+                    && c.buf.first() == Some(&'/')
+                    && !c.buf.iter().any(|ch| ch.is_whitespace()) =>
+            {
                 let prefix = c.text();
                 let matches = local::COMMANDS
                     .iter()
@@ -1040,6 +1050,7 @@ impl App {
                         .push(&format!("{}\n", matches.join("  ")), Color::Cyan),
                 }
             }
+            KeyCode::Tab => self.paths = paths::Menu::start(c),
             KeyCode::Enter if shift || alt => c.insert_step("\n"),
             KeyCode::Char('j') if ctrl => c.insert_step("\n"),
             KeyCode::Enter => {
@@ -1377,7 +1388,12 @@ impl App {
             } else {
                 "Working…"
             };
-            let meta = format!(" ({}s · esc to interrupt)", elapsed.as_secs());
+            let interrupt = if self.paths.is_some() {
+                "ctrl+c"
+            } else {
+                "esc"
+            };
+            let meta = format!(" ({}s · {interrupt} to interrupt)", elapsed.as_secs());
             let mut line = vec![
                 frame.to_string().cyan(),
                 format!(" {label}").bold(),
@@ -1464,6 +1480,9 @@ impl App {
             ]);
         }
 
+        if let Some(menu) = &self.paths {
+            menu.draw(&mut lines, width.saturating_sub(1));
+        }
         let rule = || vec!["─".repeat(width.saturating_sub(1)).dark_grey()];
         lines.push(rule());
         let (rows, (cur_row, cur_col)) = self.composer.layout(width.saturating_sub(3));
@@ -1488,11 +1507,13 @@ impl App {
         lines.push(rule());
 
         let hint = if self.exit_armed {
-            "Press Ctrl+C again to exit".to_string()
+            "Press Ctrl+C again to exit"
+        } else if self.paths.is_some() {
+            "esc to dismiss · ctrl+c to interrupt"
         } else if self.turn.is_some() {
-            "enter to queue · esc to interrupt".to_string()
+            "enter to queue · esc to interrupt"
         } else {
-            "enter to send · shift+enter newline · ctrl+d exit".to_string()
+            "enter to send · shift+enter newline · ctrl+d exit"
         };
         let footer = format!("  {} · {hint}", self.model);
         lines.push(vec![fit(&footer, width.saturating_sub(1)).dark_grey()]);
@@ -1531,6 +1552,7 @@ pub async fn run(
     let mut app = App {
         ask: approvals.is_some(),
         review: None,
+        paths: None,
         style: settings.output_style,
         model: settings.base.model.id.clone(),
         composer: Composer {
@@ -1590,6 +1612,7 @@ pub async fn run(
                         Some(Ok(Event::Paste(_))) if app.reviewing() => Action::None,
                         Some(Ok(Event::Key(key))) => app.on_key(key),
                         Some(Ok(Event::Paste(text))) => {
+                            app.paths = None;
                             app.composer.insert_step(&sanitize_input(&text));
                             Action::None
                         }
@@ -1603,6 +1626,7 @@ pub async fn run(
                     if let Some(request) = request {
                         request_number += 1;
                         let prompt = Review::new(&request, request_number);
+                        app.paths = None;
                         app.review = Some((request, prompt));
                     } else {
                         approvals = None;
@@ -1628,6 +1652,7 @@ pub async fn run(
                     }
                     Action::None
                 }
+                _ = paths::Menu::resolve(&mut app.paths) => Action::None,
                 _ = tick.tick(), if app.turn.is_some() => Action::None,
             };
             match action {
@@ -1687,10 +1712,11 @@ pub async fn run(
 mod tests {
     use super::*;
 
-    fn queued_app(ids: &[MessageId]) -> App {
+    pub(super) fn queued_app(ids: &[MessageId]) -> App {
         App {
             ask: false,
             review: None,
+            paths: None,
             style: OutputStyle::default(),
             model: "test".into(),
             composer: Composer::default(),

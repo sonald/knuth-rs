@@ -275,6 +275,44 @@ fn grep_options(input: &ToolInput) -> Result<Grep, ToolError> {
     })
 }
 
+fn traversal(root: &Path, shallow: bool) -> WalkBuilder {
+    let mut walk = WalkBuilder::new(root);
+    walk.follow_links(false).sort_by_file_name(Ord::cmp);
+    if shallow {
+        walk.standard_filters(false).max_depth(Some(1));
+    } else {
+        walk.git_global(false)
+            .git_exclude(false)
+            .require_git(false)
+            .filter_entry(|e| {
+                !(e.file_type().is_some_and(|t| t.is_dir())
+                    && matches!(
+                        e.file_name().to_str(),
+                        Some(".git" | "target" | "node_modules")
+                    ))
+            });
+    }
+
+    walk
+}
+
+/// Best-effort relative names for client completion. Same traversal budget and
+/// ignore rules as glob. Never open candidate files or descend through links.
+pub fn workspace_paths(root: &Path) -> impl Iterator<Item = PathBuf> {
+    traversal(root, false)
+        .build()
+        .skip(1)
+        .take(MAX_ENTRIES)
+        .filter_map(move |item| {
+            let entry = item.ok()?;
+            let ty = entry.file_type()?;
+            if !ty.is_file() && !ty.is_dir() {
+                return None;
+            }
+            Some(entry.path().strip_prefix(root).ok()?.to_owned())
+        })
+}
+
 fn search(
     kind: Kind,
     input: &ToolInput,
@@ -322,23 +360,7 @@ fn search(
         .then(|| grep_options(input))
         .transpose()?;
     let mut remaining = MAX_SCAN;
-    let mut walk = WalkBuilder::new(&root);
-    walk.follow_links(false).sort_by_file_name(Ord::cmp);
-    if kind == Kind::List {
-        walk.standard_filters(false).max_depth(Some(1));
-    } else {
-        walk.git_global(false)
-            .git_exclude(false)
-            .require_git(false)
-            .filter_entry(|e| {
-                !(e.file_type().is_some_and(|t| t.is_dir())
-                    && matches!(
-                        e.file_name().to_str(),
-                        Some(".git" | "target" | "node_modules")
-                    ))
-            });
-    }
-
+    let walk = traversal(&root, kind == Kind::List);
     for (n, entry) in walk.build().enumerate() {
         if cancel.is_cancelled() {
             break;
