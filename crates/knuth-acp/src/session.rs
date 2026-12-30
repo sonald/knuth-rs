@@ -28,6 +28,7 @@ use tokio::sync::{mpsc, watch};
 type PromptReply = Responder<s::PromptResponse>;
 type CloseReply = Responder<s::CloseSessionResponse>;
 type DeleteReply = Responder<s::DeleteSessionResponse>;
+type Permission = BoxFuture<'static, (ToolApproval, Result<bool>)>;
 
 pub(super) enum Setup {
     New(s::NewSessionRequest, Responder<s::NewSessionResponse>),
@@ -205,7 +206,7 @@ struct Session {
     agent: AgentSession,
     events: AgentSubscription,
     approvals: mpsc::Receiver<ToolApproval>,
-    permissions: HashMap<ToolInvocationId, BoxFuture<'static, (ToolApproval, bool)>>,
+    permissions: HashMap<ToolInvocationId, Permission>,
     projection: Projection,
     user_title: Option<String>,
     held: VecDeque<Held>,
@@ -759,8 +760,9 @@ impl Session {
         .subject(s::RequestPermissionSubject::from(call));
         let response = self.cx.send_request(request);
         self.permissions.insert(id, async move {
-            let allow = matches!(response.block_task().await,
-                Ok(answer) if matches!(&answer.outcome, s::RequestPermissionOutcome::Selected(option) if option.option_id.0.as_ref() == grant));
+            let allow = response.block_task().await.map(|answer| {
+                matches!(answer.outcome, s::RequestPermissionOutcome::Selected(option) if option.option_id.0.as_ref() == grant)
+            });
             (approval, allow)
         }.boxed());
         self.update_blocked();
@@ -788,10 +790,22 @@ impl Session {
                     None => self.reconnect().await,
                 },
                 Some(approval) = self.approvals.recv() => self.ask(approval).await,
-                (approval, allow) = async {
+                (approval, decision) = async {
                     futures::future::select_all(self.permissions.values_mut()).await.0
                 }, if !self.permissions.is_empty() => {
                     self.permissions.remove(&approval.key().invocation_id);
+                    // The SDK fails pending requests before connect_to returns.
+                    // Keep the approval alive until the actor knows the turn
+                    // was interrupted. A peer-supplied error is just a denial.
+                    if let Err(error) = &decision
+                        && (agent_client_protocol::is_incoming_transport_closed(error)
+                            || agent_client_protocol::is_connection_terminated(error))
+                    {
+                        self.closing = true;
+                        self.cancel().await;
+                        continue;
+                    }
+                    let allow = decision.unwrap_or(false);
                     self.update_blocked();
                     if allow && approval.pending() {
                         let update = self.projection.status(approval.key().invocation_id, s::ToolCallStatus::InProgress);

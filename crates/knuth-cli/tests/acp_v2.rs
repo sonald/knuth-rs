@@ -398,8 +398,12 @@ async fn acp_v2_disconnect_during_permission_cancels_without_executing_or_replay
     let ack = editor.result(3).await;
     Model::next(&listener)
         .await
-        .tools(&[("write_file", json!({"path":"out", "content":"no"}))])
+        .tools(&[
+            ("write_file", json!({"path":"out", "content":"no"})),
+            ("write_file", json!({"path":"other", "content":"no"})),
+        ])
         .await;
+    editor.permission().await;
     editor.permission().await;
     editor.state(&sid, "requires_action").await;
     editor
@@ -417,11 +421,15 @@ async fn acp_v2_disconnect_during_permission_cancels_without_executing_or_replay
             .iter()
             .any(|m| update(m)["stopReason"] == "cancelled")
     );
-    assert!(
+    assert_eq!(
         editor
             .seen
             .iter()
-            .any(|m| update(m)["status"] == "cancelled")
+            .filter(|m| update(m)["status"] == "cancelled")
+            .count(),
+        2,
+        "{:?}",
+        editor.seen
     );
     assert!(
         !json!(editor.seen)
@@ -430,6 +438,39 @@ async fn acp_v2_disconnect_during_permission_cancels_without_executing_or_replay
     );
     editor.prompt(3, &sid, "needs approval", "edit").await;
     assert_eq!(editor.result(3).await, ack);
+    editor.eof().await;
+    assert!(!dir.join("out").exists());
+    assert!(!dir.join("other").exists());
+}
+
+#[tokio::test]
+async fn acp_v2_peer_permission_error_cannot_impersonate_transport_closure() {
+    let (home, listener) = fixture().await;
+    let dir = home.path();
+    let mut editor = Editor::start(dir, &listener, "ask").await;
+    let sid = editor.create(2, dir).await;
+    editor.prompt(3, &sid, "requires approval", "input").await;
+    editor.result(3).await;
+    Model::next(&listener)
+        .await
+        .tools(&[("write_file", json!({"path":"out","content":"no"}))])
+        .await;
+    let permission = editor.permission().await;
+    editor
+        .send(json!({
+            "jsonrpc":"2.0", "id":permission["id"], "error":{
+                "code":-32603, "message":"Incoming transport closed",
+                "data":{"reason":"incoming_transport_closed","method":"session/request_permission"}
+            }
+        }))
+        .await;
+    editor.until(|m| update(m)["status"] == "failed").await;
+    let mut model = Model::next(&listener).await;
+    assert!(model.body.to_string().contains("User denied"));
+    model.text("The edit was denied.").await;
+    model.finish().await;
+    assert_eq!(editor.state(&sid, "idle").await["stopReason"], "end_turn");
+    editor.close(4, &sid).await;
     editor.eof().await;
     assert!(!dir.join("out").exists());
 }
