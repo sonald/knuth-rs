@@ -66,10 +66,10 @@ impl Projection {
         ))
     }
 
-    pub fn info(&self) -> Update {
+    pub fn info(&self, user_title: Option<&str>) -> Update {
         let mut info = s::SessionInfoUpdate::new();
-        if let Some(title) = &self.title {
-            info = info.title(title.clone());
+        if let Some(title) = user_title.or(self.title.as_deref()) {
+            info = info.title(title.to_owned());
         }
         if let Some(updated) = &self.updated {
             info = info.updated_at(updated.clone());

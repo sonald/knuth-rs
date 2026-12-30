@@ -1,5 +1,6 @@
 //! Drive the real stdin/stdout boundary and pause the local model at exact
 //! protocol boundaries. No API credentials, network provider or sleeps.
+mod history;
 #[cfg(unix)]
 mod tool_cancel;
 

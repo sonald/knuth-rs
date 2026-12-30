@@ -1,7 +1,11 @@
 use super::{Server, internal, invalid, not_found, s};
 use agent_client_protocol::Result;
 use knuth_core::{SqliteEventStore, ids::SessionId};
-use std::{cmp::Reverse, io::ErrorKind, path::PathBuf};
+use std::{
+    cmp::Reverse,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
 use uuid::Uuid;
 
 pub fn id(value: &s::SessionId) -> Result<SessionId> {
@@ -46,8 +50,8 @@ pub fn roots(cwd: &s::AbsolutePath, extra: &[s::AbsolutePath]) -> Result<(PathBu
 pub async fn check_workspace(
     server: &Server,
     sid: &s::SessionId,
-    cwd: &std::path::Path,
-) -> Result<()> {
+    cwd: &Path,
+) -> Result<Option<String>> {
     let uuid = id(sid)?;
     let summary = SqliteEventStore::discover(uuid, &server.root.join(uuid.to_string()))
         .await
@@ -56,7 +60,36 @@ pub async fn check_workspace(
     if summary.workspace != cwd {
         return Err(invalid("Session belongs to another workspace"));
     }
-    Ok(())
+    Ok(summary.title)
+}
+
+pub async fn rename(
+    root: &Path,
+    sid: &s::SessionId,
+    text: &str,
+) -> Result<s::SetSessionTitleResponse> {
+    let uuid = id(sid)?;
+    let title = title(text).ok_or_else(|| invalid("A session title must contain visible text"))?;
+    let found = SqliteEventStore::set_title(uuid, &root.join(uuid.to_string()), title.clone())
+        .await
+        .map_err(|_| internal("Cannot save the session title"))?;
+    if !found {
+        return Err(not_found(sid));
+    }
+    Ok(s::SetSessionTitleResponse::new(title))
+}
+
+pub async fn delete(root: &Path, sid: &s::SessionId) -> Result<s::DeleteSessionResponse> {
+    // Deleting an unknown/already deleted ID is idempotent. Only canonical
+    // Knuth IDs are ever joined to the session root.
+    if let Ok(uuid) = id(sid) {
+        SqliteEventStore::soft_delete(uuid, &root.join(uuid.to_string()))
+            .await
+            .map_err(|_| {
+                internal("Cannot delete session. Check whether another process owns it.")
+            })?;
+    }
+    Ok(s::DeleteSessionResponse::new())
 }
 
 pub fn title(text: &str) -> Option<String> {
@@ -118,12 +151,14 @@ pub async fn list(
             {
                 continue;
             }
-            let title = summary
-                .first_input
-                .ok()
-                .flatten()
-                .as_deref()
-                .and_then(title);
+            let title = summary.title.or_else(|| {
+                summary
+                    .first_input
+                    .ok()
+                    .flatten()
+                    .as_deref()
+                    .and_then(title)
+            });
             let roots = server
                 .access(&name)
                 .unwrap_or_default()

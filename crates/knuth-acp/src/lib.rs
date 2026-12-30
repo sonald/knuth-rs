@@ -60,7 +60,7 @@ impl Server {
         let mut active = self.active.lock().unwrap();
         active.retain(|_, session| !session.inbox.is_closed());
         if let Some(session) = active.get(&id) {
-            return deliver(&session.inbox, Command::Resume(setup), &id);
+            return deliver(self, &session.inbox, Command::Resume(setup), &id);
         }
         let (tx, rx) = mpsc::unbounded_channel();
         active.insert(
@@ -84,8 +84,8 @@ impl Server {
 
     fn send(&self, id: &s::SessionId, command: Command) -> Result<()> {
         match self.active.lock().unwrap().get(id) {
-            Some(session) => deliver(&session.inbox, command, id),
-            None => command.inactive(id),
+            Some(session) => deliver(self, &session.inbox, command, id),
+            None => command.inactive(self, id),
         }
     }
 
@@ -97,13 +97,14 @@ impl Server {
 }
 
 fn deliver(
+    server: &Server,
     inbox: &mpsc::UnboundedSender<Command>,
     command: Command,
     id: &s::SessionId,
 ) -> Result<()> {
     match inbox.send(command) {
         Ok(()) => Ok(()),
-        Err(e) => e.0.inactive(id),
+        Err(e) => e.0.inactive(server, id),
     }
 }
 
@@ -136,6 +137,8 @@ pub async fn serve(
         s::SessionCapabilities::new()
             .prompt(prompt)
             .additional_directories(s::SessionAdditionalDirectoriesCapabilities::new())
+            .title(s::SessionTitleCapabilities::new())
+            .delete(s::SessionDeleteCapabilities::new())
             .options(s::SessionOptionsCapabilities::new())
             .system_prompt(system_prompt),
     );
@@ -196,6 +199,28 @@ pub async fn serve(
                     cx.spawn(async move {
                         reply.respond_with_result(discovery::list(&server, request).await)
                     })
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let server = server.clone();
+                async move |request: s::SetSessionTitleRequest,
+                            reply: Responder<s::SetSessionTitleResponse>,
+                            _: Connection| {
+                    server.send(&request.session_id, Command::Title(request.title, reply))
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let server = server.clone();
+                async move |request: s::DeleteSessionRequest,
+                            reply: Responder<s::DeleteSessionResponse>,
+                            _: Connection| {
+                    server.send(&request.session_id, Command::Delete(reply))
                 }
             },
             agent_client_protocol::on_receive_request!(),

@@ -27,6 +27,7 @@ use tokio::sync::{mpsc, watch};
 
 type PromptReply = Responder<s::PromptResponse>;
 type CloseReply = Responder<s::CloseSessionResponse>;
+type DeleteReply = Responder<s::DeleteSessionResponse>;
 
 pub(super) enum Setup {
     New(s::NewSessionRequest, Responder<s::NewSessionResponse>),
@@ -110,6 +111,8 @@ impl Setup {
 
 pub(super) enum Command {
     Resume(Setup),
+    Title(String, Responder<s::SetSessionTitleResponse>),
+    Delete(DeleteReply),
     Set(
         s::SessionConfigId,
         s::SessionConfigOptionValue,
@@ -122,8 +125,24 @@ pub(super) enum Command {
 }
 
 impl Command {
-    pub fn inactive(self, id: &s::SessionId) -> Result<()> {
+    pub fn inactive(self, server: &Server, id: &s::SessionId) -> Result<()> {
         match self {
+            // History management also works for a closed session. Never
+            // activate it, append a session start, or dispatch an input.
+            Self::Title(text, reply) => {
+                let (root, id) = (server.root.clone(), id.clone());
+                server.tasks.spawn(async move {
+                    let _ = reply.respond_with_result(discovery::rename(&root, &id, &text).await);
+                });
+                Ok(())
+            }
+            Self::Delete(reply) => {
+                let (root, id) = (server.root.clone(), id.clone());
+                server.tasks.spawn(async move {
+                    let _ = reply.respond_with_result(discovery::delete(&root, &id).await);
+                });
+                Ok(())
+            }
             Self::Resume(setup) => setup.reject(not_found(id)),
             Self::Set(_, _, reply) => reply.respond_with_error(not_found(id)),
             Self::Prompt(_, reply) => reply.respond_with_error(not_found(id)),
@@ -188,12 +207,14 @@ struct Session {
     approvals: mpsc::Receiver<ToolApproval>,
     permissions: HashMap<ToolInvocationId, BoxFuture<'static, (ToolApproval, bool)>>,
     projection: Projection,
+    user_title: Option<String>,
     held: VecDeque<Held>,
     turn: Option<TurnId>,
     blocked: bool,
     cancelling: bool,
     closing: bool,
     closes: Vec<CloseReply>,
+    deletes: Vec<DeleteReply>,
 }
 
 pub(super) async fn drive(
@@ -209,7 +230,7 @@ pub(super) async fn drive(
             inbox.close();
             let _ = setup.reject(error);
             while let Some(command) = inbox.recv().await {
-                let _ = command.inactive(id);
+                let _ = command.inactive(&server, id);
             }
             return;
         }
@@ -223,7 +244,15 @@ pub(super) async fn drive(
     session.run(&server, &mut inbox).await;
     // Release the SQLite owner lock before a client can reopen this ID.
     let result = session.agent.close().await;
+    let deleted = match &result {
+        Ok(()) if !session.deletes.is_empty() => discovery::delete(&server.root, id).await,
+        Ok(()) => Ok(s::DeleteSessionResponse::new()),
+        Err(_) => Err(internal("Cannot delete a session that failed to close")),
+    };
     inbox.close();
+    for reply in session.deletes {
+        let _ = reply.respond_with_result(deleted.clone());
+    }
     for reply in session.closes {
         let _ = reply.respond_with_result(match &result {
             Ok(()) => Ok(s::CloseSessionResponse::new()),
@@ -231,7 +260,7 @@ pub(super) async fn drive(
         });
     }
     while let Some(command) = inbox.recv().await {
-        let _ = command.inactive(id);
+        let _ = command.inactive(&server, id);
     }
 }
 
@@ -250,9 +279,11 @@ impl Session {
             system,
         } = setup.validate(server)?;
         let dir = server.root.join(uuid.to_string());
-        if matches!(setup, Setup::Resume(..)) {
-            discovery::check_workspace(server, id, &cwd).await?;
-        }
+        let user_title = if matches!(setup, Setup::Resume(..)) {
+            discovery::check_workspace(server, id, &cwd).await?
+        } else {
+            None
+        };
         let settings = server.settings.as_ref().ok_or_else(|| {
             internal("Configure KNUTH_MODEL and provider credentials before opening a session")
         })?;
@@ -319,12 +350,14 @@ impl Session {
             approvals,
             permissions: HashMap::new(),
             projection,
+            user_title,
             held: VecDeque::new(),
             turn: None,
             blocked: false,
             cancelling: false,
             closing: false,
             closes: vec![],
+            deletes: vec![],
         })
     }
 
@@ -348,7 +381,7 @@ impl Session {
     }
 
     fn snapshot(&self) -> Result<()> {
-        self.emit(self.projection.info())?;
+        self.emit(self.projection.info(self.user_title.as_deref()))?;
         self.emit(self.projection.context(self.context_window))?;
         self.emit(Update::StateUpdate(self.state()))
     }
@@ -545,10 +578,23 @@ impl Session {
     }
 
     async fn command(&mut self, command: Command, server: &Server) -> Result<()> {
-        if self.closing && !matches!(command, Command::Close(_)) {
-            return command.inactive(&self.id);
+        if self.closing && !matches!(command, Command::Close(_) | Command::Delete(_)) {
+            if !self.deletes.is_empty()
+                && let Command::Title(_, reply) = command
+            {
+                return reply.respond_with_error(not_found(&self.id));
+            }
+            return command.inactive(server, &self.id);
         }
         match command {
+            Command::Title(text, reply) => {
+                let result = discovery::rename(&server.root, &self.id, &text).await;
+                if let Ok(stored) = &result {
+                    self.user_title = Some(stored.title.clone());
+                    self.emit(self.projection.info(self.user_title.as_deref()))?;
+                }
+                reply.respond_with_result(result)?;
+            }
             Command::Set(id, value, reply) => {
                 let Some(read_only) = options::restriction(self.startup_mode, &id, &value) else {
                     return reply.respond_with_error(invalid("Unknown option or invalid value"));
@@ -583,6 +629,11 @@ impl Session {
                 }
             }
             Command::Cancel => self.cancel().await,
+            Command::Delete(reply) => {
+                self.deletes.push(reply);
+                self.closing = true;
+                self.cancel().await;
+            }
             Command::Close(reply) => {
                 self.closes.push(reply);
                 self.closing = true;
@@ -628,7 +679,7 @@ impl Session {
         match stored.event {
             AgentEvent::AgentTurnStarted { .. } => {
                 let _ = self.emit(Update::StateUpdate(self.state()));
-                let _ = self.emit(self.projection.info());
+                let _ = self.emit(self.projection.info(self.user_title.as_deref()));
             }
             AgentEvent::AgentTurnEnded { turn_id } if self.turn == Some(turn_id) => {
                 self.turn = None;
