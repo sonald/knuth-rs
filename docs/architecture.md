@@ -20,6 +20,8 @@
 
 [路径补全](../crates/knuth-cli/src/tui/paths.rs) 在独立词 `@片段` 后按 Tab 触发，按 glob 规则后台枚举至多 20,000 项，按名称和路径优先级给出最多五个相对路径。遇错、非 UTF-8、无法原样安全展示或超过 1024 字节的路径可跳过。菜单中回车只替换该词，不附加正文。修改草稿、粘贴、Esc 或授权请求使旧结果失效，Ctrl+C 仍按原逻辑中断。
 
+[会话列表](../crates/knuth-cli/src/sessions.rs) 复用原目录的只读 SQLite 摘要。`sessions --search TEXT` 对 ID 和首条接收的文本做不区分大小写的子串过滤，先过滤再按最近工作时间排序和 `-n N` 限量。搜索使用裁剪前的首条文本，只有 `--preview` 展示摘要。不查后续对话、不启动会话。
+
 ## 工具与恢复边界
 
 在 Anthropic SSE 和 Responses 路径上，派发前先校验批次完整性。缺失参数不能补成空对象，残缺或无效批次不得派发。根据已提交的 `ModelStepEnded` 的结束原因和内容确定工具义务，`ToolCallProposed` 绑定 InvocationId。Hook 可拦截或修改参数，Policy 对实际调用作决定。请求在策略检查之前，观察到返回也可能是拒绝。

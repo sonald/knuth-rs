@@ -41,14 +41,17 @@ use tracing::{debug, info};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
-#[command(name = "knuth")]
+#[command(version, about = "Explore, edit and test code from your terminal")]
 struct Args {
+    /// Override KNUTH_MODEL with a provider/model selector.
     #[arg(short('m'), long)]
     model: Option<String>,
 
+    /// Use a specific YAML configuration file.
     #[arg(short('c'), long, value_name = "FILE")]
     config: Option<PathBuf>,
 
+    /// Print the effective chat configuration before starting.
     #[arg(long)]
     print_config: bool,
 
@@ -70,12 +73,15 @@ struct Args {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Start interactive chat, read piped input or send a single prompt.
     Chat {
         /// Continue a saved conversation in its original working directory.
         #[arg(long, value_name = "ID", conflicts_with = "input")]
         resume: Option<uuid::Uuid>,
+        /// Send one prompt without starting an interactive session.
         #[arg(short('p'), long)]
         input: Option<String>,
+        /// Attach an image to a single prompt (-p). Repeat for more images.
         #[arg(short('i'), long)]
         images: Option<Vec<String>>,
     },
@@ -85,6 +91,12 @@ enum Commands {
         /// Show the first accepted input on one line (64 Unicode characters, then …).
         #[arg(long)]
         preview: bool,
+        /// Match a substring of the session ID or full first input, ignoring case.
+        #[arg(long, value_name = "TEXT", value_parser = sessions::keyword)]
+        search: Option<String>,
+        /// Show only the N most recent matches.
+        #[arg(short = 'n', long, value_name = "N")]
+        limit: Option<std::num::NonZeroUsize>,
     },
 }
 
@@ -130,8 +142,12 @@ async fn main() -> Result<()> {
                 }
             }
         }
-        Commands::Sessions { preview } => {
-            sessions::list_sessions(preview).await?;
+        Commands::Sessions {
+            preview,
+            search,
+            limit,
+        } => {
+            sessions::list_sessions(preview, search.as_deref(), limit).await?;
         }
     }
     Ok(())
