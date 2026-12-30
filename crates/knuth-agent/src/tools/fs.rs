@@ -1,3 +1,4 @@
+use std::io::{ErrorKind, Write};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -232,6 +233,16 @@ impl WriteFileTool {
         let path = required_string(input, "path")?;
         let content = required_string_allow_empty(input, "content")?;
 
+        if flag(input, "overwrite")? {
+            let (_, encoding) = checked_text(path, input)?;
+            let bytes = encode_text(content, encoding)?;
+            return save(path, &bytes, false, "Wrote", cancel);
+        }
+        if input.contains_key("expected_version") {
+            return Err(conflict(
+                "expected_version requires explicit overwrite=true",
+            ));
+        }
         if let Some(parent) = Path::new(path)
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
@@ -239,15 +250,81 @@ impl WriteFileTool {
             std::fs::create_dir_all(parent)
                 .map_err(|error| ToolError::Message(error.to_string()))?;
         }
-        if cancel.is_cancelled() {
-            return Ok(cancelled());
-        }
-        std::fs::write(path, content).map_err(|error| ToolError::Message(error.to_string()))?;
-        Ok(ToolResult {
-            outcome: ToolOutcome::ExecSuccess,
-            content: format!("Wrote {path}"),
-        })
+        save(path, content.as_bytes(), true, "Created", cancel)
     }
+}
+
+fn flag(input: &ToolInput, key: &str) -> Result<bool, ToolError> {
+    input.get(key).map_or(Ok(false), |value| {
+        value
+            .as_bool()
+            .ok_or_else(|| ToolError::ArgumentError(format!("{key} must be a boolean")))
+    })
+}
+
+fn conflict(reason: &str) -> ToolError {
+    ToolError::Message(format!(
+        "File version conflict: {reason}. Use read_file again and reassess the change before retrying."
+    ))
+}
+
+// Both mutation paths run under the registry lock. Decode the exact bytes checked.
+fn checked_text(path: &str, input: &ToolInput) -> Result<(String, TextEncoding), ToolError> {
+    let version = input
+        .get("expected_version")
+        .and_then(|v| v.as_str())
+        .filter(|v| {
+            v.strip_prefix("sha256:").is_some_and(|hex| {
+                hex.len() == 64
+                    && hex
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            })
+        })
+        .ok_or_else(|| conflict("missing or invalid expected_version"))?;
+    let raw = std::fs::read(path).map_err(|error| match error.kind() {
+        ErrorKind::NotFound => conflict("target no longer exists"),
+        _ => ToolError::Message(error.to_string()),
+    })?;
+    if file_version(&raw) != version {
+        return Err(conflict("content changed"));
+    }
+    decode_text(&raw)
+}
+
+fn save(
+    path: &str,
+    bytes: &[u8],
+    create: bool,
+    action: &str,
+    cancel: &CancellationToken,
+) -> Result<ToolResult, ToolError> {
+    let version = file_version(bytes);
+    if cancel.is_cancelled() {
+        return Ok(cancelled());
+    }
+    // Never recreate a missing overwrite target, even if removed after validation.
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(create)
+        .truncate(!create)
+        .open(path)
+        .map_err(|error| match error.kind() {
+            ErrorKind::AlreadyExists if create => {
+                conflict("target exists; prefer edit_file or explicitly overwrite")
+            }
+            ErrorKind::NotFound if !create => conflict("target no longer exists"),
+            _ => ToolError::Message(error.to_string()),
+        })?;
+    file.write_all(bytes).map_err(|error| {
+        ToolError::Message(format!(
+            "Write failed, file may have changed: {error}. Use read_file before retrying."
+        ))
+    })?;
+    Ok(ToolResult {
+        outcome: ToolOutcome::ExecSuccess,
+        content: format!("{action} {}\nVersion: {version}", path.escape_debug()),
+    })
 }
 
 pub struct EditFileTool {}
@@ -288,56 +365,61 @@ impl EditFileTool {
 
     fn apply(input: &ToolInput, cancel: &CancellationToken) -> Result<ToolResult, ToolError> {
         let path = required_string(input, "path")?;
-        let old_string = required_string(input, "old_string")?;
-        let new_string = required_string_allow_empty(input, "new_string")?;
-        if old_string == new_string {
-            return Ok(ToolResult {
-                outcome: ToolOutcome::Error,
-                content: "new_string must be different from old_string".to_string(),
-            });
+        let (text, encoding) = checked_text(path, input)?;
+        let edits = input
+            .get("edits")
+            .and_then(|v| v.as_array())
+            .filter(|a| !a.is_empty())
+            .ok_or_else(|| ToolError::ArgumentError("edits must be a non-empty array".into()))?;
+        let mut ranges = Vec::new();
+        for (index, edit) in edits.iter().enumerate() {
+            let invalid =
+                |reason: &str| ToolError::ArgumentError(format!("edits[{index}]: {reason}"));
+            let edit = edit
+                .as_object()
+                .ok_or_else(|| invalid("expected an object"))?;
+            let old = required_string(edit, "old_string")?;
+            let new = required_string_allow_empty(edit, "new_string")?;
+            if old == new {
+                return Err(invalid("new_string must be different from old_string"));
+            }
+            let all = flag(edit, "replace_all")?;
+            let mut start = text
+                .find(old)
+                .ok_or_else(|| invalid("old_string was not found"))?;
+            loop {
+                let end = start + old.len();
+                ranges.push((start, end, new));
+                // Also detect overlapping occurrences such as "aa" in "aaa".
+                let next = start + old.chars().next().unwrap().len_utf8();
+                let Some(offset) = text[next..].find(old) else {
+                    break;
+                };
+                start = next + offset;
+                if start < end {
+                    return Err(invalid("overlapping matches"));
+                }
+                if !all {
+                    return Err(invalid(
+                        "multiple matches; narrow old_string or set replace_all=true",
+                    ));
+                }
+            }
         }
-        let replace_all = input.get("replace_all").map_or(Ok(false), |value| {
-            value.as_bool().ok_or_else(|| {
-                ToolError::ArgumentError("replace_all must be a boolean".to_string())
-            })
-        })?;
-
-        let raw = std::fs::read(path).map_err(|error| ToolError::Message(error.to_string()))?;
-        let (text, encoding) = decode_text(&raw)?;
-        let count = text.matches(old_string).count();
-        if count == 0 {
-            return Ok(ToolResult {
-                outcome: ToolOutcome::Error,
-                content: "old_string was not found".to_string(),
-            });
+        ranges.sort_unstable_by_key(|r| r.0);
+        let mut edited = String::with_capacity(text.len());
+        let mut cursor = 0;
+        for (start, end, new) in ranges {
+            if start < cursor {
+                return Err(ToolError::ArgumentError("overlapping edits".into()));
+            }
+            edited.push_str(&text[cursor..start]);
+            edited.push_str(new);
+            cursor = end;
         }
-        if count > 1 && !replace_all {
-            return Ok(ToolResult {
-                outcome: ToolOutcome::Error,
-                content: format!(
-                    "old_string found {count} matches; set replace_all=true to replace all"
-                ),
-            });
-        }
-
-        let edited = if replace_all {
-            text.replace(old_string, new_string)
-        } else {
-            text.replacen(old_string, new_string, 1)
-        };
+        edited.push_str(&text[cursor..]);
         let encoded = encode_text(&edited, encoding)?;
-        if cancel.is_cancelled() {
-            return Ok(cancelled());
-        }
-        std::fs::write(path, encoded).map_err(|error| ToolError::Message(error.to_string()))?;
-        Ok(ToolResult {
-            outcome: ToolOutcome::ExecSuccess,
-            content: format!(
-                "Edited {path} (replacements={}, encoding={})",
-                if replace_all { count } else { 1 },
-                encoding.name
-            ),
-        })
+        save(path, &encoded, false, "Edited", cancel)
     }
 }
 
@@ -448,7 +530,9 @@ static WRITE_FILE_SCHEMA: Lazy<Tool> = Lazy::new(|| Tool {
         "type": "object",
         "properties": {
             "path": { "type": "string" },
-            "content": { "type": "string" }
+            "content": { "type": "string" },
+            "overwrite": { "type": "boolean", "default": false },
+            "expected_version": { "type": "string", "description": "Required for overwrite=true only" }
         },
         "required": ["path", "content"],
         "additionalProperties": false
@@ -462,11 +546,19 @@ static EDIT_FILE_SCHEMA: Lazy<Tool> = Lazy::new(|| Tool {
         "type": "object",
         "properties": {
             "path": { "type": "string" },
-            "old_string": { "type": "string" },
-            "new_string": { "type": "string" },
-            "replace_all": { "type": "boolean", "default": false }
+            "expected_version": { "type": "string" },
+            "edits": { "type": "array", "minItems": 1, "items": {
+                "type": "object",
+                "properties": {
+                    "old_string": { "type": "string", "minLength": 1 },
+                    "new_string": { "type": "string" },
+                    "replace_all": { "type": "boolean", "default": false }
+                },
+                "required": ["old_string", "new_string"],
+                "additionalProperties": false
+            }}
         },
-        "required": ["path", "old_string", "new_string"],
+        "required": ["path", "expected_version", "edits"],
         "additionalProperties": false
     }),
 });
@@ -474,6 +566,7 @@ static EDIT_FILE_SCHEMA: Lazy<Tool> = Lazy::new(|| Tool {
 #[cfg(test)]
 mod tests {
     mod mutations;
+    mod versions;
     use super::*;
     use serde_json::json;
     use uuid::Uuid;
@@ -565,7 +658,7 @@ mod tests {
                 .unwrap();
             EditFileTool {}
                 .execute(
-                    input(json!({ "path": path, "old_string": "beta", "new_string": "BETA" })),
+                    input(json!({ "path": path, "expected_version":file_version(&fs::read(&path).await.unwrap()), "edits":[{"old_string": "beta", "new_string": "BETA"}] })),
                     CancellationToken::new(),
                 )
                 .await
@@ -603,9 +696,10 @@ mod tests {
 
     #[tokio::test]
     async fn edit_file_error_reports_non_string_value_type() {
+        let path = tempfile::NamedTempFile::new().unwrap();
         let error = EditFileTool {}
             .execute(
-                input(json!({ "path": "/tmp/x.txt", "old_string": 12345, "new_string": "world" })),
+                input(json!({ "path":path.path(), "expected_version":file_version(b""), "edits":[{"old_string":12345,"new_string":"world"}] })),
                 CancellationToken::new(),
             )
             .await

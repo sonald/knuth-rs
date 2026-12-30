@@ -1,6 +1,5 @@
-Edit a text file by exact string replacement.
+Edit an existing text file. Copy expected_version (sha256:…) from the read_file result you used to decide the change. On conflict read again and reassess, never retry blindly.
 
-- Paths may be absolute or relative to the process working directory.
-- `old_string` must be non-empty and different from `new_string`.
-- By default, the match must be unique. Set `replace_all=true` to replace every match.
-- Common text encodings are detected and the file is written back using its original encoding.
+- Put all changes for this file in one edits array, even a single change. All matches are against the original version. Separate calls using the same version can conflict.
+- Each old_string must match exactly once unless replace_all=true. Include exact line endings and omit displayed line numbers. Matches must not overlap. Use an empty new_string to delete.
+- Validation precedes the single write. Preserves detected encoding and BOM. Success returns the new version.

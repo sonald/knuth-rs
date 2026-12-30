@@ -74,7 +74,8 @@ async fn accept_edits_denials_are_durable_and_the_loop_can_continue() -> anyhow:
         ]),
         faux_assistant_message(vec![call(
             "edit_file",
-            json!({"path":file,"old_string":"30","new_string":"60"}),
+            json!({"path":file,"expected_version":"sha256:624b60c58c9d8bfb6ff1886c2fd605d2adeb6ea4da576068201b6c6958ce93f4",
+                "edits":[{"old_string":"30","new_string":"60"}]}),
         )]),
         faux_assistant_message(vec![
             call("read_file", json!({"path":file})),
@@ -150,7 +151,7 @@ async fn accept_edits_denials_are_durable_and_the_loop_can_continue() -> anyhow:
     for name in ["write_file", "edit_file", "read_file", "skill"] {
         assert_eq!(tools[name].0, &ToolOutcome::ExecSuccess);
     }
-    assert!(tools["read_file"].1.contains("60"));
+    assert!(tools["read_file"].1.contains("Version: sha256:"));
     assert!(tools["skill"].1.contains("read me"));
     assert!(
         matches!(transcript.entries.last(), Some(TranscriptEntry::Assistant { text, .. }) if text == "done")

@@ -721,7 +721,7 @@ data: {"type":"message_stop"}
 }
 
 #[tokio::test]
-async fn sqlite_same_step_edits_preserve_both_acknowledged_changes() {
+async fn sqlite_same_step_edits_acknowledge_only_the_winning_version() {
     let _guard = faux_lock().await;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path();
@@ -732,8 +732,14 @@ async fn sqlite_same_step_edits_preserve_both_acknowledged_changes() {
             "edit_file",
             Map::from_iter([
                 ("path".into(), serde_json::json!(file)),
-                ("old_string".into(), old.into()),
-                ("new_string".into(), new.into()),
+                (
+                    "expected_version".into(),
+                    crate::file_version(b"timeout=30 retries=2").into(),
+                ),
+                (
+                    "edits".into(),
+                    serde_json::json!([{"old_string":old,"new_string":new}]),
+                ),
             ]),
         )
     };
@@ -762,6 +768,8 @@ async fn sqlite_same_step_edits_preserve_both_acknowledged_changes() {
     let mut steps = HashSet::new();
     let mut proposed = HashSet::new();
     let mut receipts = HashSet::new();
+    let disk = std::fs::read(&file).unwrap();
+    let mut successes = 0;
     for event in events {
         match event.event {
             AgentEvent::ToolCallProposed {
@@ -776,10 +784,18 @@ async fn sqlite_same_step_edits_preserve_both_acknowledged_changes() {
                 invocation_id,
                 outcome,
                 tool_name,
+                content,
                 ..
             } => {
                 assert_eq!(tool_name, "edit_file");
-                assert_eq!(outcome, ToolOutcome::ExecSuccess);
+                match outcome {
+                    ToolOutcome::ExecSuccess => {
+                        successes += 1;
+                        assert!(content.contains(&crate::file_version(&disk)));
+                    }
+                    ToolOutcome::Error => assert!(content.contains("version conflict")),
+                    _ => panic!("unexpected outcome: {outcome:?}"),
+                }
                 assert!(receipts.insert(invocation_id));
             }
             _ => {}
@@ -788,8 +804,6 @@ async fn sqlite_same_step_edits_preserve_both_acknowledged_changes() {
     assert_eq!(steps.len(), 1);
     assert_eq!(proposed.len(), 2);
     assert_eq!(proposed, receipts);
-    assert_eq!(
-        std::fs::read_to_string(file).unwrap(),
-        "timeout=60 retries=5"
-    );
+    assert_eq!(successes, 1);
+    assert!(disk == b"timeout=60 retries=2" || disk == b"timeout=30 retries=5");
 }
