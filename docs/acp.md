@@ -43,6 +43,30 @@
 | `accept-edits` | 允许直接修改文件，拒绝命令和网络能力 |
 | `bypass-permissions` | 显式跳过逐次确认 |
 
+当状态为 `requires_action` 时，客户端要处理尚未回答的请求。审批时显示 `session/request_permission` 携带的实际工具参数和目标，只有用户确认后才从该请求的 `options` 取出对应 `optionId`。例如，用户选定允许一次后，回复以下格式，替换请求 ID 和选项 ID。
+
+```json
+{"jsonrpc":"2.0","id":7,"result":{"outcome":{"outcome":"selected","optionId":"<optionId>"}}}
+```
+
+用户取消对话框时返回 `{"outcome":{"outcome":"cancelled"}}` 作为 `result`。收到 Agent 发来的 `$/cancel_request` 时撤下相应对话框。并行调用可能产生多个独立的请求，其他任务仍在推进时状态可以是 `running`。
+
 批准只适用于当前工具调用。拒绝、未知选项、旧选项和错误响应都不会授权。工作目录不构成操作系统沙箱。用量快照的 `used` 来自最近完整模型回复的 token 计数，`size` 来自模型窗口，未知时清空。
 
-以握手声明为准。当前未声明音频、MCP 服务、客户端登录、终端委托、子会话、分叉或实验性的增量历史游标。运行 `cargo test --locked -p knuth-cli --test acp_v2` 可用本地模型和真实 stdio 子进程验证，无需服务商凭据。
+以握手声明为准。当前未声明音频、MCP 服务、客户端登录、终端委托、子会话、分叉或实验性的增量历史游标。
+
+## 复验
+
+在仓库根目录运行 `cargo test --locked -p knuth-cli --test acp_v2`。这些测试使用真实的 CLI 子进程、SQLite、临时项目和本地 SSE 模型，涵盖审批、并行取消、进程丢失、断线重试及编辑器与终端之间的接续。需要本地回环端口，执行命令的用例需要 Bash。
+
+可另用上游 [ACP TCK](https://github.com/agentclientprotocol/acp-tck) 0.6.0 检查互操作。以下命令使用 `uv` 安装固定版本，TCK 需要 Python 3.14 或更高版本。
+
+```sh
+uv tool install git+https://github.com/agentclientprotocol/acp-tck@9ac481c8f418471fe53cc3305990cba219f8345c
+cargo build --locked --release -p knuth-cli
+python3 scripts/acp_tck.py --agent target/release/knuth-cli --report /tmp/knuth-v2.json
+```
+
+[脚本](../scripts/acp_tck.py) 使用独立的临时配置和会话目录，不传入个人凭据。默认让模型依次请求在脚本的临时目录内创建文件、用 Bash 执行 `printf`，再分片回复。加 `--text-only` 可验证不调用工具的路径。用 `--tck` 指定已安装的可执行文件，若设置了 `CARGO_TARGET_DIR` 请相应调整 `--agent`。
+
+TCK 仍处于实验阶段，覆盖的草案包含部分可选和实验性功能。判断结果时同时查看 `verdict`、失败项和跳过原因。`CONFORMANT` 只代表通过该版本实际执行的检查。

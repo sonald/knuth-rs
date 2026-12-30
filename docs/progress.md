@@ -5,25 +5,9 @@
 ## 当前事项
 
 - **本批基线**　`bf8fdc1`。最新提交按上方 Git 核对。
-- **当前批准**　为 Knuth CLI 实现 ACP V2，包含必要的共享运行时增强和协议验证。
-- **已完成**　按会话工作目录执行内置工具并确认审批目录，见 `concurrent_workspaces`、`command_approval`。
-- **已完成**　直接插入与提交同一事件，恢复投影和慢订阅补齐，见 `direct_insertion`、`subscribe_from`。
-- **已完成**　编辑器可发现已初始化会话、复用会话装配并开启写入审批，见 `discovery_reads_live`、`editor_approvals`。
-- **已完成**　Actor 接受中断后丢弃迟到的模型结果，取消单次模型请求，见 `interrupt_before_queued_step_completion`。
-- **已完成**　[ACP V2](acp.md) stdio、会话、流式消息、工具与审批、重试及恢复，见 `acp_v2`。
-- **已完成**　编辑器本地命令、重试回执和用量恢复，见 `acp_v2_local_commands`。
-- **已完成**　新建和恢复时支持追加或覆盖系统指令，见 `acp_v2_system_instructions`。
-- **已完成**　共享策略可按会话限制写入、确认工作区外访问并复核授权目标，见 `workspace_access`。
-- **已完成**　支持额外工作区目录和跨目录确认，恢复时重新指定范围，见 `acp_v2_extra_roots`。
-- **已完成**　可预查会话选项、初始化和运行中切换只读，见 `acp_v2_session_options`、`acp_v2_changing_mode`。
-- **已完成**　运行时和编辑器可单独停止一个工具并继续并行任务和下一步，见 `cancel_one_invocation`、`acp::tool_cancel`。
-- **已实测**　编辑器读取版本、批准改码和运行 Bash 测试，终端接续后回到编辑器，重试不重复执行，见 `acp_v2_edit_test_and_continue`。
-- **已完成**　SQLite 支持用户标题和独占软删除，旧结构首次修改时迁移，见 `session_metadata_edits`。
-- **已完成**　编辑器可重命名和软删除活跃及已关闭会话，见 `acp::history`。
-- **已实测**　缺少模型配置时握手和发现仍可用，图片及资源跨模型重放，私有标注和重试键不传给模型，见 `acp::content`。
-- **已实测**　等待授权时强杀进程，重开拒绝执行缺少工具回执的会话，仍可管理历史，见 `acp_v2_lost_tool_receipt`。
-- **已完成**　会话发送错误保留未送达事件，常规回复无需内嵌事件大小，见 `send_failure_keeps_the_event`。
-- **下一步**　完成 ACP V2 互操作和回归验收。F6、11B 和 12D-2 不在本批范围。
+- **当前范围**　[ACP V2 Preview](acp.md) 的 Agent 端及共享运行时增强。只处理 V2，支持范围以握手声明为准。
+- **已完成**　`knuth-cli acp` 复用终端的 Actor、工具、策略和 SQLite 会话，覆盖多目录、重试、审批、中断、重放与历史管理。
+- **验收**　运行 `cargo test --locked -p knuth-cli --test acp_v2`，上游 TCK 见[复验说明](acp.md#复验)。F6、11B 和 12D-2 不在本批范围。
 - **后续文件工具候选**　超长单行超过读取上限时获取版本，长行 diff 裁剪时保留实际变化位置。本轮只记录。
 
 只在这里简记当前范围、进度和下一步。用户确认才算已批准，部分实施要注明缺口。已提交只说明有本地提交，已推送需远端证据。历史批准不延伸到新任务，后续功能或语义变化随同一提交更新相关条目，不追加逐轮日志。
@@ -53,10 +37,26 @@
 | 项目路径补全 | `b9d8d71` | `path_selection`、`path_choices`、`exploration_reports_links` |
 | 交互式命令菜单、流式回复、工具回执和队列撤回 | `git log -1 --grep="^Refresh interactive chat"` | `interaction_tests`、`path_selection`、`bash_rows` |
 | 当前目录按首条输入或 ID 查找会话、结果限量 | `git log -1 --grep="^Filter saved sessions"` | `session_search`、`preview_is_one` |
+| 工具工作目录、会话装配、发现与审批 | `28dd89b`、`031c976` | `concurrent_workspaces`、`discovery_reads_live`、`editor_approvals` |
+| 插入回执、订阅补齐和取消后阻断迟到响应 | `87b44c0`、`842c071` | `direct_insertion`、`subscribe_from`、`interrupt_before_queued_step_completion` |
+| ACP V2 入口、会话、幂等提交、重放、本地命令与系统指令 | `e15167f`、`fb634bd`、`bc9a576` | `acp_v2`、`acp_v2_local_commands`、`acp_v2_system_instructions` |
+| 额外工作目录与会话只读模式 | `096ebb1`、`c060643`、`22a2f12` | `workspace_access`、`acp_v2_extra_roots`、`acp_v2_changing_mode` |
+| 按调用取消工具和对应审批 | `235c9bf`、`15027d3` | `cancel_one_invocation`、`acp::tool_cancel` |
+| 用户标题、独占软删除与目录分页 | `7fe6e63`、`e3656f5` | `session_metadata_edits`、`acp::history` |
+| 终端接续、附件和断线恢复验收 | `fd685ee`、`70a87d2`、`20b4b56` | `acp_v2_edit_test_and_continue`、`acp::content`、`acp_v2_lost_tool_receipt` |
+| 缩小会话命令回复 | `489f134` | `send_failure_keeps_the_event` |
+| 等待 Bash 的实际输出再测试带副作用的取消 | `c76fdf0` | `bash_progress_and_receipts` |
+| 区分断开连接与客户端拒绝授权 | `521d2a9` | `acp_v2_disconnect_during_permission`、`acp_v2_peer_permission_error` |
 
 ## 证据及限制
 
 以下为当时的实验摘要，原始轨迹未随文档入库。
+
+- **ACP 运行时。** `9044a04` 将撤回的 `pin-project-lite` 升至 0.2.19。锁定依赖后，默认工作区 493 项、全特性全目标 561 项通过，格式和严格 Clippy 通过。另将 Bash 启动推迟 500 ms，两个测试构建各连续通过 5 次。
+- **ACP V2 Preview 验收。** Linux 上的 22 项 CLI 端到端测试在调试和发布构建中均通过，各额外重复 10 轮共 440 次，无失败。上游实验性 TCK 0.6.0 在文件写入及 Bash 审批场景通过 229 项、跳过 135 项，纯文本通过 199 项、跳过 165 项，均为 `CONFORMANT`。跳过项包括未启用的登录、未协商的 V1 及未触发的功能，详见[复验说明](acp.md#复验)。
+- **ACP 客户端。** 发布安装版与官方 Rust SDK 5.10.0 的 `v2_one_shot_client` 互通。本地 Anthropic SSE 验证授权拒绝、纯文本及本地命令，Responses 验证读取中文文件名、工具回执关联和流式回答。未接入付费模型或图形编辑器。
+- **ACP 旧会话和并发。** 用 `bf8fdc1` 的终端创建会话，新版 ACP 改名、重放和续聊后切回新版终端，原 8 条事件和哈希一致。另在 6 个工作区发送 144 次请求，每条输入提交两次，按幂等键撤回 6 组，保留 66 条。重启重放后再重试 132 次，共 66 次模型请求。
+- **等待 ACP 审批时断线。** 每轮打开 5 个会话，每个会话有 3 个并行审批，再关闭输入管道。修复前 525 条回执中有 2 条误记为策略拒绝。修复后 100 轮的 1,500 条 SQLite 回执均为取消，未写出文件或追加模型调用。
 
 - **11B，原会话实测，未实施修复。** 在 `e948537` 的仓库外副本仅让 Faux 分片并记录请求。真实 Rust TUI、PTY、SQLite WAL，无工具或故障注入。M0 长回复中排队 A，空框 Ctrl+D 退出码 0。序号 5 接收 A，6 为 SessionEnded(Success)，M0 缺 Step 和 Turn 结束，A 仍待处理。恢复只追加 7 SessionStarted，无请求。8 接收 B，9 启动 A，13 启动 B，B 看到了 A 的回答。A、B 接收相隔 6.426591 秒，分两轮，共 18 个事件，完整性通过。与归并无关，未测写副作用。
 - **P2，原会话实测。** 管道已按本次输入匹配输出和完成，旧 Pending 的 read_file 仍可执行。Ctrl+C 另议。不要把输出过滤当成跨重启执行许可。
