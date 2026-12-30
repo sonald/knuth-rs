@@ -1,11 +1,7 @@
-use super::{internal, invalid, not_found, s};
+use super::{Server, internal, invalid, not_found, s};
 use agent_client_protocol::Result;
 use knuth_core::{SqliteEventStore, ids::SessionId};
-use std::{
-    cmp::Reverse,
-    io::ErrorKind,
-    path::{Path, PathBuf},
-};
+use std::{cmp::Reverse, io::ErrorKind, path::PathBuf};
 use uuid::Uuid;
 
 pub fn id(value: &s::SessionId) -> Result<SessionId> {
@@ -17,12 +13,34 @@ pub fn id(value: &s::SessionId) -> Result<SessionId> {
         .ok_or_else(|| not_found(value))
 }
 
-pub fn workspace(path: &s::AbsolutePath) -> Result<PathBuf> {
+fn workspace(path: &s::AbsolutePath) -> Result<PathBuf> {
     if !path.0.is_absolute() {
         return Err(invalid("cwd must be an absolute path"));
     }
     // A list filter may refer to a directory that no longer exists.
     Ok(path.0.canonicalize().unwrap_or_else(|_| path.0.clone()))
+}
+
+pub fn roots(cwd: &s::AbsolutePath, extra: &[s::AbsolutePath]) -> Result<(PathBuf, Vec<PathBuf>)> {
+    let directory = |path: &s::AbsolutePath| {
+        if !path.0.is_absolute() {
+            return Err(invalid("Workspace directories must be absolute"));
+        }
+        path.0
+            .canonicalize()
+            .ok()
+            .filter(|p| p.is_dir())
+            .ok_or_else(|| invalid("Workspace directory not found"))
+    };
+    let cwd = directory(cwd)?;
+    let mut additional = Vec::new();
+    for path in extra {
+        let path = directory(path)?;
+        if path != cwd && !additional.contains(&path) {
+            additional.push(path);
+        }
+    }
+    Ok((cwd, additional))
 }
 
 pub fn title(text: &str) -> Option<String> {
@@ -54,12 +72,15 @@ pub fn input_title(content: &ai::UserContent) -> Option<String> {
     }
 }
 
-pub async fn list(root: &Path, request: s::ListSessionsRequest) -> Result<s::ListSessionsResponse> {
+pub async fn list(
+    server: &Server,
+    request: s::ListSessionsRequest,
+) -> Result<s::ListSessionsResponse> {
     const PAGE: usize = 50;
     let cwd = request.cwd.as_ref().map(workspace).transpose()?;
     let mut rows = vec![];
     let error = |_| internal("Cannot read Knuth session directory");
-    let mut dirs = match tokio::fs::read_dir(root).await {
+    let mut dirs = match tokio::fs::read_dir(&server.root).await {
         Ok(dirs) => Some(dirs),
         Err(e) if e.kind() == ErrorKind::NotFound => None,
         Err(e) => return Err(error(e)),
@@ -87,7 +108,12 @@ pub async fn list(root: &Path, request: s::ListSessionsRequest) -> Result<s::Lis
                 .flatten()
                 .as_deref()
                 .and_then(title);
+            let roots = server
+                .access(&name)
+                .unwrap_or_default()
+                .additional_directories;
             let info = s::SessionInfo::new(name, summary.workspace)
+                .additional_directories(roots)
                 .title(title)
                 .updated_at(summary.last_activity.to_rfc3339());
             rows.push((Reverse(summary.last_activity), uuid.as_uuid(), info));

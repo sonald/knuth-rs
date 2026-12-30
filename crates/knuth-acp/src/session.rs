@@ -14,12 +14,12 @@ use knuth_core::{
     ids::{MessageId, TurnId},
 };
 use knuth_kit::{
-    policy::{DefaultPolicyEngine, ToolApproval},
+    policy::{DefaultPolicyEngine, ToolApproval, WorkspaceAccess},
     skill::SkillSet,
 };
 use s::{SessionUpdate as Update, StateUpdate as State};
 use std::{collections::VecDeque, path::PathBuf, sync::Arc};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 type PromptReply = Responder<s::PromptResponse>;
 type CloseReply = Responder<s::CloseSessionResponse>;
@@ -31,18 +31,31 @@ pub(super) enum Setup {
 
 struct SetupOptions {
     cwd: PathBuf,
+    additional_directories: Vec<PathBuf>,
     system: Option<String>,
 }
 
 impl Setup {
     fn validate(&self, server: &Server) -> Result<SetupOptions> {
-        let (cwd, mcp, system, options) = match self {
-            Self::New(r, _) => (&r.cwd, &r.mcp_servers, &r.system_prompt, &r.config_options),
+        let (cwd, extra, mcp, system, options) = match self {
+            Self::New(r, _) => (
+                &r.cwd,
+                &r.additional_directories,
+                &r.mcp_servers,
+                &r.system_prompt,
+                &r.config_options,
+            ),
             Self::Resume(r, _) => {
                 if !matches!(r.replay_from, None | Some(s::ReplayFrom::Start(_))) {
                     return Err(invalid("Only replayFrom.type=start is supported"));
                 }
-                (&r.cwd, &r.mcp_servers, &r.system_prompt, &r.config_options)
+                (
+                    &r.cwd,
+                    &r.additional_directories,
+                    &r.mcp_servers,
+                    &r.system_prompt,
+                    &r.config_options,
+                )
             }
         };
         if !mcp.is_empty() {
@@ -51,10 +64,7 @@ impl Setup {
         if !options.is_empty() {
             return Err(invalid("No initial configuration options are advertised"));
         }
-        let cwd = discovery::workspace(cwd)?;
-        if !cwd.is_dir() {
-            return Err(invalid("cwd must be an existing directory"));
-        }
+        let (cwd, additional_directories) = discovery::roots(cwd, extra)?;
         // Assemble the supplied instructions afresh. Re-sending the same
         // append on resume must never concatenate it with its previous copy.
         let build = server.system_prompt;
@@ -79,7 +89,11 @@ impl Setup {
                 })
             }
         };
-        Ok(SetupOptions { cwd, system })
+        Ok(SetupOptions {
+            cwd,
+            additional_directories,
+            system,
+        })
     }
 
     fn reject(self, error: Error) -> Result<()> {
@@ -152,6 +166,7 @@ struct Session {
     id: s::SessionId,
     cx: Connection,
     cwd: PathBuf,
+    access: watch::Sender<WorkspaceAccess>,
     images: bool,
     context_window: u32,
     catalog: Catalog,
@@ -187,6 +202,9 @@ pub(super) async fn drive(
             return;
         }
     };
+    if let Some(active) = server.active.lock().unwrap().get_mut(id) {
+        active.access = Some(session.access.subscribe());
+    }
     if session.ready(setup).is_err() {
         session.closing = true;
     }
@@ -213,7 +231,11 @@ impl Session {
         setup: &mut Setup,
     ) -> Result<Self> {
         let uuid = discovery::id(id)?;
-        let SetupOptions { cwd, system } = setup.validate(server)?;
+        let SetupOptions {
+            cwd,
+            additional_directories,
+            system,
+        } = setup.validate(server)?;
         let dir = server.root.join(uuid.to_string());
         if matches!(setup, Setup::Resume(..)) {
             let summary = knuth_core::SqliteEventStore::discover(uuid, &dir)
@@ -238,6 +260,10 @@ impl Session {
             skills: names,
         };
         let approvals = policy.tool_approvals();
+        let access = policy.workspace_access(WorkspaceAccess {
+            additional_directories,
+            read_only: false,
+        });
         let config = settings.agent_config(cwd.clone(), dir.clone(), policy);
         let mut projection = Projection::default();
         let (mut agent, events) = match setup {
@@ -276,6 +302,7 @@ impl Session {
             id: id.clone(),
             cx,
             cwd,
+            access,
             images: server.images(),
             context_window: settings.model.context_window,
             catalog,
@@ -511,6 +538,9 @@ impl Session {
                     {
                         return setup.reject(internal("Cannot update system prompt"));
                     }
+                    self.access.send_modify(|access| {
+                        access.additional_directories = options.additional_directories;
+                    });
                     self.ready(setup)?;
                 }
             },
@@ -593,6 +623,14 @@ impl Session {
                 s::PermissionOptionKind::RejectOnce,
             ),
         ];
+        let mut description =
+            serde_json::to_string_pretty(&approval.call().arguments).expect("JSON argument map");
+        if let Some(target) = approval.target() {
+            description = format!(
+                "Target {}\n\n{description}",
+                target.display().to_string().escape_debug()
+            );
+        }
         let request = s::RequestPermissionRequest::new(
             self.id.clone(),
             format!(
@@ -602,7 +640,7 @@ impl Session {
             ),
             options,
         )
-        .description(serde_json::to_string_pretty(&approval.call().arguments).ok())
+        .description(description)
         .subject(s::RequestPermissionSubject::from(call));
         let response = self.cx.send_request(request);
         self.permissions.push(async move {

@@ -715,3 +715,98 @@ async fn acp_v2_system_instructions_validate_before_creation_and_replace_without
     editor.state(&sid, "idle").await;
     editor.eof().await;
 }
+
+#[tokio::test]
+async fn acp_v2_extra_roots_are_validated_and_replaced_on_resume() {
+    let (home, listener) = fixture().await;
+    let root = home.path().canonicalize().unwrap();
+    let cwd = root.join("app");
+    let other = root.join("app-shared");
+    std::fs::create_dir(&cwd).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    let external = other.join("doc");
+    std::fs::write(&external, "allowed context").unwrap();
+    let mut editor = Editor::start(&root, &listener, "read-only").await;
+    editor
+        .request(
+            2,
+            "session/new",
+            json!({"cwd":cwd,"additionalDirectories":["relative"]}),
+        )
+        .await;
+    assert_eq!(editor.response(2).await["error"]["code"], -32602);
+    editor
+        .request(
+            3,
+            "session/new",
+            json!({"cwd":cwd,"additionalDirectories":[other,other,cwd]}),
+        )
+        .await;
+    let sid = editor.result(3).await["sessionId"].clone();
+    editor.state(&sid, "idle").await;
+    editor
+        .request(4, "session/list", json!({"cwd":other}))
+        .await;
+    assert_eq!(editor.result(4).await["sessions"], json!([]));
+    editor.request(5, "session/list", json!({"cwd":cwd})).await;
+    assert_eq!(
+        editor.result(5).await["sessions"][0]["additionalDirectories"],
+        json!([other])
+    );
+    editor
+        .request(
+            6,
+            "session/resume",
+            json!({"sessionId":sid,"cwd":cwd,"additionalDirectories":[external]}),
+        )
+        .await;
+    assert_eq!(editor.response(6).await["error"]["code"], -32602);
+    editor.prompt(7, &sid, "read context", "one").await;
+    editor.result(7).await;
+    let read = ("read_file", json!({"path":"../app-shared/doc"}));
+    Model::next(&listener)
+        .await
+        .tools(std::slice::from_ref(&read))
+        .await;
+    let mut model = Model::next(&listener).await;
+    assert!(
+        model.body["messages"]
+            .to_string()
+            .contains("allowed context")
+    );
+    model.text("done").await;
+    model.finish().await;
+    editor.state(&sid, "idle").await;
+    assert!(
+        !editor
+            .seen
+            .iter()
+            .any(|m| m["method"] == "session/request_permission")
+    );
+    // Active resume with no additional roots revokes the implicit read.
+    editor
+        .request(8, "session/resume", json!({"sessionId":sid,"cwd":cwd}))
+        .await;
+    editor.result(8).await;
+    editor.request(9, "session/list", json!({})).await;
+    assert!(editor.result(9).await["sessions"][0]["additionalDirectories"].is_null());
+    std::fs::write(&external, "do not expose").unwrap();
+    editor.prompt(10, &sid, "read context again", "two").await;
+    editor.result(10).await;
+    Model::next(&listener).await.tools(&[read]).await;
+    let permission = editor.permission().await;
+    assert!(
+        permission["params"]["description"]
+            .as_str()
+            .unwrap()
+            .contains(external.to_str().unwrap())
+    );
+    editor.send(json!({"jsonrpc":"2.0","id":permission["id"],"result":{"outcome":{"outcome":"cancelled"}}})).await;
+    let mut model = Model::next(&listener).await;
+    let messages = model.body["messages"].to_string();
+    assert!(messages.contains("User denied") && !messages.contains("do not expose"));
+    model.text("denied").await;
+    model.finish().await;
+    editor.state(&sid, "idle").await;
+    editor.eof().await;
+}

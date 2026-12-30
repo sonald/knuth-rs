@@ -3,12 +3,13 @@
 use agent_client_protocol::v2::{ConnectionTo, Responder, schema as s};
 use agent_client_protocol::{Agent, Client, Error, Result, Stdio};
 use knuth_kit::config::{Settings, default_config_dir};
+use knuth_kit::policy::WorkspaceAccess;
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 mod commands;
@@ -21,11 +22,16 @@ use session::{Command, Setup};
 
 type Connection = ConnectionTo<Client>;
 
+struct Active {
+    inbox: mpsc::UnboundedSender<Command>,
+    access: Option<watch::Receiver<WorkspaceAccess>>,
+}
+
 struct Server {
     settings: Option<Settings>,
     system_prompt: fn(&Path, Option<&str>) -> String,
     root: PathBuf,
-    inboxes: Mutex<HashMap<s::SessionId, mpsc::UnboundedSender<Command>>>,
+    active: Mutex<HashMap<s::SessionId, Active>>,
     tasks: TaskTracker,
     shutdown: CancellationToken,
 }
@@ -50,30 +56,42 @@ impl Server {
     }
 
     fn setup(self: &Arc<Self>, cx: Connection, id: s::SessionId, setup: Setup) -> Result<()> {
-        let mut inboxes = self.inboxes.lock().unwrap();
-        inboxes.retain(|_, inbox| !inbox.is_closed());
-        if let Some(inbox) = inboxes.get(&id) {
-            return deliver(inbox, Command::Resume(setup), &id);
+        let mut active = self.active.lock().unwrap();
+        active.retain(|_, session| !session.inbox.is_closed());
+        if let Some(session) = active.get(&id) {
+            return deliver(&session.inbox, Command::Resume(setup), &id);
         }
         let (tx, rx) = mpsc::unbounded_channel();
-        inboxes.insert(id.clone(), tx);
+        active.insert(
+            id.clone(),
+            Active {
+                inbox: tx,
+                access: None,
+            },
+        );
         let server = self.clone();
         self.tasks.spawn(async move {
             session::drive(server.clone(), cx, &id, setup, rx).await;
             // A new resume may have installed a replacement after close.
-            let mut inboxes = server.inboxes.lock().unwrap();
-            if inboxes.get(&id).is_some_and(|inbox| inbox.is_closed()) {
-                inboxes.remove(&id);
+            let mut active = server.active.lock().unwrap();
+            if active.get(&id).is_some_and(|s| s.inbox.is_closed()) {
+                active.remove(&id);
             }
         });
         Ok(())
     }
 
     fn send(&self, id: &s::SessionId, command: Command) -> Result<()> {
-        match self.inboxes.lock().unwrap().get(id) {
-            Some(inbox) => deliver(inbox, command, id),
+        match self.active.lock().unwrap().get(id) {
+            Some(session) => deliver(&session.inbox, command, id),
             None => command.inactive(id),
         }
+    }
+
+    fn access(&self, id: &s::SessionId) -> Option<WorkspaceAccess> {
+        let active = self.active.lock().unwrap();
+        let session = active.get(id).filter(|s| !s.inbox.is_closed())?;
+        Some(session.access.as_ref()?.borrow().clone())
     }
 }
 
@@ -100,7 +118,7 @@ pub async fn serve(
             .ok(),
         system_prompt,
         root: default_config_dir()?.join("sessions"),
-        inboxes: Mutex::default(),
+        active: Mutex::default(),
         tasks: TaskTracker::new(),
         shutdown: CancellationToken::new(),
     });
@@ -116,6 +134,7 @@ pub async fn serve(
     let capabilities = s::AgentCapabilities::new().session(
         s::SessionCapabilities::new()
             .prompt(prompt)
+            .additional_directories(s::SessionAdditionalDirectoriesCapabilities::new())
             .system_prompt(system_prompt),
     );
 
@@ -171,9 +190,9 @@ pub async fn serve(
                 async move |request: s::ListSessionsRequest,
                             reply: Responder<s::ListSessionsResponse>,
                             cx: Connection| {
-                    let root = server.root.clone();
+                    let server = server.clone();
                     cx.spawn(async move {
-                        reply.respond_with_result(discovery::list(&root, request).await)
+                        reply.respond_with_result(discovery::list(&server, request).await)
                     })
                 }
             },
