@@ -29,8 +29,13 @@ pub(super) enum Setup {
     Resume(s::ResumeSessionRequest, Responder<s::ResumeSessionResponse>),
 }
 
+struct SetupOptions {
+    cwd: PathBuf,
+    system: Option<String>,
+}
+
 impl Setup {
-    fn validate(&self) -> Result<PathBuf> {
+    fn validate(&self, server: &Server) -> Result<SetupOptions> {
         let (cwd, mcp, system, options) = match self {
             Self::New(r, _) => (&r.cwd, &r.mcp_servers, &r.system_prompt, &r.config_options),
             Self::Resume(r, _) => {
@@ -43,17 +48,38 @@ impl Setup {
         if !mcp.is_empty() {
             return Err(invalid("MCP transports are not supported"));
         }
-        if system.is_some() {
-            return Err(invalid("System prompt overrides are not supported"));
-        }
         if !options.is_empty() {
             return Err(invalid("No initial configuration options are advertised"));
         }
-        let path = discovery::workspace(cwd)?;
-        if !path.is_dir() {
+        let cwd = discovery::workspace(cwd)?;
+        if !cwd.is_dir() {
             return Err(invalid("cwd must be an existing directory"));
         }
-        Ok(path)
+        // Assemble the supplied instructions afresh. Re-sending the same
+        // append on resume must never concatenate it with its previous copy.
+        let build = server.system_prompt;
+        let system = match system {
+            None if matches!(self, Self::New(..)) => Some(build(&cwd, None)),
+            None => None, // retain the committed prompt
+            Some(prompt) => {
+                if prompt.content.is_empty() {
+                    return Err(invalid("systemPrompt.content must contain text"));
+                }
+                let mut text = String::new();
+                for block in &prompt.content {
+                    let s::ContentBlock::Text(block) = block else {
+                        return Err(invalid("Only text is supported in systemPrompt"));
+                    };
+                    text.push_str(&block.text);
+                }
+                Some(match prompt.mode {
+                    s::SystemPromptMode::Append => format!("{}\n\n{text}", build(&cwd, None)),
+                    s::SystemPromptMode::Override => build(&cwd, Some(&text)),
+                    _ => return Err(invalid("Unknown systemPrompt mode")),
+                })
+            }
+        };
+        Ok(SetupOptions { cwd, system })
     }
 
     fn reject(self, error: Error) -> Result<()> {
@@ -187,7 +213,7 @@ impl Session {
         setup: &mut Setup,
     ) -> Result<Self> {
         let uuid = discovery::id(id)?;
-        let cwd = setup.validate()?;
+        let SetupOptions { cwd, system } = setup.validate(server)?;
         let dir = server.root.join(uuid.to_string());
         if matches!(setup, Setup::Resume(..)) {
             let summary = knuth_core::SqliteEventStore::discover(uuid, &dir)
@@ -214,7 +240,7 @@ impl Session {
         let approvals = policy.tool_approvals();
         let config = settings.agent_config(cwd.clone(), dir.clone(), policy);
         let mut projection = Projection::default();
-        let (agent, events) = match setup {
+        let (mut agent, events) = match setup {
             Setup::New(..) => {
                 tokio::fs::create_dir_all(&dir)
                     .await
@@ -223,10 +249,6 @@ impl Session {
                     AgentSession::open(uuid, String::new(), String::new(), config, false)
                         .await
                         .map_err(|_| internal("Cannot create session"))?;
-                agent
-                    .set_system_prompt((server.system_prompt)(&cwd))
-                    .await
-                    .map_err(|_| internal("Cannot initialize session"))?;
                 let events = agent
                     .subscribe(None)
                     .await
@@ -244,6 +266,12 @@ impl Session {
                 opened
             }
         };
+        if let Some(system) = system
+            && agent.set_system_prompt(system).await.is_err()
+        {
+            let _ = agent.close().await;
+            return Err(internal("Cannot initialize system prompt"));
+        }
         Ok(Self {
             id: id.clone(),
             cx,
@@ -460,7 +488,7 @@ impl Session {
         self.permissions.clear();
     }
 
-    async fn command(&mut self, command: Command) -> Result<()> {
+    async fn command(&mut self, command: Command, server: &Server) -> Result<()> {
         if self.closing && !matches!(command, Command::Close(_)) {
             return command.inactive(&self.id);
         }
@@ -472,12 +500,19 @@ impl Session {
                 self.closing = true;
                 self.cancel().await;
             }
-            Command::Resume(setup) => match setup.validate() {
+            Command::Resume(setup) => match setup.validate(server) {
                 Err(e) => setup.reject(e)?,
-                Ok(path) if path != self.cwd => {
+                Ok(options) if options.cwd != self.cwd => {
                     setup.reject(invalid("Session belongs to another workspace"))?
                 }
-                Ok(_) => self.ready(setup)?,
+                Ok(options) => {
+                    if let Some(system) = options.system
+                        && self.agent.set_system_prompt(system).await.is_err()
+                    {
+                        return setup.reject(internal("Cannot update system prompt"));
+                    }
+                    self.ready(setup)?;
+                }
             },
         }
         Ok(())
@@ -587,7 +622,7 @@ impl Session {
                     self.cancel().await;
                 }
                 Some(command) = inbox.recv() => {
-                    if self.command(command).await.is_err() {
+                    if self.command(command, server).await.is_err() {
                         self.closing = true;
                         self.cancel().await;
                     }

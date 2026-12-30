@@ -189,9 +189,10 @@ fn build_environment(workspace: &std::path::Path) -> String {
     )
 }
 
-fn build_system_prompt(workspace: &std::path::Path) -> String {
-    let mut system_prompt = String::new();
-    system_prompt.push_str(include_str!("../data/system.md"));
+fn build_system_prompt(workspace: &std::path::Path, instructions: Option<&str>) -> String {
+    let mut system_prompt = instructions
+        .unwrap_or(include_str!("../data/system.md"))
+        .to_owned();
     system_prompt.push_str(&build_environment(workspace));
 
     if let Some(user_guidance) = build_user_guidance() {
@@ -302,7 +303,7 @@ async fn build_session(
     let subscription = session.subscribe(None).await?;
     if !matches!(mode, SessionMode::Resume { .. }) {
         session
-            .set_system_prompt(build_system_prompt(&workspace))
+            .set_system_prompt(build_system_prompt(&workspace, None))
             .await
             .with_context(|| format!("initializing system prompt for session {session_id}"))?;
     }

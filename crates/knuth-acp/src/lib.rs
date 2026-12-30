@@ -23,7 +23,7 @@ type Connection = ConnectionTo<Client>;
 
 struct Server {
     settings: Option<Settings>,
-    system_prompt: fn(&Path) -> String,
+    system_prompt: fn(&Path, Option<&str>) -> String,
     root: PathBuf,
     inboxes: Mutex<HashMap<s::SessionId, mpsc::UnboundedSender<Command>>>,
     tasks: TaskTracker,
@@ -92,7 +92,7 @@ fn deliver(
 /// protocol and allow read-only discovery. Never print diagnostics on stdout.
 pub async fn serve(
     settings: anyhow::Result<Settings>,
-    system_prompt: fn(&Path) -> String,
+    system_prompt: fn(&Path, Option<&str>) -> String,
 ) -> anyhow::Result<()> {
     let server = Arc::new(Server {
         settings: settings
@@ -109,8 +109,15 @@ pub async fn serve(
     if server.images() {
         prompt = prompt.image(s::PromptImageCapabilities::new());
     }
-    let capabilities =
-        s::AgentCapabilities::new().session(s::SessionCapabilities::new().prompt(prompt));
+    let system_prompt = s::SessionSystemPromptCapabilities::new().mode(
+        s::SessionSystemPromptModeCapabilities::new()
+            .override_(s::SessionSystemPromptOverrideCapabilities::new()),
+    );
+    let capabilities = s::AgentCapabilities::new().session(
+        s::SessionCapabilities::new()
+            .prompt(prompt)
+            .system_prompt(system_prompt),
+    );
 
     // The SDK owns framing, negotiation, request IDs, request cancellation
     // and the pre-initialization guard. Only advertise implemented extensions.

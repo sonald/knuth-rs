@@ -620,3 +620,98 @@ async fn acp_v2_local_commands_have_live_receipts_and_never_reach_the_model() {
     assert!(json!(editor.seen).to_string().contains("Session tokens 15"));
     editor.eof().await;
 }
+
+#[tokio::test]
+async fn acp_v2_system_instructions_validate_before_creation_and_replace_without_duplication() {
+    let (home, listener) = fixture().await;
+    let root = home.path();
+    std::fs::create_dir(root.join(".agents")).unwrap();
+    std::fs::write(
+        root.join(".agents/AGENTS.md"),
+        "project-independent guidance",
+    )
+    .unwrap();
+    let mut editor = Editor::start(root, &listener, "read-only").await;
+    let invalid =
+        json!({"mode":"append","content":[{"type":"resource_link","name":"x","uri":"file:///x"}]});
+    editor
+        .request(2, "session/new", json!({"cwd":root,"systemPrompt":invalid}))
+        .await;
+    assert_eq!(editor.response(2).await["error"]["code"], -32602);
+    editor.request(3, "session/list", json!({})).await;
+    assert_eq!(editor.result(3).await["sessions"], json!([]));
+    let append = json!({"mode":"append","content":[{"type":"text","text":"editor-"},{"type":"text","text":"specific"}]});
+    editor
+        .request(4, "session/new", json!({"cwd":root,"systemPrompt":append}))
+        .await;
+    let sid = editor.result(4).await["sessionId"].clone();
+    editor.state(&sid, "idle").await;
+    editor
+        .request(
+            5,
+            "session/resume",
+            json!({"sessionId":sid,"cwd":root,"systemPrompt":append}),
+        )
+        .await;
+    editor.result(5).await;
+    editor.prompt(6, &sid, "first", "first").await;
+    editor.result(6).await;
+    let mut model = Model::next(&listener).await;
+    let system = model.body["system"].to_string();
+    assert!(system.contains("You are Knuth"));
+    assert_eq!(system.matches("editor-specific").count(), 1);
+    assert!(
+        !model.body["messages"]
+            .to_string()
+            .contains("editor-specific")
+    );
+    let replace =
+        json!({"mode":"override","content":[{"type":"text","text":"replacement instructions"}]});
+    // Resume while the first model call is in flight. It only affects later steps.
+    editor
+        .request(
+            7,
+            "session/resume",
+            json!({"sessionId":sid,"cwd":root,"systemPrompt":replace}),
+        )
+        .await;
+    editor.result(7).await;
+    model.text("ok").await;
+    model.finish().await;
+    editor.state(&sid, "idle").await;
+    editor.close(8, &sid).await;
+    editor
+        .request(
+            9,
+            "session/resume",
+            json!({"sessionId":sid,"cwd":root,"systemPrompt":invalid}),
+        )
+        .await;
+    assert_eq!(editor.response(9).await["error"]["code"], -32602);
+    editor
+        .request(
+            10,
+            "session/resume",
+            json!({"sessionId":sid,"cwd":root,"replayFrom":{"type":"start"}}),
+        )
+        .await;
+    editor.result(10).await;
+    assert!(
+        !json!(editor.seen)
+            .to_string()
+            .contains("replacement instructions")
+    );
+    editor.prompt(11, &sid, "second", "second").await;
+    editor.result(11).await;
+    let mut model = Model::next(&listener).await;
+    let system = model.body["system"].to_string();
+    assert!(
+        system.contains("replacement instructions")
+            && system.contains("project-independent guidance")
+    );
+    assert!(!system.contains("You are Knuth") && !system.contains("editor-specific"));
+    model.text("done").await;
+    model.finish().await;
+    editor.state(&sid, "idle").await;
+    editor.eof().await;
+}
