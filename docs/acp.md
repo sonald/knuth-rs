@@ -29,6 +29,10 @@
 
 ## 权限和兼容范围
 
+`session/options` 可在打开前查询选项和命令，不激活会话。编辑器中的 `mode` 可以在启动策略和更严格的 `read-only` 之间选择。`auto` 在编辑器里显示为 `ask`。以 `read-only` 启动时只能使用只读模式。
+
+在 `session/new` 或 `session/resume` 中传入 `"configOptions":[{"configId":"mode","type":"id","value":"read-only"}]` 即可只读打开。运行中可通过 `session/set_config_option` 更新，成功后检查返回的完整选项。切换到只读会撤回等待中的授权。关闭后重新打开以启动配置为准，需要保持只读时请重新传入选项或设置启动策略。
+
 | 启动策略 | 编辑器中的行为 |
 |---|---|
 | `read-only` | 拒绝写入、命令和网络能力 |

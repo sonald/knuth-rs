@@ -2,7 +2,7 @@ use super::{
     Connection, Server,
     commands::{self, Catalog},
     content::{self, Input},
-    discovery, internal, invalid, not_found,
+    discovery, internal, invalid, not_found, options,
     projection::{self, Projection},
     s,
 };
@@ -32,6 +32,7 @@ pub(super) enum Setup {
 struct SetupOptions {
     cwd: PathBuf,
     additional_directories: Vec<PathBuf>,
+    read_only: Option<bool>,
     system: Option<String>,
 }
 
@@ -61,9 +62,7 @@ impl Setup {
         if !mcp.is_empty() {
             return Err(invalid("MCP transports are not supported"));
         }
-        if !options.is_empty() {
-            return Err(invalid("No initial configuration options are advertised"));
-        }
+        let read_only = options::initial(options::startup(server), options)?;
         let (cwd, additional_directories) = discovery::roots(cwd, extra)?;
         // Assemble the supplied instructions afresh. Re-sending the same
         // append on resume must never concatenate it with its previous copy.
@@ -92,6 +91,7 @@ impl Setup {
         Ok(SetupOptions {
             cwd,
             additional_directories,
+            read_only,
             system,
         })
     }
@@ -106,6 +106,11 @@ impl Setup {
 
 pub(super) enum Command {
     Resume(Setup),
+    Set(
+        s::SessionConfigId,
+        s::SessionConfigOptionValue,
+        Responder<s::SetSessionConfigOptionResponse>,
+    ),
     Prompt(s::PromptRequest, PromptReply),
     Cancel,
     Close(CloseReply),
@@ -115,6 +120,7 @@ impl Command {
     pub fn inactive(self, id: &s::SessionId) -> Result<()> {
         match self {
             Self::Resume(setup) => setup.reject(not_found(id)),
+            Self::Set(_, _, reply) => reply.respond_with_error(not_found(id)),
             Self::Prompt(_, reply) => reply.respond_with_error(not_found(id)),
             Self::Close(reply) => reply.respond(s::CloseSessionResponse::new()),
             Self::Cancel => Ok(()),
@@ -170,7 +176,7 @@ struct Session {
     images: bool,
     context_window: u32,
     catalog: Catalog,
-    mode: &'static str,
+    startup_mode: &'static str,
     agent: AgentSession,
     events: AgentSubscription,
     approvals: mpsc::Receiver<ToolApproval>,
@@ -234,17 +240,12 @@ impl Session {
         let SetupOptions {
             cwd,
             additional_directories,
+            read_only,
             system,
         } = setup.validate(server)?;
         let dir = server.root.join(uuid.to_string());
         if matches!(setup, Setup::Resume(..)) {
-            let summary = knuth_core::SqliteEventStore::discover(uuid, &dir)
-                .await
-                .map_err(|_| internal("Cannot read saved session"))?
-                .ok_or_else(|| not_found(id))?;
-            if summary.workspace != cwd {
-                return Err(invalid("Session belongs to another workspace"));
-            }
+            discovery::check_workspace(server, id, &cwd).await?;
         }
         let settings = server.settings.as_ref().ok_or_else(|| {
             internal("Configure KNUTH_MODEL and provider credentials before opening a session")
@@ -262,7 +263,7 @@ impl Session {
         let approvals = policy.tool_approvals();
         let access = policy.workspace_access(WorkspaceAccess {
             additional_directories,
-            read_only: false,
+            read_only: read_only.unwrap_or_default(),
         });
         let config = settings.agent_config(cwd.clone(), dir.clone(), policy);
         let mut projection = Projection::default();
@@ -306,7 +307,7 @@ impl Session {
             images: server.images(),
             context_window: settings.model.context_window,
             catalog,
-            mode: settings.policy_mode.as_str(),
+            startup_mode: options::startup(server),
             agent,
             events,
             approvals,
@@ -346,11 +347,31 @@ impl Session {
         self.emit(Update::StateUpdate(self.state()))
     }
 
+    fn config(&self) -> Vec<s::SessionConfigOption> {
+        options::list(self.startup_mode, self.access.borrow().read_only)
+    }
+
+    fn set_read_only(&mut self, read_only: bool) -> bool {
+        if read_only == self.access.borrow().read_only {
+            return false;
+        }
+        self.access.send_modify(|a| a.read_only = read_only);
+        if read_only {
+            // Dismiss old permission dialogs. Policy rechecks any grant
+            // already in flight before it lets an invocation execute.
+            self.permissions.clear();
+            while self.approvals.try_recv().is_ok() {}
+            self.blocked = false;
+        }
+        true
+    }
+
     fn ready(&self, setup: Setup) -> Result<()> {
         match setup {
             Setup::New(_, reply) => {
                 reply.respond(
                     s::NewSessionResponse::new(self.id.clone())
+                        .config_options(self.config())
                         .available_commands(commands::available()),
                 )?;
                 self.emit(Update::StateUpdate(self.state()))
@@ -366,7 +387,9 @@ impl Session {
                 }
                 self.snapshot()?;
                 reply.respond(
-                    s::ResumeSessionResponse::new().available_commands(commands::available()),
+                    s::ResumeSessionResponse::new()
+                        .config_options(self.config())
+                        .available_commands(commands::available()),
                 )
             }
         }
@@ -416,7 +439,7 @@ impl Session {
             command,
             &self.id,
             &self.cwd,
-            self.mode,
+            options::selected(self.startup_mode, self.access.borrow().read_only),
             self.projection.usage,
         );
         self.emit(Update::AgentMessage(
@@ -520,6 +543,21 @@ impl Session {
             return command.inactive(&self.id);
         }
         match command {
+            Command::Set(id, value, reply) => {
+                let Some(read_only) = options::restriction(self.startup_mode, &id, &value) else {
+                    return reply.respond_with_error(invalid("Unknown option or invalid value"));
+                };
+                let blocked = self.blocked;
+                if self.set_read_only(read_only) {
+                    if blocked && !self.blocked && !self.cancelling {
+                        self.emit(Update::StateUpdate(self.state()))?;
+                    }
+                    self.emit(Update::ConfigOptionUpdate(s::ConfigOptionUpdate::new(
+                        self.config(),
+                    )))?;
+                }
+                reply.respond(s::SetSessionConfigOptionResponse::new(self.config()))?;
+            }
             Command::Prompt(request, reply) => self.prompt(request, reply)?,
             Command::Cancel => self.cancel().await,
             Command::Close(reply) => {
@@ -541,6 +579,9 @@ impl Session {
                     self.access.send_modify(|access| {
                         access.additional_directories = options.additional_directories;
                     });
+                    if let Some(read_only) = options.read_only {
+                        self.set_read_only(read_only);
+                    }
                     self.ready(setup)?;
                 }
             },

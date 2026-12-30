@@ -15,6 +15,7 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 mod commands;
 mod content;
 mod discovery;
+mod options;
 mod projection;
 mod session;
 
@@ -135,6 +136,7 @@ pub async fn serve(
         s::SessionCapabilities::new()
             .prompt(prompt)
             .additional_directories(s::SessionAdditionalDirectoriesCapabilities::new())
+            .options(s::SessionOptionsCapabilities::new())
             .system_prompt(system_prompt),
     );
 
@@ -194,6 +196,34 @@ pub async fn serve(
                     cx.spawn(async move {
                         reply.respond_with_result(discovery::list(&server, request).await)
                     })
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let server = server.clone();
+                async move |request: s::SessionOptionsRequest,
+                            reply: Responder<s::SessionOptionsResponse>,
+                            cx: Connection| {
+                    let server = server.clone();
+                    cx.spawn(async move {
+                        reply.respond_with_result(options::inspect(&server, request).await)
+                    })
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let server = server.clone();
+                async move |request: s::SetSessionConfigOptionRequest,
+                            reply: Responder<s::SetSessionConfigOptionResponse>,
+                            _: Connection| {
+                    server.send(
+                        &request.session_id,
+                        Command::Set(request.config_id, request.value, reply),
+                    )
                 }
             },
             agent_client_protocol::on_receive_request!(),

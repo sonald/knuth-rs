@@ -810,3 +810,151 @@ async fn acp_v2_extra_roots_are_validated_and_replaced_on_resume() {
     editor.state(&sid, "idle").await;
     editor.eof().await;
 }
+
+#[tokio::test]
+async fn acp_v2_session_options_are_read_only_and_never_elevate_startup_policy() {
+    let (home, listener) = fixture().await;
+    let root = home.path();
+    let mut editor = Editor::start(root, &listener, "read-only").await;
+    editor
+        .request(2, "session/options", json!({"cwd":root}))
+        .await;
+    let available = editor.result(2).await;
+    let modes = &available["configOptions"][0];
+    assert_eq!(modes["configId"], "mode");
+    assert_eq!(modes["currentValue"], "read-only");
+    assert_eq!(modes["options"].as_array().unwrap().len(), 1);
+    let request = json!({"configId":"mode","type":"id","value":"ask"});
+    editor
+        .request(
+            3,
+            "session/new",
+            json!({"cwd":root,"configOptions":[request,request]}),
+        )
+        .await;
+    assert_eq!(editor.response(3).await["error"]["code"], -32602);
+    editor.request(4, "session/list", json!({})).await;
+    assert_eq!(editor.result(4).await["sessions"], json!([]));
+    // Unsupported preferences are ignored at setup. Explicit invalid changes
+    // must be rejected while the session is active.
+    editor
+        .request(
+            5,
+            "session/new",
+            json!({"cwd":root,"configOptions":[request]}),
+        )
+        .await;
+    let created = editor.result(5).await;
+    let sid = &created["sessionId"];
+    assert_eq!(created["configOptions"], available["configOptions"]);
+    editor.state(sid, "idle").await;
+    for (i, value) in ["ask", "bypass-permissions"].into_iter().enumerate() {
+        let id = 6 + i as u32;
+        editor
+            .request(
+                id,
+                "session/set_config_option",
+                json!({"sessionId":sid,"configId":"mode","type":"id","value":value}),
+            )
+            .await;
+        assert_eq!(editor.response(id).await["error"]["code"], -32602);
+    }
+    editor.close(8, sid).await;
+    editor.seen.clear();
+    editor
+        .request(9, "session/options", json!({"sessionId":sid,"cwd":root}))
+        .await;
+    assert_eq!(editor.result(9).await, available);
+    editor.prompt(10, sid, "not active", "retry").await;
+    assert_eq!(editor.response(10).await["error"]["code"], -32002);
+    assert!(editor.seen.iter().all(|m| m["method"] != "session/update"));
+    editor.eof().await;
+}
+
+#[tokio::test]
+async fn acp_v2_changing_mode_revokes_pending_grants_and_applies_before_active_resume() {
+    let (home, listener) = fixture().await;
+    let root = home.path();
+    let mut editor = Editor::start(root, &listener, "auto").await;
+    let read = json!({"configId":"mode","type":"id","value":"read-only"});
+    editor
+        .request(2, "session/new", json!({"cwd":root,"configOptions":[read]}))
+        .await;
+    let created = editor.result(2).await;
+    let sid = &created["sessionId"];
+    assert_eq!(created["configOptions"][0]["currentValue"], "read-only");
+    editor.state(sid, "idle").await;
+    editor.request(3,"session/resume",json!({
+        "cwd":root,"sessionId":sid,"configOptions":[{"configId":"mode","type":"id","value":"ask"}]
+    })).await;
+    assert_eq!(
+        editor.result(3).await["configOptions"][0]["currentValue"],
+        "ask"
+    );
+    assert!(
+        editor
+            .seen
+            .iter()
+            .all(|m| update(m)["sessionUpdate"] != "config_option_update")
+    );
+    editor.prompt(4, sid, "write", "once").await;
+    editor.result(4).await;
+    Model::next(&listener)
+        .await
+        .tools(&[("write_file", json!({"path":"first","content":"no"}))])
+        .await;
+    let grant = editor.permission().await;
+    editor.state(sid, "requires_action").await;
+    editor.seen.clear();
+    editor
+        .request(
+            5,
+            "session/set_config_option",
+            json!({"sessionId":sid,"configId":"mode","type":"id","value":"read-only"}),
+        )
+        .await;
+    let config = editor.result(5).await;
+    assert_eq!(config["configOptions"], created["configOptions"]);
+    assert!(
+        editor
+            .seen
+            .iter()
+            .any(|m| update(m)["sessionUpdate"] == "config_option_update"
+                && update(m)["configOptions"] == config["configOptions"])
+    );
+    editor.allow(&grant).await;
+    Model::next(&listener)
+        .await
+        .tools(&[("bash", json!({"command":"touch second"}))])
+        .await;
+    let mut model = Model::next(&listener).await;
+    assert!(
+        model.body["messages"]
+            .to_string()
+            .contains("read-only mode")
+    );
+    model.text("blocked").await;
+    model.finish().await;
+    editor.state(sid, "idle").await;
+    assert!(
+        editor
+            .seen
+            .iter()
+            .any(|m| m["method"] == "$/cancel_request" && m["params"]["requestId"] == grant["id"])
+    );
+    assert!(
+        !editor
+            .seen
+            .iter()
+            .any(|m| m["method"] == "session/request_permission")
+    );
+    assert!(!root.join("first").exists() && !root.join("second").exists());
+    editor
+        .request(6, "session/options", json!({"sessionId":sid,"cwd":root}))
+        .await;
+    assert_eq!(
+        editor.result(6).await["configOptions"],
+        config["configOptions"]
+    );
+    editor.eof().await;
+}

@@ -43,6 +43,22 @@ pub fn roots(cwd: &s::AbsolutePath, extra: &[s::AbsolutePath]) -> Result<(PathBu
     Ok((cwd, additional))
 }
 
+pub async fn check_workspace(
+    server: &Server,
+    sid: &s::SessionId,
+    cwd: &std::path::Path,
+) -> Result<()> {
+    let uuid = id(sid)?;
+    let summary = SqliteEventStore::discover(uuid, &server.root.join(uuid.to_string()))
+        .await
+        .map_err(|_| internal("Cannot read saved session"))?
+        .ok_or_else(|| not_found(sid))?;
+    if summary.workspace != cwd {
+        return Err(invalid("Session belongs to another workspace"));
+    }
+    Ok(())
+}
+
 pub fn title(text: &str) -> Option<String> {
     let label = text
         .split_whitespace()
