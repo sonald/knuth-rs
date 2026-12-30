@@ -5,17 +5,11 @@ use std::{
     collections::HashMap,
     io::{self, BufRead, IsTerminal, Write},
     path::PathBuf,
-    sync::Arc,
     time::Duration,
 };
 
 use futures::StreamExt;
-use knuth_agent::{
-    ResumeTranscript,
-    harness::{AgentConfig, AgentSession},
-    hooks::HookRegistry,
-};
-use knuth_agent::{hooks::Hook, policy::PolicyContext};
+use knuth_agent::{ResumeTranscript, harness::AgentSession};
 use knuth_core::{AgentEvent, AgentSubscription, LiveEvent, SessionEvent};
 
 mod config;
@@ -25,13 +19,11 @@ mod sessions;
 mod status;
 mod tui;
 
-use knuth_kit::hooks::{OffloadConfig, OutputOffloadHook, RepeatedToolCallWarning, ToolCountHook};
-
 use config::UserSettings;
 use knuth_core::ids::{MessageId, SessionId};
 use knuth_kit::config::{build_user_guidance, default_config_dir};
 use knuth_kit::policy::{DefaultPolicyEngine, PolicyMode};
-use knuth_kit::skill::{SkillSet, SkillTool};
+use knuth_kit::skill::SkillSet;
 use output::{OutputStyle, format_tool_finished, format_tool_running};
 
 use clap::{Parser, Subcommand};
@@ -233,8 +225,6 @@ async fn build_session(
     let skills = SkillSet::discover(&workspace);
     info!("loaded {} skills", skills.len());
 
-    let mut policy_engine =
-        DefaultPolicyEngine::with_default_tools(user_settings.base.policy_mode.clone());
     let interactive = matches!(
         mode,
         SessionMode::CreatePersistent
@@ -244,9 +234,8 @@ async fn build_session(
             }
     );
     let skill_list = interactive.then(|| tui::describe_skills(&skills));
-    if let Some(skill_tool) = SkillTool::new(skills) {
-        policy_engine.register(Arc::new(skill_tool));
-    }
+    let mut policy_engine =
+        DefaultPolicyEngine::with_skills(user_settings.base.policy_mode.clone(), skills);
     let client = skill_list
         .map(|list| tui::Client::new(&mut policy_engine, &user_settings.base.policy_mode, list));
 
@@ -263,26 +252,9 @@ async fn build_session(
             .with_context(|| format!("creating directory for session {session_id}"))?;
     }
 
-    let offload_config: OffloadConfig = user_settings.base.hook_config("output_offload");
-
-    let mut hooks = HookRegistry::new();
-    hooks.register(Hook::AfterToolUse(Arc::new(ToolCountHook::new(20))));
-    hooks.register(Hook::AfterToolUse(Arc::new(RepeatedToolCallWarning::new(
-        3,
-    ))));
-    hooks.register(Hook::AfterToolUse(Arc::new(OutputOffloadHook::new(
-        offload_config,
-    ))));
-
-    let config = AgentConfig {
-        model: user_settings.base.model.clone(),
-        options: user_settings.base.options.clone(),
-        policy_engine: Arc::new(policy_engine),
-        policy_context: PolicyContext::default(),
-        hooks: Arc::new(hooks),
-        workspace,
-        session_dir,
-    };
+    let config = user_settings
+        .base
+        .agent_config(workspace, session_dir, policy_engine);
     let mut session = match mode {
         SessionMode::Resume {
             interactive: true, ..

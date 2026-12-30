@@ -14,7 +14,7 @@ use tracing::debug;
 
 /// Only the owner of this request can answer its invocation. A dropped
 /// request denies the call. No lookup by model ID or reusable grant.
-pub struct CommandApproval {
+pub struct ToolApproval {
     key: ToolInvocationKey,
     call: ToolCall,
     cwd: PathBuf,
@@ -22,7 +22,10 @@ pub struct CommandApproval {
     reply: oneshot::Sender<bool>,
 }
 
-impl CommandApproval {
+/// Existing terminal clients only receive commands.
+pub type CommandApproval = ToolApproval;
+
+impl ToolApproval {
     pub fn key(&self) -> ToolInvocationKey {
         self.key
     }
@@ -96,7 +99,8 @@ enum Decision {
 pub struct DefaultPolicyEngine {
     tool_registry: AgentToolRegistry,
     policy_mode: PolicyMode,
-    approvals: Option<mpsc::Sender<CommandApproval>>,
+    approvals: Option<mpsc::Sender<ToolApproval>>,
+    confirm_changes: bool,
 }
 
 #[async_trait]
@@ -136,8 +140,7 @@ impl PolicyEngineTrait for DefaultPolicyEngine {
                     content: reason,
                 };
             }
-            Decision::Allow
-                if !matches!(self.policy_mode, PolicyMode::Ask) || !cancel.is_cancelled() => {}
+            Decision::Allow if !cancel.is_cancelled() => {}
             Decision::Cancelled | Decision::Allow => {
                 return ToolResult {
                     outcome: ToolOutcome::Cancelled,
@@ -167,6 +170,7 @@ impl DefaultPolicyEngine {
             tool_registry,
             policy_mode,
             approvals: None,
+            confirm_changes: false,
         }
     }
 
@@ -176,10 +180,28 @@ impl DefaultPolicyEngine {
         Self::new(registry, policy_mode)
     }
 
+    pub fn with_skills(policy_mode: PolicyMode, skills: crate::skill::SkillSet) -> Self {
+        let mut policy = Self::with_default_tools(policy_mode);
+        if let Some(skill) = crate::skill::SkillTool::new(skills) {
+            policy.register(Arc::new(skill));
+        }
+        policy
+    }
+
+    /// Interactive editors confirm both writes and commands in auto/ask.
+    /// Explicit read-only, accept-edits and bypass policies retain their
+    /// meaning. Installing a responder cannot override a policy denial.
+    pub fn tool_approvals(&mut self) -> mpsc::Receiver<ToolApproval> {
+        let rx = self.command_approvals();
+        self.confirm_changes = true;
+        rx
+    }
+
     /// Install a single interactive responder for this engine before sharing it.
     pub fn command_approvals(&mut self) -> mpsc::Receiver<CommandApproval> {
         let (tx, rx) = mpsc::channel(1);
         self.approvals = Some(tx);
+        self.confirm_changes = false;
         rx
     }
 
@@ -193,7 +215,7 @@ impl DefaultPolicyEngine {
             reason: reason.into(),
         };
         let (Some(tx), Some(key)) = (&self.approvals, ctx.invocation) else {
-            return deny("ask mode requires an interactive command approval");
+            return deny("This call requires interactive approval");
         };
         let working_dir = || {
             ctx.workspace
@@ -205,7 +227,7 @@ impl DefaultPolicyEngine {
             return deny("Cannot verify the working directory");
         };
         let (reply, response) = oneshot::channel();
-        let request = CommandApproval {
+        let request = ToolApproval {
             key,
             call: call.clone(),
             cwd: cwd.clone(),
@@ -224,7 +246,7 @@ impl DefaultPolicyEngine {
             } => match result {
                 Some(true) if working_dir().ok().as_ref() == Some(&cwd) => Decision::Allow,
                 Some(true) => deny("Working directory changed, request approval again"),
-                Some(false) => deny("User denied this command"),
+                Some(false) => deny("User denied this tool call"),
                 None => deny("Approval unavailable"),
             }
         }
@@ -241,14 +263,15 @@ impl DefaultPolicyEngine {
         ctx: &PolicyContext,
         cancel: &CancellationToken,
     ) -> Decision {
-        match self.policy_mode {
+        let capabilities = tool.description().capabilities;
+        let decision = match self.policy_mode {
             PolicyMode::ReadOnly => self.handle_readonly_mode(tool, &call.arguments, ctx),
             PolicyMode::Ask if matches!(call.name.as_str(), "bash" | "python_exec") => {
-                self.ask(call, ctx, cancel).await
+                return self.ask(call, ctx, cancel).await;
             }
             PolicyMode::AcceptEdits | PolicyMode::Ask => {
                 let blocked = ToolCapabilities::EXECUTE_COMMAND | ToolCapabilities::NETWORK_ACCESS;
-                if tool.description().capabilities.intersects(blocked) {
+                if capabilities.intersects(blocked) {
                     Decision::Deny {
                         reason: format!(
                             "{} mode denies command execution and network access",
@@ -261,7 +284,18 @@ impl DefaultPolicyEngine {
             }
             PolicyMode::Auto => Decision::Allow,
             PolicyMode::BypassPermissions => Decision::Allow,
+        };
+        let changes = ToolCapabilities::WRITE_FILE
+            | ToolCapabilities::EXECUTE_COMMAND
+            | ToolCapabilities::NETWORK_ACCESS;
+        if self.confirm_changes
+            && matches!(decision, Decision::Allow)
+            && matches!(self.policy_mode, PolicyMode::Auto | PolicyMode::Ask)
+            && capabilities.intersects(changes)
+        {
+            return self.ask(call, ctx, cancel).await;
         }
+        decision
     }
 
     fn handle_readonly_mode(
@@ -392,6 +426,53 @@ mod tests {
             "knuth-cli-policy-{label}-{}.txt",
             uuid::Uuid::new_v4()
         ))
+    }
+
+    #[tokio::test]
+    async fn editor_approvals_confirm_writes_once_and_respect_policy_denials() {
+        use knuth_core::ids::{Generation, StepId, ToolInvocationId, TurnId};
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = PolicyContext {
+            workspace: Some(tmp.path().to_owned()),
+            invocation: Some(ToolInvocationKey {
+                turn_id: TurnId::new(),
+                step_id: StepId::new(),
+                invocation_id: ToolInvocationId::new(),
+                generation: Generation::new(),
+            }),
+        };
+        let call = write_call("example", "approved");
+        let mut engine = DefaultPolicyEngine::with_default_tools(PolicyMode::ReadOnly);
+        let mut requests = engine.tool_approvals();
+        let denied = engine.execute(&call, CancellationToken::new(), &ctx).await;
+        assert_eq!(denied.outcome, ToolOutcome::PolicyDenied);
+        assert!(requests.try_recv().is_err());
+        for mode in [PolicyMode::Auto, PolicyMode::Ask] {
+            let mut engine = DefaultPolicyEngine::with_default_tools(mode);
+            let mut requests = engine.tool_approvals();
+            for allowed in [false, true] {
+                let (result, ()) = tokio::join!(
+                    engine.execute(&call, CancellationToken::new(), &ctx),
+                    async {
+                        let request = requests.recv().await.unwrap();
+                        assert_eq!(request.call().arguments, call.arguments);
+                        assert_eq!(request.cwd(), tmp.path().canonicalize().unwrap());
+                        assert!(request.respond(allowed));
+                    }
+                );
+                assert_eq!(result.outcome.is_success(), allowed);
+                assert_eq!(tmp.path().join("example").exists(), allowed);
+            }
+            let read = engine
+                .execute(&read_call("example"), CancellationToken::new(), &ctx)
+                .await;
+            assert!(read.content.contains("approved"));
+            std::fs::remove_file(tmp.path().join("example")).unwrap();
+            drop(requests);
+            let denied = engine.execute(&call, CancellationToken::new(), &ctx).await;
+            assert_eq!(denied.outcome, ToolOutcome::PolicyDenied);
+            assert!(!tmp.path().join("example").exists());
+        }
     }
 
     #[tokio::test]

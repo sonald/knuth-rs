@@ -28,13 +28,17 @@
 
 [会话列表](../crates/knuth-cli/src/sessions.rs) 复用原目录的只读 SQLite 摘要。`sessions --search TEXT` 对 ID 和首条接收的文本做不区分大小写的子串过滤，先过滤再按最近工作时间排序和 `-n N` 限量。搜索使用裁剪前的首条文本，只有 `--preview` 展示摘要。不查后续对话、不启动会话。
 
+交互终端和编辑器共用 `Settings::agent_config` 及 `DefaultPolicyEngine::with_skills` 装配模型、Hook 和工具。SQLite 的 `discover` 只读接口可跨目录查找已提交系统提示的会话，含空会话。终端 `sessions` 仍只列本目录有实际工作的记录。
+
 ## 工具与恢复边界
 
 在 Anthropic SSE 和 Responses 路径上，派发前先校验批次完整性。缺失参数不能补成空对象，残缺或无效批次不得派发。根据已提交的 `ModelStepEnded` 的结束原因和内容确定工具义务，`ToolCallProposed` 绑定 InvocationId。Hook 可拦截或修改参数，Policy 对实际调用作决定。请求在策略检查之前，观察到返回也可能是拒绝。
 
 [默认工具策略](../crates/knuth-kit/src/policy.rs) 在调用工具实现前检查其声明的能力。`accept-edits` 允许读写、编辑和只读 Skill，凡含命令执行或网络访问能力（即使混有文件能力）都返回 `PolicyDenied`。因此 Bash 和 Python 也不能自动跑测试。拒绝走正常工具回执，Loop 可继续。`read-only` 还拒绝写入，默认 `auto` 和 `bypass-permissions` 仍放行。此检查信任能力声明，不限制文件路径，也不提供沙箱。
 
-**F5 授权不变量。** 显式 `ask` 沿用 accept-edits 的文件能力，仅 Bash 和 python_exec 可逐次询问。先提交请求，再由策略把 Hook 改写后的实际参数、当前目录和调用身份交给交互端。请求不证明已经启动。仅该调用自己的单次回复可以放行，模型 ID、显示短码和历史都不能充当许可。并行调用各自等待，Actor 不等待用户，控制通道与可丢弃的进度分开。拒绝、无交互端或通道关闭均不执行。等待期间取消优先，放行后再检查取消及目录，已启动的副作用无法撤销。重放仅用已提交回执，缺回执沿用原恢复准入。若有重复授权负担，再评持久规则。
+编辑器可选择 `tool_approvals` 应答端，复用单次授权通道。此时 `auto` 和 `ask` 对写操作和命令要求逐次授权。拒绝、断开、无调用身份和取消均不放行。显式 `read-only`、`accept-edits`、`bypass-permissions` 沿用原策略。终端的 `command_approvals` 只处理命令。
+
+**F5 终端授权不变量。** 显式 `ask` 沿用 accept-edits 的文件能力，仅 Bash 和 python_exec 可逐次询问。先提交请求，再由策略把 Hook 改写后的实际参数、当前目录和调用身份交给交互端。请求不证明已经启动。仅该调用自己的单次回复可以放行，模型 ID、显示短码和历史都不能充当许可。并行调用各自等待，Actor 不等待用户，控制通道与可丢弃的进度分开。拒绝、无交互端或通道关闭均不执行。等待期间取消优先，放行后再检查取消及目录，已启动的副作用无法撤销。重放仅用已提交回执，缺回执沿用原恢复准入。若有重复授权负担，再评持久规则。
 
 运行 `KNUTH_POLICY_MODE=ask cargo run -p knuth-cli -- chat` 或在配置中写 `policy_mode: ask`。[TUI](../crates/knuth-cli/src/tui/approval.rs) 显示目录和完整 JSON 参数，长命令按左右键或 PgUp/PgDn 查看。到末页后手输本次短码并回车允许一次，`n` 加回车拒绝本次，Esc 或 Ctrl+C 中断整轮。每次应答消耗独立的 oneshot，短码含本次打开期间的请求序号，防止重复按键误批下一条。授权输入不进聊天记录，已提交的工具请求仍包含参数。Bash 进度沿用 F4，Python 不新增流式输出，两者都按已提交回执展示结果。管道和 `chat -p` 没有应答端，显式拒绝命令。
 

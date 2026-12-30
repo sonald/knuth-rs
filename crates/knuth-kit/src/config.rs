@@ -1,10 +1,17 @@
-use crate::policy::PolicyMode;
+use crate::{
+    hooks::{OffloadConfig, OutputOffloadHook, RepeatedToolCallWarning, ToolCountHook},
+    policy::{DefaultPolicyEngine, PolicyMode},
+};
 use ai::{
     Api, CacheRetention, InputModality, KnownApi, Model, ModelCost, Provider, StreamOptions,
     get_model,
     oauth::{OAuthCredentials, openai_codex},
 };
 use anyhow::{Context, Result, anyhow};
+use knuth_agent::{
+    AgentConfig,
+    hooks::{Hook, HookRegistry},
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -13,6 +20,7 @@ use std::{
     future::Future,
     io::Write,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 const CONFIG_DIR_NAME: &str = "knuth";
@@ -43,6 +51,34 @@ pub struct Settings {
 }
 
 impl Settings {
+    /// Standard model and hooks for one workspace. Front ends can attach
+    /// approval handlers to the engine before handing it to the actor.
+    pub fn agent_config(
+        &self,
+        workspace: PathBuf,
+        session_dir: PathBuf,
+        policy: DefaultPolicyEngine,
+    ) -> AgentConfig {
+        let offload: OffloadConfig = self.hook_config("output_offload");
+        let mut hooks = HookRegistry::new();
+        hooks.register(Hook::AfterToolUse(Arc::new(ToolCountHook::new(20))));
+        hooks.register(Hook::AfterToolUse(Arc::new(RepeatedToolCallWarning::new(
+            3,
+        ))));
+        hooks.register(Hook::AfterToolUse(Arc::new(OutputOffloadHook::new(
+            offload,
+        ))));
+        AgentConfig {
+            model: self.model.clone(),
+            options: self.options.clone(),
+            policy_engine: Arc::new(policy),
+            policy_context: Default::default(),
+            hooks: Arc::new(hooks),
+            workspace,
+            session_dir,
+        }
+    }
+
     pub fn hook_config<T: serde::de::DeserializeOwned + Default>(&self, key: &str) -> T {
         self.hooks
             .as_ref()

@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use uuid::Uuid;
@@ -60,6 +60,7 @@ pub struct SqliteEventStore {
 
 /// Discovery metadata only. A listed session may still fail replay or admission.
 pub struct SessionSummary {
+    pub workspace: PathBuf,
     pub last_activity: DateTime<Utc>,
     /// Optional raw text. A failed preview does not invalidate the listing metadata.
     /// Sanitize before displaying on a terminal.
@@ -74,29 +75,54 @@ impl SqliteEventStore {
         workspace: &Path,
         preview: bool,
     ) -> Result<Option<SessionSummary>, EventStoreError> {
+        Self::summary(session_id, dir, Some(workspace), preview).await
+    }
+
+    /// A protocol client can list across projects and resume initialized but
+    /// still empty sessions. Do not expose a partially-created session.
+    pub async fn discover(
+        session_id: SessionId,
+        dir: &Path,
+    ) -> Result<Option<SessionSummary>, EventStoreError> {
+        Self::summary(session_id, dir, None, true).await
+    }
+
+    async fn summary(
+        session_id: SessionId,
+        dir: &Path,
+        workspace: Option<&Path>,
+        preview: bool,
+    ) -> Result<Option<SessionSummary>, EventStoreError> {
         let path = dir.join("events.sqlite3");
-        let workspace = workspace.to_owned();
+        let workspace = workspace.map(Path::to_owned);
         tokio::task::spawn_blocking(move || -> DbResult<_> {
             if !path.try_exists()? {
                 return Ok(None);
             }
             let mut conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
             let tx = conn.transaction()?;
-            let (same_id, same_workspace): (bool, bool) = tx.query_row(
-                "SELECT session_id = ?1, workspace = ?2 FROM session WHERE singleton = 1",
-                params![
-                    session_id.as_uuid().into_bytes(),
-                    workspace.as_os_str().as_encoded_bytes()
-                ],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+            let (same_id, bytes, created): (bool, Vec<u8>, String) = tx.query_row(
+                "SELECT session_id = ?1, workspace, created_at FROM session WHERE singleton = 1",
+                [session_id.as_uuid().into_bytes()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )?;
-            if !same_workspace {
-                return Ok(None);
-            }
+            let listing = workspace.is_none();
+            let workspace = if let Some(root) = workspace {
+                if root.as_os_str().as_encoded_bytes() != bytes {
+                    return Ok(None);
+                }
+                root
+            } else {
+                // Protocol paths must be representable as Unicode.
+                if !tx.query_row("SELECT EXISTS(SELECT 1 FROM events WHERE event_type = 'system_prompt.set')", [], |row| row.get::<_, bool>(0))? {
+                    return Ok(None);
+                }
+                PathBuf::from(String::from_utf8(bytes)?)
+            };
             if !same_id {
                 return Err("session ID does not match directory".into());
             }
-            let Some(timestamp) = tx
+            let timestamp = tx
                 .query_row(
                     "SELECT timestamp FROM events
                      WHERE event_type NOT IN ('session.started', 'session.ended', 'system_prompt.set')
@@ -104,11 +130,12 @@ impl SqliteEventStore {
                     [],
                     |row| row.get::<_, String>(0),
                 )
-                .optional()?
-            else {
+                .optional()?;
+            let Some(timestamp) = timestamp.or_else(|| listing.then_some(created)) else {
                 return Ok(None);
             };
             Ok(Some(SessionSummary {
+                workspace,
                 last_activity: timestamp.parse()?,
                 first_input: if preview {
                     first_input(&tx).map_err(|e| EventStoreError::RangeFailed(e.to_string()))
@@ -360,7 +387,16 @@ mod tests {
         db.append(AgentEvent::SessionStarted { session_id: id })
             .await
             .unwrap();
+        assert!(
+            SqliteEventStore::discover(id, path)
+                .await
+                .unwrap()
+                .is_none()
+        );
         db.append(prompt("private")).await.unwrap();
+        let empty = SqliteEventStore::discover(id, path).await.unwrap().unwrap();
+        assert_eq!(empty.workspace, path);
+        assert!(empty.first_input.unwrap().is_none());
         assert!(summary(true).await.unwrap().is_none());
 
         let input = |text: &str| AgentEvent::MessageAccepted {
