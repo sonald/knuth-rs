@@ -4,7 +4,9 @@ mod step_tools;
 mod transcript;
 
 pub use recovery::*;
-pub use transcript::{InputEcho, ResumeTranscript, TranscriptEntry};
+pub use transcript::{
+    InputEcho, ResumeTranscript, TranscriptEntry, file_mutation_summary, is_file_mutation,
+};
 
 use ai::{Message, ToolResultMessage, ToolResultRole, UserContentBlock, UserMessage, UserRole};
 use knuth_core::{

@@ -206,6 +206,13 @@ async fn reread_after_same_step_conflict_and_reject_stale_history() -> anyhow::R
         })
         .collect();
     assert_eq!(edits.len(), 2);
+    let successful: Vec<_> = calls
+        .iter()
+        .filter(|(o, t)| o.is_success() && t.starts_with("Edited "))
+        .map(|(_, t)| t)
+        .collect();
+    assert_eq!(edits, successful);
+    assert!(edits[1].contains("+timeout=60 retries=5"));
     assert!(edits[1].contains(version(&calls[4].1)));
     assert_eq!(fs::read_to_string(&file)?, external);
     let resumed = turn(&mut session).await?;

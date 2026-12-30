@@ -90,7 +90,14 @@ async fn edits_validate_all_ranges_on_the_original_before_writing() {
         assert!(edit(edits).is_err());
         assert_eq!(fs::read_to_string(&path).await.unwrap(), old);
     }
-    let result=edit(json!([{"old_string":"30","new_string":"60","replace_all":true},first,{"old_string":" aaa","new_string":""}])).unwrap();
+    let result = edit(json!([
+        {"old_string":"30","new_string":"60","replace_all":true},
+        first,
+        {"old_string":" aaa","new_string":""}
+    ]))
+    .unwrap();
+    assert_eq!(result.content.matches("--- ").count(), 1);
+    assert!(result.content.contains("-中文 aaa") && result.content.contains("+60 60"));
     let new = "\u{feff}30\r\n60 60\r\n";
     assert_eq!(fs::read_to_string(&path).await.unwrap(), new);
     assert!(result.content.contains(&file_version(new.as_bytes())));

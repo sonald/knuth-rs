@@ -399,6 +399,9 @@ impl CliRenderer {
                     tool.spinner.finish_and_clear();
                     tool.arguments
                 });
+                if knuth_agent::is_file_mutation(tool_name) {
+                    return;
+                }
                 match (self.style, arguments) {
                     (OutputStyle::Default, None) => {
                         self.print(format!("* Result:\n{result}\n").cyan());
@@ -419,11 +422,30 @@ impl CliRenderer {
         }
     }
 
-    /// Committed history: only errors are surfaced; the rest is trace output,
-    /// since the live stream already showed the user what happened.
+    /// File changes need the committed outcome. The live end only clears their spinner.
     fn render_durable(&mut self, event: &AgentEvent) {
         match event {
-            AgentEvent::ErrorOccurred { message, .. } => {
+            AgentEvent::ToolResultReceived {
+                tool_name,
+                outcome,
+                content,
+                ..
+            } => {
+                if let Some(summary) =
+                    knuth_agent::file_mutation_summary(tool_name, outcome, content)
+                {
+                    let block = format!("* {tool_name} [{outcome:?}]\n{summary}\n");
+                    self.print(if outcome.is_success() {
+                        block.cyan()
+                    } else {
+                        block.red()
+                    });
+                }
+            }
+            AgentEvent::ErrorOccurred { message, details } => {
+                if output::redundant_file_error(details) {
+                    return;
+                }
                 self.progress
                     .suspend(|| eprintln!("{}", message.as_str().red()));
             }

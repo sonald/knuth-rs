@@ -25,6 +25,7 @@ ignore = "0.4"
 globset = "0.4"
 regex = { workspace = true }
 sha2 = "0.10"
+similar = "2.7"
 
 [dev-dependencies]
 tempfile = "3"

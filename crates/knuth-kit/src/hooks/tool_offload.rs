@@ -115,8 +115,12 @@ impl AfterToolUseHook for OutputOffloadHook {
         // 5) 执行截断
         // Keep the file identity and version outside the truncatable body,
         // even under Tail. The digest covers bytes the model may never see.
-        let truncated = if current.tool_call.name == "read_file"
-            && let Some((end, _)) = content.match_indices('\n').nth(2)
+        let header_end = match current.tool_call.name.as_str() {
+            "read_file" => content.match_indices('\n').nth(2),
+            name if knuth_agent::is_file_mutation(name) => content.match_indices('\n').nth(1),
+            _ => None,
+        };
+        let truncated = if let Some((end, _)) = header_end
             && content
                 .lines()
                 .nth(1)
@@ -330,6 +334,45 @@ mod tests {
                 .unwrap()
                 .content;
             assert!(output.starts_with(&header) && output.contains("truncated"));
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_changes_keep_versions_and_changed_lines_for_every_strategy() {
+        let dir = TempDir::new();
+        let header = format!("Edited test\nVersion: sha256:{}\n", "f".repeat(64));
+        for strategy in [
+            TruncationStrategy::Head,
+            TruncationStrategy::Tail,
+            TruncationStrategy::HeadTail,
+        ] {
+            let ctx = test_context(dir.path().to_owned(), Some(ToolInvocationId::new()));
+            let hook = OutputOffloadHook::new(OffloadConfig {
+                strategy,
+                ..Default::default()
+            });
+            let mut view = test_view(
+                ToolOutcome::ExecSuccess,
+                format!(
+                    "{header}--- a\n+++ b\n@@ -1 +1 @@\n-old\n+{}",
+                    "新".repeat(900)
+                ),
+            );
+            view.tool_call.name = "edit_file".into();
+            assert!(
+                hook.transform(&ctx, &view)
+                    .await
+                    .unwrap()
+                    .modified
+                    .is_none()
+            );
+            let tiny = OutputOffloadHook::new(OffloadConfig {
+                strategy,
+                max_bytes: 256,
+                ..Default::default()
+            });
+            let result = tiny.transform(&ctx, &view).await.unwrap().modified.unwrap();
+            assert!(result.content.starts_with(&header) && result.content.contains("truncated"));
         }
     }
 

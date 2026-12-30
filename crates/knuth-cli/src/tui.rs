@@ -989,6 +989,19 @@ impl App {
         }
     }
 
+    fn show_tool(&mut self, name: &str, outcome: &knuth_core::ToolOutcome, summary: &str) {
+        let color = if outcome.is_success() {
+            Color::Cyan
+        } else {
+            Color::Red
+        };
+        self.screen
+            .push(&format!("* {name} [{outcome:?}]\n"), color);
+        for line in summary.lines() {
+            self.screen.push(&format!("  {line}\n"), color);
+        }
+    }
+
     // History goes directly to scrollback, never through live turn/queue handling.
     fn render_transcript(&mut self, transcript: ResumeTranscript) {
         self.screen
@@ -1033,16 +1046,7 @@ impl App {
                     outcome,
                     summary,
                 } => {
-                    let color = if outcome.is_success() {
-                        Color::Cyan
-                    } else {
-                        Color::Red
-                    };
-                    self.screen
-                        .push(&format!("* {name} [{outcome:?}]\n"), color);
-                    for line in summary.lines() {
-                        self.screen.push(&format!("  {line}\n"), color);
-                    }
+                    self.show_tool(&name, &outcome, &summary);
                 }
             }
         }
@@ -1103,7 +1107,22 @@ impl App {
                 AgentEvent::PendingInputWithdrawn { message_id } => {
                     self.discard_inputs(&[*message_id]);
                 }
+                AgentEvent::ToolResultReceived {
+                    tool_name,
+                    outcome,
+                    content,
+                    ..
+                } => {
+                    if let Some(summary) =
+                        knuth_agent::file_mutation_summary(tool_name, outcome, content)
+                    {
+                        self.show_tool(tool_name, outcome, &summary);
+                    }
+                }
                 AgentEvent::ErrorOccurred { message, details } => {
+                    if crate::output::redundant_file_error(details) {
+                        return;
+                    }
                     if let Some(details) = details
                         && let Ok(failure) = DispatchFailure::deserialize(details)
                     {
@@ -1180,6 +1199,9 @@ impl App {
                     let index = turn.tools.iter().position(|t| &t.id == tool_call_id)?;
                     Some(turn.tools.remove(index).arguments)
                 });
+                if knuth_agent::is_file_mutation(tool_name) {
+                    return;
+                }
                 let text = match (self.style, arguments) {
                     (OutputStyle::Default, None) => format!("* Result:\n{result}\n"),
                     (style, arguments) => format_tool_finished(
@@ -1521,6 +1543,50 @@ mod tests {
         }));
         app.on_agent_event(&draft);
         assert!(!rows(&app).contains("a.html"));
+    }
+
+    #[test]
+    fn file_diff_only_appears_once_from_committed_success() {
+        use knuth_core::{ToolOutcome::*, ids::ToolInvocationId};
+        let result = format!(
+            "Edited path\nVersion: sha256:{}\n--- path\n+++ path\n@@ -1 +1 @@\n-old\n+changed",
+            "b".repeat(64)
+        );
+        for outcome in [ExecSuccess, Cancelled, PolicyDenied, Error, Interrupted] {
+            let mut app = queued_app(&[]);
+            let end = SessionEvent::Live(LiveEvent::ToolExecutionEnded {
+                step_id: StepId::new(),
+                tool_call_id: "call".into(),
+                tool_name: "edit_file".into(),
+                result: result.clone(),
+            });
+            app.on_agent_event(&end);
+            assert!(app.screen.committed.is_empty());
+            app.on_agent_event(&durable(AgentEvent::ToolResultReceived {
+                invocation_id: ToolInvocationId::new(),
+                tool_call_id: "call".into(),
+                tool_name: "edit_file".into(),
+                outcome: outcome.clone(),
+                content: result.clone(),
+            }));
+            app.on_agent_event(&end);
+            let lines = &app.screen.committed;
+            assert_eq!(
+                lines.iter().filter(|(s, _)| s.contains("+changed")).count(),
+                usize::from(outcome.is_success())
+            );
+            assert_eq!(
+                lines
+                    .iter()
+                    .filter(|(s, _)| s.contains("edit_file"))
+                    .count(),
+                1
+            );
+        }
+        assert_eq!(
+            knuth_agent::file_mutation_summary("write_file", &ExecSuccess, "Wrote x").unwrap(),
+            "Wrote x"
+        );
     }
 
     #[test]

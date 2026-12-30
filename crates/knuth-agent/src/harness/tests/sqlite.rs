@@ -807,3 +807,90 @@ async fn sqlite_same_step_edits_acknowledge_only_the_winning_version() {
     assert_eq!(successes, 1);
     assert!(disk == b"timeout=60 retries=2" || disk == b"timeout=30 retries=5");
 }
+
+#[tokio::test]
+async fn sqlite_after_write_cancellation_or_failed_hook_never_commits_a_success_diff() {
+    struct WaitForCancel(HookId);
+    #[async_trait]
+    impl AfterToolUseHook for WaitForCancel {
+        fn id(&self) -> HookId {
+            self.0
+        }
+        async fn transform(
+            &self,
+            ctx: &HookContext,
+            _: &ToolResultView,
+        ) -> Result<AfterToolUseResult, HookError> {
+            ctx.cancel.cancelled().await;
+            Err(HookError::Cancelled)
+        }
+    }
+
+    let _guard = faux_lock().await;
+    for cancel in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let file = path.join("changed.txt");
+        let args = serde_json::json!({"path":file,"content":"written"});
+        set_faux_responses(vec![
+            faux_assistant_message(vec![faux_tool_call(
+                "write_file",
+                args.as_object().unwrap().clone(),
+            )]),
+            faux_assistant_message(vec![faux_text("done")]),
+        ]);
+        let mut cfg = config(path);
+        let mut hooks = HookRegistry::new();
+        let hook: Arc<dyn AfterToolUseHook> = if cancel {
+            Arc::new(WaitForCancel(HookId::new()))
+        } else {
+            Arc::new(TimeoutAfterHook { id: HookId::new() })
+        };
+        hooks.register(Hook::AfterToolUse(hook));
+        cfg.hooks = Arc::new(hooks);
+        let id = SessionId::new();
+        let mut session = AgentSession::open(id, "test".into(), String::new(), cfg, false)
+            .await
+            .unwrap();
+        session.set_system_prompt("local".into()).await.unwrap();
+        let mut sub = session.subscribe(None).await.unwrap();
+        session.submit_input("run".into(), vec![]).await.unwrap();
+        let mut receipts = 0;
+        loop {
+            match next_durable_event(&mut sub).await {
+                AgentEvent::ToolExecutionObserved { .. } if cancel => {
+                    assert_eq!(std::fs::read_to_string(&file).unwrap(), "written");
+                    session.cancel_current_turn().await.unwrap();
+                }
+                AgentEvent::ToolResultReceived {
+                    outcome, content, ..
+                } => {
+                    receipts += 1;
+                    assert_eq!(
+                        outcome,
+                        if cancel {
+                            ToolOutcome::Cancelled
+                        } else {
+                            ToolOutcome::Error
+                        }
+                    );
+                    assert!(!content.contains("+written"));
+                }
+                AgentEvent::AgentTurnEnded { .. } => break,
+                _ => {}
+            }
+        }
+        session.close().await.unwrap();
+        clear_faux_responses();
+        assert_eq!(receipts, 1);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "written");
+        std::fs::write(&file, "external").unwrap();
+        let (session, _, history) =
+            AgentSession::resume_with_transcript(id, "test".into(), String::new(), config(path))
+                .await
+                .unwrap();
+        assert!(history.entries.iter().any(|e|matches!(e,crate::TranscriptEntry::Tool{outcome,summary,..} if !outcome.is_success() && !summary.contains("+written"))));
+        session.close().await.unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "external");
+    }
+}

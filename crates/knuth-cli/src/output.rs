@@ -42,12 +42,25 @@ const CONCISE_ARG_CHARS: usize = 80;
 const CONCISE_PREVIEW_LINES: usize = 5;
 const CONCISE_LINE_CHARS: usize = 120;
 
+// The matching committed ToolResultReceived carries the outcome and message.
+pub fn redundant_file_error(details: &Option<Value>) -> bool {
+    details.as_ref().is_some_and(|d| {
+        d["phase"] == "after_tool_use"
+            && d["tool_name"]
+                .as_str()
+                .is_some_and(knuth_agent::is_file_mutation)
+    })
+}
+
 /// Spinner label while a tool is running.
 pub fn format_tool_running(
     style: OutputStyle,
     tool_name: &str,
     arguments: &Map<String, Value>,
 ) -> String {
+    if knuth_agent::is_file_mutation(tool_name) {
+        return compact_invocation(tool_name, arguments);
+    }
     match style {
         OutputStyle::Default => format!(
             "Exec {tool_name}({})",
@@ -295,11 +308,11 @@ mod tests {
     }
 
     #[test]
-    fn default_running_label_includes_json_arguments() {
+    fn file_running_label_hides_uncommitted_content() {
         let arguments = args(json!({"path": "notes.txt", "content": "hello"}));
         assert_eq!(
             format_tool_running(OutputStyle::Default, "write_file", &arguments),
-            "Exec write_file({\"path\":\"notes.txt\",\"content\":\"hello\"})"
+            "write_file(notes.txt)"
         );
     }
 

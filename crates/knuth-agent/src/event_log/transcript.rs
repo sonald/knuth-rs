@@ -119,7 +119,8 @@ impl ResumeTranscript {
                 self.entries.push(TranscriptEntry::Tool {
                     name: tool_name.clone(),
                     outcome: outcome.clone(),
-                    summary: summarize(content),
+                    summary: file_mutation_summary(tool_name, outcome, content)
+                        .unwrap_or_else(|| history_summary(tool_name, content)),
                 });
             }
             _ => {}
@@ -127,9 +128,56 @@ impl ResumeTranscript {
     }
 }
 
+pub fn is_file_mutation(name: &str) -> bool {
+    matches!(name, "write_file" | "edit_file")
+}
+
+/// Shared by subscribers and replay. Only a committed success can carry a change.
+pub fn file_mutation_summary(name: &str, outcome: &ToolOutcome, content: &str) -> Option<String> {
+    use crate::tools::fs::diff::{MAX_BYTES, MAX_LINES};
+    if !is_file_mutation(name) {
+        return None;
+    }
+    let versioned = content
+        .lines()
+        .nth(1)
+        .is_some_and(|s| s.starts_with("Version: sha256:"));
+    Some(if !outcome.is_success() && versioned {
+        "Change unconfirmed. Read the file before retrying.".into()
+    } else if outcome.is_success()
+        && versioned
+        && content.len() <= MAX_BYTES
+        && content.lines().count() <= MAX_LINES
+    {
+        content.to_owned()
+    } else {
+        summarize(content)
+    })
+}
+
+fn history_summary(name: &str, content: &str) -> String {
+    // Keep the first body line in the three-line preview of a versioned read.
+    if name == "read_file"
+        && content
+            .lines()
+            .nth(1)
+            .is_some_and(|s| s.starts_with("Version: sha256:"))
+        && content
+            .lines()
+            .nth(2)
+            .is_some_and(|s| s.starts_with("Encoding: "))
+    {
+        return summarize_lines(content.lines().take(2).chain(content.lines().skip(3)));
+    }
+    summarize(content)
+}
+
 fn summarize(content: &str) -> String {
+    summarize_lines(content.lines())
+}
+
+fn summarize_lines<'a>(mut lines: impl Iterator<Item = &'a str>) -> String {
     let mut summary = String::new();
-    let mut lines = content.lines();
     for i in 0..3 {
         let Some(line) = lines.next() else { break };
         if i > 0 {

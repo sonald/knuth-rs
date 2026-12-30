@@ -151,7 +151,13 @@ async fn accept_edits_denials_are_durable_and_the_loop_can_continue() -> anyhow:
     for name in ["write_file", "edit_file", "read_file", "skill"] {
         assert_eq!(tools[name].0, &ToolOutcome::ExecSuccess);
     }
+    assert!(tools["read_file"].1.contains("   1: 60"));
     assert!(tools["read_file"].1.contains("Version: sha256:"));
+    assert_eq!(
+        tools["read_file"].1.lines().nth(1),
+        tools["edit_file"].1.lines().nth(1)
+    );
+    assert!(tools["edit_file"].1.contains("+60"));
     assert!(tools["skill"].1.contains("read me"));
     assert!(
         matches!(transcript.entries.last(), Some(TranscriptEntry::Assistant { text, .. }) if text == "done")

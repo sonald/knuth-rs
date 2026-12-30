@@ -16,6 +16,8 @@ use crate::{ToolCapabilities, ToolDescription, ToolError};
 
 use super::{AgentTool, ToolInput, ToolResult, required_string, required_string_allow_empty};
 
+pub(crate) mod diff;
+
 const MAX_READ_BYTES: usize = 32 * 1024;
 
 pub(crate) fn file_version(raw: &[u8]) -> String {
@@ -205,7 +207,8 @@ impl AgentTool for WriteFileTool {
         ToolDescription {
             id: (&WRITE_FILE_SCHEMA.name).into(),
             introduction: None,
-            capabilities: ToolCapabilities::WRITE_FILE,
+            // An overwrite reads the original and may return deleted lines.
+            capabilities: ToolCapabilities::READ_FILE | ToolCapabilities::WRITE_FILE,
         }
     }
 
@@ -234,9 +237,9 @@ impl WriteFileTool {
         let content = required_string_allow_empty(input, "content")?;
 
         if flag(input, "overwrite")? {
-            let (_, encoding) = checked_text(path, input)?;
+            let (original, encoding) = checked_text(path, input)?;
             let bytes = encode_text(content, encoding)?;
-            return save(path, &bytes, false, "Wrote", cancel);
+            return save(path, &bytes, Some(&original), content, "Wrote", cancel);
         }
         if input.contains_key("expected_version") {
             return Err(conflict(
@@ -250,7 +253,7 @@ impl WriteFileTool {
             std::fs::create_dir_all(parent)
                 .map_err(|error| ToolError::Message(error.to_string()))?;
         }
-        save(path, content.as_bytes(), true, "Created", cancel)
+        save(path, content.as_bytes(), None, content, "Created", cancel)
     }
 }
 
@@ -295,10 +298,12 @@ fn checked_text(path: &str, input: &ToolInput) -> Result<(String, TextEncoding),
 fn save(
     path: &str,
     bytes: &[u8],
-    create: bool,
+    before: Option<&str>,
+    after: &str,
     action: &str,
     cancel: &CancellationToken,
 ) -> Result<ToolResult, ToolError> {
+    let create = before.is_none();
     let version = file_version(bytes);
     if cancel.is_cancelled() {
         return Ok(cancelled());
@@ -323,7 +328,7 @@ fn save(
     })?;
     Ok(ToolResult {
         outcome: ToolOutcome::ExecSuccess,
-        content: format!("{action} {}\nVersion: {version}", path.escape_debug()),
+        content: diff::receipt(action, path, &version, before, after),
     })
 }
 
@@ -419,7 +424,7 @@ impl EditFileTool {
         }
         edited.push_str(&text[cursor..]);
         let encoded = encode_text(&edited, encoding)?;
-        save(path, &encoded, false, "Edited", cancel)
+        save(path, &encoded, Some(&text), &edited, "Edited", cancel)
     }
 }
 
