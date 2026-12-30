@@ -274,6 +274,7 @@ impl Projection {
                 }
                 let patch = s::ToolCallUpdate::new(invocation_id.to_string())
                     .status(status)
+                    .capabilities(s::ToolCallCapabilities::new())
                     .content(blocks)
                     .raw_output(Value::String(content.clone()));
                 outgoing.push(self.patch(*invocation_id, patch));
@@ -293,6 +294,15 @@ impl Projection {
             _ => {}
         }
         outgoing
+    }
+
+    pub fn active_invocation(&self, call: &s::ToolCallId) -> Option<ToolInvocationId> {
+        // Match the exact opaque ID advertised in this session, never the
+        // provider's (possibly non-unique) tool use ID.
+        self.tools
+            .keys()
+            .copied()
+            .find(|id| id.to_string() == call.0.as_ref())
     }
 
     pub fn requested(&self, id: ToolInvocationId) -> Option<&s::ToolCallUpdate> {
@@ -378,6 +388,7 @@ fn tool_call(
         .title(name.to_owned())
         .kind(kind)
         .status(Status::Pending)
+        .capabilities(s::ToolCallCapabilities::new().cancel(s::ToolCallCancelCapabilities::new()))
         .raw_input(Value::Object(args.clone()));
     if let Some(command) = args
         .get("command")

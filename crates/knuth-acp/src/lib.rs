@@ -242,6 +242,20 @@ pub async fn serve(
         .on_receive_request(
             {
                 let server = server.clone();
+                async move |request: s::CancelToolCallRequest,
+                            reply: Responder<s::CancelToolCallResponse>,
+                            _: Connection| {
+                    server.send(
+                        &request.session_id,
+                        Command::CancelTool(request.tool_call_id, reply),
+                    )
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let server = server.clone();
                 async move |request: s::CloseSessionRequest,
                             reply: Responder<s::CloseSessionResponse>,
                             _: Connection| {

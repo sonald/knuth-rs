@@ -11,14 +11,18 @@ use futures::{FutureExt, StreamExt, future::BoxFuture, stream::FuturesUnordered}
 use knuth_agent::{AgentSession, policy::PolicyEngineTrait};
 use knuth_core::{
     AgentEvent, AgentSubscription, SessionEvent,
-    ids::{MessageId, TurnId},
+    ids::{MessageId, ToolInvocationId, TurnId},
 };
 use knuth_kit::{
     policy::{DefaultPolicyEngine, ToolApproval, WorkspaceAccess},
     skill::SkillSet,
 };
 use s::{SessionUpdate as Update, StateUpdate as State};
-use std::{collections::VecDeque, path::PathBuf, sync::Arc};
+use std::{
+    collections::{HashMap, VecDeque},
+    path::PathBuf,
+    sync::Arc,
+};
 use tokio::sync::{mpsc, watch};
 
 type PromptReply = Responder<s::PromptResponse>;
@@ -112,6 +116,7 @@ pub(super) enum Command {
         Responder<s::SetSessionConfigOptionResponse>,
     ),
     Prompt(s::PromptRequest, PromptReply),
+    CancelTool(s::ToolCallId, Responder<s::CancelToolCallResponse>),
     Cancel,
     Close(CloseReply),
 }
@@ -122,6 +127,7 @@ impl Command {
             Self::Resume(setup) => setup.reject(not_found(id)),
             Self::Set(_, _, reply) => reply.respond_with_error(not_found(id)),
             Self::Prompt(_, reply) => reply.respond_with_error(not_found(id)),
+            Self::CancelTool(_, reply) => reply.respond_with_error(not_found(id)),
             Self::Close(reply) => reply.respond(s::CloseSessionResponse::new()),
             Self::Cancel => Ok(()),
         }
@@ -180,7 +186,7 @@ struct Session {
     agent: AgentSession,
     events: AgentSubscription,
     approvals: mpsc::Receiver<ToolApproval>,
-    permissions: FuturesUnordered<BoxFuture<'static, (ToolApproval, bool)>>,
+    permissions: HashMap<ToolInvocationId, BoxFuture<'static, (ToolApproval, bool)>>,
     projection: Projection,
     held: VecDeque<Held>,
     turn: Option<TurnId>,
@@ -311,7 +317,7 @@ impl Session {
             agent,
             events,
             approvals,
-            permissions: FuturesUnordered::new(),
+            permissions: HashMap::new(),
             projection,
             held: VecDeque::new(),
             turn: None,
@@ -559,6 +565,23 @@ impl Session {
                 reply.respond(s::SetSessionConfigOptionResponse::new(self.config()))?;
             }
             Command::Prompt(request, reply) => self.prompt(request, reply)?,
+            Command::CancelTool(call, reply) => {
+                let Some(id) = self.projection.active_invocation(&call) else {
+                    return reply.respond_with_error(invalid("Unknown or finished tool call"));
+                };
+                match self.agent.cancel_tool(id).await {
+                    Ok(true) => {
+                        // Signal the invocation before dismissing just its dialog.
+                        self.permissions.remove(&id);
+                        self.update_blocked();
+                        reply.respond(s::CancelToolCallResponse::new())?;
+                    }
+                    Ok(false) => {
+                        reply.respond_with_error(invalid("Tool call cannot be cancelled"))?
+                    }
+                    Err(_) => reply.respond_with_error(internal("Cannot reach the session"))?,
+                }
+            }
             Command::Cancel => self.cancel().await,
             Command::Close(reply) => {
                 self.closes.push(reply);
@@ -684,7 +707,7 @@ impl Session {
         .description(description)
         .subject(s::RequestPermissionSubject::from(call));
         let response = self.cx.send_request(request);
-        self.permissions.push(async move {
+        self.permissions.insert(id, async move {
             let allow = matches!(response.block_task().await,
                 Ok(answer) if matches!(&answer.outcome, s::RequestPermissionOutcome::Selected(option) if option.option_id.0.as_ref() == grant));
             (approval, allow)
@@ -714,7 +737,10 @@ impl Session {
                     None => self.reconnect().await,
                 },
                 Some(approval) = self.approvals.recv() => self.ask(approval).await,
-                Some((approval, allow)) = self.permissions.next() => {
+                (approval, allow) = async {
+                    futures::future::select_all(self.permissions.values_mut()).await.0
+                }, if !self.permissions.is_empty() => {
+                    self.permissions.remove(&approval.key().invocation_id);
                     self.update_blocked();
                     if allow && approval.pending() {
                         let update = self.projection.status(approval.key().invocation_id, s::ToolCallStatus::InProgress);

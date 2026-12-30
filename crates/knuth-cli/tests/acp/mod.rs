@@ -1,5 +1,8 @@
 //! Drive the real stdin/stdout boundary and pause the local model at exact
 //! protocol boundaries. No API credentials, network provider or sleeps.
+#[cfg(unix)]
+mod tool_cancel;
+
 use serde_json::{Value, json};
 use std::{path::Path, process::Stdio, time::Duration};
 use tokio::{
