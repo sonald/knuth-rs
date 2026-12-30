@@ -1339,6 +1339,8 @@ pub struct AgentSession {
     pub id: SessionId,
     pub name: String,
     pub description: String,
+    /// Initial usage snapshot. Clients add subsequent committed events once.
+    pub usage_at_open: crate::SessionUsage,
     runtime: ActorRuntime<AgentActorMessage>,
 }
 
@@ -1462,6 +1464,7 @@ impl AgentSession {
 
     async fn spawn_initialized(actor: AgentActor, name: String, description: String) -> Self {
         let id = actor.id;
+        let usage_at_open = actor.log.usage();
         // Keep the original 100 slots available alongside one optional snapshot.
         let runtime = spawn_actor(actor, 100 + 1).await;
 
@@ -1469,6 +1472,7 @@ impl AgentSession {
             id,
             name,
             description,
+            usage_at_open,
             runtime,
         }
     }

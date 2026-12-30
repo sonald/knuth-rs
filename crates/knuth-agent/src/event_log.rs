@@ -162,6 +162,10 @@ impl EventLog {
         self.state.conversation.system_prompt.as_deref()
     }
 
+    pub(crate) fn usage(&self) -> SessionUsage {
+        self.state.usage
+    }
+
     pub fn messages(&self) -> &[Message] {
         &self.state.conversation.messages
     }
@@ -195,17 +199,65 @@ impl EventLog {
     }
 }
 
+/// Cumulative provider-reported tokens, not a context-window or billing estimate.
+/// A provider can omit usage, including when a stream fails.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SessionUsage {
+    pub steps: u64,
+    pub reported: u64,
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub total: u64,
+}
+
+impl SessionUsage {
+    pub fn observe(&mut self, event: &AgentEvent) {
+        let AgentEvent::ModelStepEnded {
+            assistant_message, ..
+        } = event
+        else {
+            return;
+        };
+        self.steps += 1;
+        let Some(message) = assistant_message else {
+            return;
+        };
+        let usage = &message.usage;
+        let total = if usage.total_tokens != 0 {
+            usage.total_tokens
+        } else {
+            usage
+                .input
+                .saturating_add(usage.output)
+                .saturating_add(usage.cache_read)
+                .saturating_add(usage.cache_write)
+        };
+        if total != 0 {
+            self.reported += 1;
+        }
+        self.input = self.input.saturating_add(usage.input);
+        self.output = self.output.saturating_add(usage.output);
+        self.cache_read = self.cache_read.saturating_add(usage.cache_read);
+        self.cache_write = self.cache_write.saturating_add(usage.cache_write);
+        self.total = self.total.saturating_add(total);
+    }
+}
+
 /// All state derived from the session stream. No I/O or runtime handles.
 #[derive(Debug, Default)]
 pub(crate) struct AgentState {
     pub(crate) step_tools: step_tools::StepToolProgressIndex,
     pub(crate) execution: execution::ExecutionProgress,
+    usage: SessionUsage,
     conversation: ConversationState,
     pending: PendingInputs,
 }
 
 impl AgentState {
     fn apply_event(&mut self, stored: &StoredEvent) {
+        self.usage.observe(&stored.event);
         self.conversation.apply_event(stored);
         self.pending.apply_event(stored);
         // Result evidence refers to the just-appended conversation message.
@@ -385,6 +437,60 @@ mod tests {
         EventLog::new(Box::new(InMemoryEventStore::new()))
     }
 
+    #[tokio::test]
+    async fn session_usage_counts_each_committed_step_once_including_on_replay() {
+        use ai::providers::faux::{faux_assistant_message, faux_text};
+        let mut log = mk_log();
+        let mut subscriber = log.subscribe(10);
+        let mut visible = SessionUsage::default();
+        for total in [Some(20), Some(0), None] {
+            let step_id = StepId::new();
+            let assistant_message = total.map(|total_tokens| {
+                let mut msg = faux_assistant_message(vec![faux_text("ok")]);
+                msg.usage = ai::Usage {
+                    input: 8,
+                    output: 6,
+                    cache_read: 4,
+                    cache_write: 2,
+                    total_tokens,
+                    ..Default::default()
+                };
+                msg
+            });
+            log.commit(AgentEvent::ModelStepStarted { step_id })
+                .await
+                .unwrap();
+            log.commit(AgentEvent::ModelStepEnded {
+                step_id,
+                reason: if assistant_message.is_some() {
+                    ModelStepEndReason::Success
+                } else {
+                    ModelStepEndReason::Cancelled
+                },
+                assistant_message,
+            })
+            .await
+            .unwrap();
+            for _ in 0..2 {
+                visible.observe(&subscriber.next().await.unwrap().as_durable().unwrap().event);
+            }
+        }
+        assert_eq!(
+            visible,
+            SessionUsage {
+                steps: 3,
+                reported: 2,
+                input: 16,
+                output: 12,
+                cache_read: 8,
+                cache_write: 4,
+                total: 40
+            }
+        );
+        assert_eq!(log.usage(), visible);
+        assert_eq!(log.replay_candidate().await.unwrap().usage, visible);
+    }
+
     pub(super) async fn check_prefix(log: &EventLog, seq: u64) -> (u64, usize, bool) {
         use serde_json::to_value;
 
@@ -404,6 +510,7 @@ mod tests {
             to_value(&live.conversation.messages).unwrap(),
             to_value(&replay.conversation.messages).unwrap()
         );
+        assert_eq!(live.usage, replay.usage);
         assert_eq!(live.pending.seen, replay.pending.seen);
         assert_eq!(live.pending.queue.len(), replay.pending.queue.len());
         for (a, b) in live.pending.queue.iter().zip(&replay.pending.queue) {

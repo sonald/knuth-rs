@@ -34,7 +34,9 @@ use crate::status;
 use knuth_kit::policy::CommandApproval;
 use tokio::sync::mpsc::Receiver;
 mod approval;
+mod local;
 use approval::{Choice, Review};
+pub(crate) use local::{Client, describe_skills};
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const MAX_INPUT_ROWS: usize = 10;
@@ -44,7 +46,6 @@ const HISTORY_LIMIT: usize = 1000;
 const NEWLINE_ESCAPE: &str = "<\\n>";
 
 const HELP: &str = "\
-Commands: /help  /exit
 Send: Enter · Newline: Shift+Enter, Alt+Enter, Ctrl+J, or \\ then Enter
 Interrupt: Esc or Ctrl+C (twice to force quit) · Exit: Ctrl+C twice or Ctrl+D on empty input
 Move: Ctrl+B/F char · Alt+B/F or Alt/Ctrl+←/→ word · Ctrl+A/E line · Alt+</> buffer · ↑/↓ or Ctrl+P/N line, then history
@@ -1023,6 +1024,22 @@ impl App {
             KeyCode::Char('r') if ctrl => c.search_start(),
             KeyCode::Char('l') if ctrl => self.screen.clear_all(),
             KeyCode::Esc if self.turn.is_some() => return Action::Cancel,
+            KeyCode::Tab if c.cursor == c.buf.len() && c.buf.first() == Some(&'/') => {
+                let prefix = c.text();
+                let matches = local::COMMANDS
+                    .iter()
+                    .map(|(name, _)| *name)
+                    .filter(|name| name.starts_with(&prefix))
+                    .collect::<Vec<_>>();
+                match matches.as_slice() {
+                    [] => {}
+                    [name] if *name != prefix => c.insert_step(&name[prefix.len()..]),
+                    [_] => {}
+                    _ => self
+                        .screen
+                        .push(&format!("{}\n", matches.join("  ")), Color::Cyan),
+                }
+            }
             KeyCode::Enter if shift || alt => c.insert_step("\n"),
             KeyCode::Char('j') if ctrl => c.insert_step("\n"),
             KeyCode::Enter => {
@@ -1502,8 +1519,14 @@ pub async fn run(
     settings: &UserSettings,
     transcript: Option<ResumeTranscript>,
     osc_resume_reported: bool,
-    mut approvals: Option<Receiver<CommandApproval>>,
+    client: Client,
 ) -> Result<()> {
+    let Client {
+        mut approvals,
+        tools,
+        skills,
+    } = client;
+    let mut usage = session.usage_at_open;
     let history_file = crate::config::default_history_file().ok();
     let mut app = App {
         ask: approvals.is_some(),
@@ -1591,6 +1614,9 @@ pub async fn run(
                         anyhow::bail!("event stream closed unexpectedly");
                     };
                     status::observe(&event, &mut outcome);
+                    if let Some(stored) = event.as_durable() {
+                        usage.observe(&stored.event);
+                    }
                     let was_busy = app.busy();
                     let cancelled = app.turn.as_ref().is_some_and(|turn| turn.cancel_requested);
                     app.on_agent_event(&event);
@@ -1630,7 +1656,11 @@ pub async fn run(
                 }
                 Action::Submit(text) => match text.trim() {
                     "/exit" | "/quit" => return Ok(()),
-                    "/help" => app.screen.push(HELP, Color::DarkGrey),
+                    "/help" => app.screen.push(&local::help(), Color::DarkGrey),
+                    "/status" => app.screen.push(&local::status(settings, &cwd, session.id), Color::Cyan),
+                    "/usage" => app.screen.push(&local::usage(usage), Color::Cyan),
+                    "/tools" => app.screen.push(&tools, Color::Cyan),
+                    "/skills" => app.screen.push(&skills, Color::Cyan),
                     _ => {
                         let id = session.submit_input(text.clone(), vec![]).await?;
                         if !app.busy() {
@@ -1803,6 +1833,23 @@ mod tests {
         app.on_agent_event(&progress(a, "more"));
         let live = rows(&app);
         assert!(!live.contains("first") && !live.contains("more"));
+    }
+
+    #[test]
+    fn local_command_completion_never_submits_or_alters_a_path() {
+        let mut app = queued_app(&[]);
+        for (text, expected) in [
+            ("/st", "/status"),
+            ("/s", "/s"),
+            ("/tmp/log", "/tmp/log"),
+            ("hello /st", "hello /st"),
+        ] {
+            app.composer.set_text(text);
+            assert!(matches!(app.on_key(KeyCode::Tab.into()), Action::None));
+            assert_eq!(app.composer.text(), expected);
+        }
+        assert!(local::usage(Default::default()).contains("unavailable"));
+        assert!(local::help().contains("/skills"));
     }
 
     #[test]

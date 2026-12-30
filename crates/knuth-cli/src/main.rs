@@ -30,10 +30,9 @@ use knuth_kit::hooks::{OffloadConfig, OutputOffloadHook, RepeatedToolCallWarning
 use config::UserSettings;
 use knuth_core::ids::{MessageId, SessionId};
 use knuth_kit::config::{build_user_guidance, default_config_dir};
-use knuth_kit::policy::{CommandApproval, DefaultPolicyEngine, PolicyMode};
+use knuth_kit::policy::{DefaultPolicyEngine, PolicyMode};
 use knuth_kit::skill::{SkillSet, SkillTool};
 use output::{OutputStyle, format_tool_finished, format_tool_running};
-use tokio::sync::mpsc::Receiver;
 
 use clap::{Parser, Subcommand};
 use crossterm::style::Stylize;
@@ -203,7 +202,7 @@ async fn build_session(
     AgentSession,
     AgentSubscription,
     Option<ResumeTranscript>,
-    Option<Receiver<CommandApproval>>,
+    Option<tui::Client>,
 )> {
     let workspace = std::env::current_dir().context("failed to determine current directory")?;
 
@@ -220,11 +219,12 @@ async fn build_session(
                 ..
             }
     );
-    let approvals = (interactive && matches!(user_settings.base.policy_mode, PolicyMode::Ask))
-        .then(|| policy_engine.command_approvals());
+    let skill_list = interactive.then(|| tui::describe_skills(&skills));
     if let Some(skill_tool) = SkillTool::new(skills) {
         policy_engine.register(Arc::new(skill_tool));
     }
+    let client = skill_list
+        .map(|list| tui::Client::new(&mut policy_engine, &user_settings.base.policy_mode, list));
 
     let session_id = match mode {
         SessionMode::Resume { id, .. } => id,
@@ -271,7 +271,7 @@ async fn build_session(
             )
             .await
             .with_context(|| format!("resuming session {session_id}"))?;
-            return Ok((session, subscription, Some(transcript), approvals));
+            return Ok((session, subscription, Some(transcript), client));
         }
         SessionMode::Resume {
             interactive: false, ..
@@ -300,7 +300,7 @@ async fn build_session(
             .await
             .with_context(|| format!("initializing system prompt for session {session_id}"))?;
     }
-    Ok((session, subscription, None, approvals))
+    Ok((session, subscription, None, client))
 }
 
 struct InFlightTool {
@@ -670,10 +670,10 @@ async fn chat_loop(
 ) -> Result<()> {
     let interactive = io::stdin().is_terminal() && io::stdout().is_terminal();
     let mode = SessionMode::for_chat(resume, interactive);
-    let (mut session, mut subscription, transcript, approvals) =
+    let (mut session, mut subscription, transcript, client) =
         build_session(&user_settings, mode).await?;
 
-    if interactive {
+    if let Some(client) = client {
         // OSC 7577 advertises an initialized session; it never selects its storage.
         let report = resume_report(session.id, model, config, style);
         if let Some(sequence) = &report {
@@ -685,7 +685,7 @@ async fn chat_loop(
             &user_settings,
             transcript,
             report.is_some(),
-            approvals,
+            client,
         )
         .await?;
         if report.is_some() {

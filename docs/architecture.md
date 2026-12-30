@@ -16,6 +16,8 @@
 
 [TUI](../crates/knuth-cli/src/tui.rs) 的 queued 负责回显和中断关联，忙时仍交 Actor 接收。中断限定观察到的 Turn 和输入快照。恢复展示原文、已提交回答、未确认结束及失败或取消标记。旧 Pending 实际消费时才回显。[管道](../crates/knuth-cli/src/pipe.rs) 按本次 MessageId 找消费它的 Turn，按 Step 过滤 Live，只等对应结束。输出归属不改变调度或授权。
 
+[交互本地命令](../crates/knuth-cli/src/tui/local.rs)支持 Tab 补全。/status 显示当前配置和会话 ID，/tools 与 /skills 列出本次打开时注册的工具与技能摘要，仍受策略约束。/usage 对已提交的 ModelStepEnded 累计模型报告的 token，打开时从重放快照接续，未报告或全零的步骤只计步数。计数不能推算剩余上下文或账单。命令沿用本地输入历史，不进模型和会话事件。
+
 ## 工具与恢复边界
 
 在 Anthropic SSE 和 Responses 路径上，派发前先校验批次完整性。缺失参数不能补成空对象，残缺或无效批次不得派发。根据已提交的 `ModelStepEnded` 的结束原因和内容确定工具义务，`ToolCallProposed` 绑定 InvocationId。Hook 可拦截或修改参数，Policy 对实际调用作决定。请求在策略检查之前，观察到返回也可能是拒绝。

@@ -5,7 +5,7 @@
 ## 当前事项
 
 - **基线**　F5 `71d6e22` 已完成。
-- **本批范围**　一次补齐低风险日常功能。已实现 grep 选项，后续为本地会话信息、命令与项目路径补全、查找历史会话。权限、执行调度与持久化语义不变。
+- **本批范围**　一次补齐低风险日常功能。已实现 grep 选项、本地会话信息和命令补全。待做项目路径补全、查找历史会话。权限、执行调度与持久化语义不变。
 - **下一步**　差异化方向另行讨论。F6 长上下文未启动，模型失败后继续仍是候选。11B 和 12D-2 暂缓，11B-1 已否决。
 - **后续文件工具候选**　超长单行超过读取上限时获取版本，长行 diff 裁剪时保留实际变化位置。本轮只记录。
 
@@ -31,6 +31,8 @@
 | F3 读取版本、受保护的修改、成功 diff | `d170177`、`0a46535`、`0e4a221` | `versioned_reads`、`tools::fs`、`reliable_edits`、`sqlite_after_write`、`file_diff_only` |
 | F4 Bash 实时执行 | `32147c2`、`8575a55`、`24bc532`、`6f7e600` | `tools::bash`、`tool_progress`、`bash_progress`、`bash_rows` |
 | F5 一次性命令授权 | `b277a86`、`71d6e22` | `command_approval`、`ask_fails_closed`、`approval_requires`、`ask_python` |
+| grep 忽略大小写、上下文及文件列表 | `8b07d5e` | `grep_context`、`exploration` |
+| 交互端状态、用量、工具及技能 | 本批 | `local_command_completion`、`session_usage` |
 
 ## 证据及限制
 
@@ -51,3 +53,4 @@
 - **F4 定向复核，Linux 实测。** `24bc532` 在外壳已回收、后代仍持管道时取消，返回 Cancelled 后同组后代仍写出标记。修正后 `cancel_during_pipe_drain_after_leader_exit` 通过。仓库外跟踪两种退出时序均见组 TERM、约 200 ms 后组 KILL、回收组长，未写出标记。Faux 双路洪峰一次 2,054 次有效读取，订阅端 40 个快照，退出码 17 和 stderr 末尾原因进入回执。慢订阅恢复后收到新快照和前后两轮回执。后处理期间取消只保留取消提示，已写文件仍在。
 - **F5 策略，已实测。** [Faux 与 SQLite](../crates/knuth-kit/tests/command_approval.rs) 用同一模型 ID 发两条命令，Hook 改写一条，逆序回复后只执行被允许的实际参数。三个请求在通道积压时中断，旧许可不能放行下一轮 Python。恢复六条回执，外部改动保留，没有再次询问。单元测试覆盖无应答端、断开和取消与允许同时就绪。
 - **F5 客户端，已实测。** 仓库外本地 SSE 驱动真实 PTY，从 grep、读取版本、修改登录判断、补测试到授权 Bash 运行 unittest，SQLite 五条成功回执。并行命令重复输入前一短码未放行，长命令翻页、Python 允许与拒绝、取消、管道及单次模式均已核对。恢复不执行旧命令，重新提出同一命令再次询问。等待时杀掉 CLI，缺回执沿用 12B 阻止恢复。工作区 445 项通过，未使用付费模型。
+- **基础功能，已实测。** 两种受限模式用实际 grep 命中驱动读取。本地 SSE 与真实 PTY 核对 /st 加 Tab、/usage、/skills、/tools、/help，零请求且 SQLite 事件不变。两轮模型用量合计 42，首轮及重开均为 21。
