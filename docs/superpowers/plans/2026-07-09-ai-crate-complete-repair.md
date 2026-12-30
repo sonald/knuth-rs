@@ -1,3 +1,5 @@
+> **历史专项记录。修复现状以 work 的代码和测试为准。** 下文保留原计划，旧指令和复选框不构成当前授权。先读[开发约定](../../../AGENTS.md)和[当前进度](../../progress.md)。
+
 # AI Crate 完整修复实施计划
 
 > **给执行 agent：** 实施本计划时必须使用 `superpowers:subagent-driven-development`（推荐）或 `superpowers:executing-plans`。逐项按复选框推进，不要跳过红绿测试。
