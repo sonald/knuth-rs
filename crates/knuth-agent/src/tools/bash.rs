@@ -1,8 +1,9 @@
 use ai::Tool;
 use async_trait::async_trait;
-use knuth_core::ToolOutcome;
+
 use once_cell::sync::Lazy;
-use tokio::process::Command;
+mod output;
+mod run;
 use tokio_util::sync::CancellationToken;
 
 use crate::{ToolCapabilities, ToolDescription, ToolError};
@@ -32,34 +33,7 @@ impl AgentTool for BashTool {
     ) -> Result<ToolResult, ToolError> {
         let command = required_string(&input, "command")?;
 
-        let mut cmd = Command::new("bash");
-        cmd.env_remove("OSC7577_TOKEN");
-        let output = tokio::select! {
-            _ = cancel_token.cancelled() => return Ok(ToolResult {
-                outcome: ToolOutcome::Cancelled,
-                content: "Command execution cancelled".to_string(),
-            }),
-            output = cmd.kill_on_drop(true).arg("-c").arg(command).output() => {
-                output.map_err(|e| ToolError::Message(e.to_string()))?
-            }
-        };
-
-        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-
-        let outcome = if output.status.success() {
-            ToolOutcome::ExecSuccess
-        } else {
-            ToolOutcome::Error
-        };
-
-        Ok(ToolResult {
-            outcome,
-            content: format!(
-                "Command exited with {}.\nstdout:\n{}\nstderr:\n{}",
-                output.status, stdout, stderr
-            ),
-        })
+        run::run(command, cancel_token, |_| {}).await
     }
 }
 
@@ -79,6 +53,7 @@ static BASH_SCHEMA: Lazy<Tool> = Lazy::new(|| Tool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use knuth_core::ToolOutcome;
 
     fn input(command: &str) -> ToolInput {
         let mut input = ToolInput::new();

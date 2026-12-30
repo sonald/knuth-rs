@@ -1152,6 +1152,7 @@ dependencies = [
  "globset",
  "ignore",
  "knuth-core",
+ "nix",
  "once_cell",
  "regex",
  "rusqlite",

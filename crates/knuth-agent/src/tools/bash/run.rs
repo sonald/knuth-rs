@@ -1,0 +1,251 @@
+use super::output::Output;
+use crate::{ToolError, ToolResult};
+use knuth_core::ToolOutcome;
+use std::{io, process::Stdio, time::Duration};
+use tokio::{
+    io::AsyncReadExt,
+    process::{Child, Command},
+    time::{self, Instant},
+};
+use tokio_util::sync::CancellationToken;
+
+struct Process(Child);
+
+impl Process {
+    #[cfg(unix)]
+    fn signal(&self, signal: nix::sys::signal::Signal) {
+        use nix::{sys::signal::killpg, unistd::Pid};
+        if let Some(id) = self.0.id() {
+            let _ = killpg(Pid::from_raw(id as i32), signal);
+        }
+    }
+
+    async fn stop(&mut self) -> io::Result<()> {
+        if self.0.id().is_none() {
+            return Ok(());
+        }
+        #[cfg(unix)]
+        {
+            use nix::sys::signal::Signal;
+            self.signal(Signal::SIGTERM);
+            // Keep the leader unreaped until the last group signal. It pins the PGID
+            // even if the shell exits while a descendant ignores SIGTERM.
+            time::sleep(Duration::from_millis(200)).await;
+            self.signal(Signal::SIGKILL);
+        }
+        let _ = self.0.start_kill();
+        self.0.wait().await?;
+        Ok(())
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        // Future dropped during execution or during the grace period.
+        #[cfg(unix)]
+        self.signal(nix::sys::signal::Signal::SIGKILL);
+        // kill_on_drop also covers the direct child on non-Unix platforms.
+    }
+}
+
+fn cancelled() -> ToolResult {
+    ToolResult {
+        outcome: ToolOutcome::Cancelled,
+        content: "Command cancelled. Side effects may have occurred.".into(),
+    }
+}
+
+pub(super) async fn run(
+    command: &str,
+    cancel: CancellationToken,
+    mut preview: impl FnMut(String),
+) -> Result<ToolResult, ToolError> {
+    if cancel.is_cancelled() {
+        return Ok(cancelled());
+    }
+    let mut cmd = Command::new("bash");
+    cmd.env_remove("OSC7577_TOKEN")
+        .arg("-c")
+        .arg(command)
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let io_error = |err: io::Error| ToolError::Message(err.to_string());
+    let mut process = Process(cmd.spawn().map_err(io_error)?);
+    let mut stdout = process.0.stdout.take().unwrap();
+    let mut stderr = process.0.stderr.take().unwrap();
+    let (mut out, mut err) = (Output::default(), Output::default());
+    let (mut a, mut b) = ([0; 8192], [0; 8192]);
+    let (mut out_open, mut err_open) = (true, true);
+    let mut status = None;
+    let mut dirty = false;
+    let mut tick = time::interval(Duration::from_millis(100));
+    tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+    tick.tick().await;
+    let mut drain_until = Instant::now();
+    while status.is_none() || out_open || err_open {
+        if cancel.is_cancelled() {
+            process.stop().await.map_err(io_error)?;
+            return Ok(cancelled());
+        }
+        tokio::select! {
+            _ = cancel.cancelled() => continue,
+            result = process.0.wait(), if status.is_none() => {
+                status = Some(result.map_err(io_error)?);
+                // A background process can inherit the pipes past the shell's exit.
+                drain_until = Instant::now() + Duration::from_millis(500);
+            }
+            _ = time::sleep_until(drain_until), if status.is_some() => break,
+            count = stdout.read(&mut a), if out_open => {
+                let n = count.map_err(io_error)?;
+                out_open = n != 0;
+                out.push(&a[..n]);
+                dirty |= out_open;
+            }
+            count = stderr.read(&mut b), if err_open => {
+                let n = count.map_err(io_error)?;
+                err_open = n != 0;
+                err.push(&b[..n]);
+                dirty |= err_open;
+            }
+            _ = tick.tick() => {
+                if dirty {
+                    preview(format!("stdout: {}\nstderr: {}", out.preview(), err.preview()));
+                    dirty = false;
+                }
+            }
+        }
+    }
+    let status = status.unwrap();
+    let incomplete = if out_open || err_open {
+        " [output incomplete: pipe still open]"
+    } else {
+        ""
+    };
+    Ok(ToolResult {
+        outcome: if status.success() {
+            ToolOutcome::ExecSuccess
+        } else {
+            ToolOutcome::Error
+        },
+        content: format!(
+            "Command exited with {status}.{incomplete}\nstdout:\n{}\nstderr:\n{}",
+            out.summary(),
+            err.summary()
+        ),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use time::timeout;
+
+    #[tokio::test]
+    async fn drains_both_busy_pipes_and_bounds_failures() {
+        let command = r#"
+            (printf out-first; head -c 2000000 /dev/zero | tr '\0' a; printf out-last) &
+            (printf err-first; head -c 2000000 /dev/zero | tr '\0' b; printf err-last) >&2 &
+            wait
+            exit 17"#;
+        let result = timeout(
+            Duration::from_secs(10),
+            run(command, CancellationToken::new(), |_| {}),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result.outcome, ToolOutcome::Error);
+        assert!(result.content.len() < 4000);
+        assert_eq!(result.content.matches("truncated").count(), 2);
+        for needle in [
+            "out-first",
+            "out-last",
+            "err-first",
+            "err-last",
+            "exit status: 17",
+        ] {
+            assert!(result.content.contains(needle), "{needle}");
+        }
+    }
+
+    #[tokio::test]
+    async fn preview_before_exit_without_a_newline() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = dir.path().join("release");
+        let command = format!(
+            "printf '测试'; printf 'err' >&2; until test -f '{}'; do sleep .02; done; printf end",
+            gate.display()
+        );
+        let mut shown = false;
+        let result = timeout(
+            Duration::from_secs(4),
+            run(&command, CancellationToken::new(), |text| {
+                if text.contains("测试") && text.contains("err") {
+                    shown = true;
+                    std::fs::write(&gate, "").unwrap();
+                }
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(shown && result.outcome.is_success());
+        assert!(result.content.contains("测试end"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancel_reaps_leader_and_stops_term_ignoring_descendant() {
+        use nix::{errno::Errno, sys::signal::kill, unistd::Pid};
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("should-not-run");
+        let command = format!(
+            "(trap '' TERM; printf ready; sleep .8; touch '{}') & echo $$; wait",
+            marker.display()
+        );
+        let token = CancellationToken::new();
+        let mut leader = None;
+        let result = timeout(
+            Duration::from_secs(4),
+            run(&command, token.clone(), |text| {
+                if text.contains("ready") {
+                    let pid: String = text.chars().filter(char::is_ascii_digit).collect();
+                    if let Ok(id) = pid.parse::<i32>() {
+                        leader = Some(Pid::from_raw(id));
+                        token.cancel();
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result.outcome, ToolOutcome::Cancelled);
+        assert_eq!(kill(leader.unwrap(), None), Err(Errno::ESRCH));
+        time::sleep(Duration::from_millis(850)).await;
+        assert!(!marker.exists());
+    }
+
+    #[tokio::test]
+    async fn inherited_pipe_cannot_block_receipt_forever() {
+        let result = timeout(
+            Duration::from_secs(2),
+            run(
+                "sleep 3 & printf complete",
+                CancellationToken::new(),
+                |_| {},
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(result.outcome.is_success());
+        assert!(
+            result.content.contains("complete") && result.content.contains("output incomplete")
+        );
+    }
+}
