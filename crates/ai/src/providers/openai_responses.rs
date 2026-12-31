@@ -37,6 +37,7 @@ const OPENAI_BASE_URL: &str = "https://api.openai.com";
 pub(crate) struct Compat {
     pub send_session_id_header: bool,
     pub supports_long_cache_retention: bool,
+    pub supports_temperature: bool,
     /// Replay assistant thinking content as `{"type":"reasoning"}` input items.
     /// Needed by servers that do byte-exact KV prefix matching on the rendered
     /// history (e.g. ds4 / DeepSeek V4 local): omitting the reasoning changes
@@ -56,6 +57,12 @@ pub(crate) fn resolve_compat(model: &Model) -> Compat {
     Compat {
         send_session_id_header: read_bool("sendSessionIdHeader", true),
         supports_long_cache_retention: read_bool("supportsLongCacheRetention", true),
+        // The pinned catalog omits this flag for Sol. The Responses API
+        // rejects temperature both with and without an explicit effort.
+        supports_temperature: read_bool(
+            "supportsTemperature",
+            !(model.provider.0 == "openai" && model.id == "gpt-6.2-sol"),
+        ),
         replay_reasoning_content: read_bool("requiresReasoningContentOnAssistantMessages", false),
     }
 }
@@ -1002,7 +1009,9 @@ pub(crate) fn build_request_body(
     if let Some(max) = options.max_tokens {
         body["max_output_tokens"] = json!(max);
     }
-    if let Some(t) = options.temperature {
+    if compat.supports_temperature
+        && let Some(t) = options.temperature
+    {
         body["temperature"] = json!(t);
     }
     if let Some(tier) = options.provider_extras.get("service_tier") {
@@ -1307,6 +1316,27 @@ mod tests {
         let tool = &body["tools"][0];
         assert_eq!(tool["strict"], false);
         assert_eq!(tool["parameters"], parameters);
+    }
+
+    #[test]
+    fn sol_omits_unsupported_temperature_without_changing_other_responses_models() {
+        let opts = StreamOptions {
+            temperature: Some(0.25),
+            provider_extras: [("reasoning_effort".into(), json!("high"))].into(),
+            ..Default::default()
+        };
+        let body = |m: &Model| {
+            build_request_body(m, &Context::default(), &opts, &resolve_compat(m)).unwrap()
+        };
+        let mut sol = crate::get_model(&"openai".into(), "gpt-6.2-sol").unwrap();
+        let request = body(&sol);
+        assert!(request.get("temperature").is_none());
+        assert_eq!(request["reasoning"]["effort"], "high");
+        assert_eq!(body(&mk_model())["temperature"], 0.25);
+        sol.provider = Provider::from("custom");
+        assert_eq!(body(&sol)["temperature"], 0.25);
+        sol.compat = Some(json!({"supportsTemperature": false}));
+        assert!(body(&sol).get("temperature").is_none());
     }
 
     #[test]
