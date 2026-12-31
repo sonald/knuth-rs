@@ -12,6 +12,8 @@
 
 ## 输入与客户端
 
+旧版可能已把空输入或损坏的图片提交到会话，每轮重发都会被模型拒绝。默认[历史处理 Hook](../crates/knuth-kit/src/hooks/history.rs) 只在构建模型请求时用说明替代这类旧消息，连同失去附件的指令一起略过。有效图片旁的空白块单独略过。保留原始事件、回显、重试回执和当前输入。
+
 [Actor](../crates/knuth-agent/src/harness.rs) 入队前分配 MessageId，提交 `MessageAccepted` 后确认接收。未消费输入可按 ID 撤回。启动 Turn 时，Loop 的 [InputPolicy](../crates/knuth-agent/src/hooks/types.rs) 取 FIFO 前缀，默认合并距首条不超过五秒的已排队普通输入，不额外等五秒。保留原文、ID 和 accepted_at，`AgentTurnStarted` 记录 trigger_message_ids 和有效消息，重放不重新归并。调度失败单独记录，后续输入可继续。
 
 客户端自行管理等待队列时，可调用 `AgentSession::insert_input`。仅在空闲且没有旧 Pending 时一次性提交 `AgentTurnStarted`，内含单条消息 ID、有效内容及客户端的 `ClientSubmission`（来源、可选重试键、原始表示）。提交后立即确认，后续错误属于回合。重试去重由持有会话的客户端适配层按已提交记录索引。普通入队和旧事件不写这个字段，旧哈希保持不变。旧二进制不能校验带新字段的历史。

@@ -65,6 +65,9 @@ impl Settings {
             offload.max_bytes,
         )));
         let mut hooks = HookRegistry::new();
+        hooks.register(Hook::Context(Arc::new(
+            crate::hooks::PromptHistory::default(),
+        )));
         hooks.register(Hook::AfterToolUse(Arc::new(ToolCountHook::new(20))));
         hooks.register(Hook::AfterToolUse(Arc::new(RepeatedToolCallWarning::new(
             3,
@@ -629,6 +632,92 @@ mod tests {
     use tokio::sync::Mutex;
 
     static ENV_LOCK: Mutex<()> = Mutex::const_new(());
+
+    #[tokio::test]
+    async fn invalid_historical_inputs_only_change_the_outgoing_context() {
+        use ai::{
+            ImageContent, Message, UserContent, UserContentBlock as Block, UserMessage, UserRole,
+        };
+        use knuth_agent::{
+            AgentToolRegistry,
+            hooks::{ContextEditData, ContextView, HookContext},
+        };
+
+        let settings = Settings {
+            model: load_model("anthropic/claude-sonnet-5-6", None, None, None).unwrap(),
+            options: Default::default(),
+            policy_mode: PolicyMode::ReadOnly,
+            hooks: None,
+            extra: HashMap::new(),
+        };
+        let config = settings.agent_config(
+            PathBuf::new(),
+            PathBuf::new(),
+            DefaultPolicyEngine::new(AgentToolRegistry::new(), PolicyMode::ReadOnly),
+        );
+        let ctx = HookContext {
+            session_id: Default::default(),
+            invocation_id: None,
+            workspace: PathBuf::new(),
+            cancel: Default::default(),
+            session_dir: PathBuf::new(),
+        };
+        let user = |parts| {
+            Message::User(UserMessage {
+                role: UserRole::User,
+                content: UserContent::Blocks(parts),
+                timestamp: 0,
+            })
+        };
+        let image = |data: &str| {
+            Block::Image(ImageContent {
+                mime_type: "image/png".into(),
+                data: data.into(),
+            })
+        };
+        let valid = image(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
+        );
+        let snapshot = ai::Context {
+            messages: vec![
+                user(vec![Block::text("old instruction"), image("AAAA")]),
+                user(vec![Block::text(" \n")]),
+                user(vec![Block::text(""), valid.clone()]),
+                user(vec![valid]),
+                user(vec![Block::text("current")]),
+            ],
+            ..Default::default()
+        };
+        let original = json!(snapshot.messages);
+        for _ in 0..2 {
+            let patch = config
+                .hooks
+                .context(
+                    &ctx,
+                    &ContextView {
+                        snapshot: &snapshot,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                patch.edits.iter().map(|e| e.message_id).collect::<Vec<_>>(),
+                [0, 1, 2]
+            );
+            for e in &patch.edits[..2] {
+                let ContextEditData::UserMessageEdit(UserContent::Text(t)) = &e.edit else {
+                    panic!()
+                };
+                assert!(!t.trim().is_empty() && !t.contains("old instruction"));
+            }
+            let ContextEditData::UserMessageEdit(UserContent::Blocks(parts)) = &patch.edits[2].edit
+            else {
+                panic!()
+            };
+            assert!(matches!(parts.as_slice(), [Block::Image(_)]));
+            assert_eq!(json!(snapshot.messages), original);
+        }
+    }
 
     struct EnvGuard {
         saved: Vec<(&'static str, Option<String>)>,
