@@ -345,7 +345,14 @@ async fn run(
             Ok(ev) => {
                 // The first terminal resolves stream.result(). Never publish Done and
                 // then try to correct it, or resume parsing after an integrity error.
-                match handle_sse(&ev, &model, &mut partial, &mut state, &mut sender) {
+                match handle_sse(
+                    &ev,
+                    &model,
+                    context.tools.as_deref().unwrap_or_default(),
+                    &mut partial,
+                    &mut state,
+                    &mut sender,
+                ) {
                     Ok(true) => {}
                     Ok(false) => return,
                     Err(reason) => {
@@ -375,7 +382,10 @@ enum Block {
     ClosedOther,
     InvalidOther,
     Unsupported,
-    Collecting(String),
+    Collecting {
+        raw: Option<String>,
+        allow_empty: bool,
+    },
     ClosedTool,
 }
 
@@ -397,6 +407,7 @@ fn block_index(payload: &Value) -> Result<usize, &'static str> {
 fn handle_sse(
     ev: &crate::utils::sse::SseEvent,
     model: &Model,
+    tools: &[Tool],
     partial: &mut AssistantMessage,
     state: &mut ResponseState,
     sender: &mut AssistantMessageEventSender,
@@ -452,7 +463,21 @@ fn handle_sse(
                         {
                             return Err("invalid tool start");
                         }
-                        Block::Collecting(String::new())
+                        // Sonnet streams a no-argument call as input: {}, one
+                        // empty input_json_delta, then content_block_stop.
+                        // Never infer that shape from a start block alone.
+                        let allow_empty = block.get("input").is_some()
+                            && tools.iter().any(|tool| {
+                                block["name"] == tool.name
+                                    && tool.parameters["type"] == "object"
+                                    && tool.parameters["required"]
+                                        .as_array()
+                                        .is_some_and(Vec::is_empty)
+                            });
+                        Block::Collecting {
+                            raw: None,
+                            allow_empty,
+                        }
                     }
                     "text" => Block::OpenText,
                     "thinking" => Block::OpenThinking,
@@ -466,11 +491,11 @@ fn handle_sse(
             let idx = block_index(&payload)?;
             let delta = &payload["delta"];
             match (state.blocks.get_mut(&idx), delta["type"].as_str()) {
-                (Some(Block::Collecting(raw)), Some("input_json_delta")) => {
+                (Some(Block::Collecting { raw, .. }), Some("input_json_delta")) => {
                     let fragment = delta["partial_json"]
                         .as_str()
                         .ok_or("invalid tool argument fragment")?;
-                    raw.push_str(fragment);
+                    raw.get_or_insert_with(String::new).push_str(fragment);
                     sender.push(AssistantMessageEvent::ToolCallDelta {
                         content_index: idx,
                         delta: fragment.to_owned(),
@@ -478,7 +503,7 @@ fn handle_sse(
                     });
                 }
                 (_, Some("input_json_delta")) => return Err("unexpected tool argument fragment"),
-                (Some(Block::Collecting(_) | Block::ClosedTool), _) => {
+                (Some(Block::Collecting { .. } | Block::ClosedTool), _) => {
                     return Err("invalid content block delta");
                 }
                 (Some(block), Some(kind)) => {
@@ -505,13 +530,17 @@ fn handle_sse(
             let idx = block_index(&payload)?;
             let block = state.blocks.get_mut(&idx).ok_or("unknown content block")?;
             match block {
-                Block::Collecting(raw) => {
+                Block::Collecting { raw, allow_empty } => {
                     let Some(ContentBlock::ToolCall(call)) = partial.content.get_mut(idx) else {
                         return Err("tool block mismatch");
                     };
-                    // Never repair truncated arguments or leave the placeholder on failure.
-                    call.arguments = serde_json::from_str::<Map<String, Value>>(raw)
-                        .map_err(|_| "tool arguments must be a complete JSON object")?;
+                    let raw = raw.as_deref().ok_or("missing tool arguments")?;
+                    call.arguments = if *allow_empty && raw.is_empty() {
+                        Map::new()
+                    } else {
+                        serde_json::from_str(raw)
+                            .map_err(|_| "tool arguments must be a complete JSON object")?
+                    };
                     *block = Block::ClosedTool;
                 }
                 Block::ClosedTool => return Err("tool block already closed"),
@@ -532,7 +561,7 @@ fn handle_sse(
                 if state
                     .blocks
                     .values()
-                    .any(|b| matches!(b, Block::Collecting(_)))
+                    .any(|b| matches!(b, Block::Collecting { .. }))
                 {
                     return Err("stop reason before tool block closed");
                 }
@@ -585,7 +614,7 @@ fn handle_sse(
                     Block::InvalidOther if has_tool => {
                         return Err("invalid non-tool block in tool batch");
                     }
-                    Block::Collecting(_) => return Err("unfinished tool block"),
+                    Block::Collecting { .. } => return Err("unfinished tool block"),
                     Block::ClosedTool if state.stop_reason.as_deref() != Some("tool_use") => {
                         return Err("tool batch requires a tool_use stop reason");
                     }

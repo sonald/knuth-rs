@@ -48,6 +48,8 @@ SDK 可能先结束等待中的审批请求，再报告连接结束。适配层�
 
 在 Anthropic SSE 和 Responses 路径上，派发前先校验批次完整性。缺失参数不能补成空对象，残缺或无效批次不得派发。根据已提交的 `ModelStepEnded` 的结束原因和内容确定工具义务，`ToolCallProposed` 绑定 InvocationId。Hook 可拦截或修改参数，Policy 对实际调用作决定。请求在策略检查之前，观察到返回也可能是拒绝。
 
+Sonnet 5.6 使用默认参数调用 `list_dir` 时，起始块带 `input: {}`，随后发出空字符串的参数片段并关闭块。只有请求中声明为对象且明确没有必填字段的工具才接受这种表示。没有片段、片段只有空白或 JSON 不完整时仍拒绝整批。
+
 [默认工具策略](../crates/knuth-kit/src/policy.rs) 在调用工具实现前检查其声明的能力。`accept-edits` 允许读写、编辑和只读 Skill，凡含命令执行或网络访问能力（即使混有文件能力）都返回 `PolicyDenied`。因此 Bash 和 Python 也不能自动跑测试。拒绝走正常工具回执，Loop 可继续。`read-only` 还拒绝写入，默认 `auto` 和 `bypass-permissions` 仍放行。此检查信任能力声明，不限制文件路径，也不提供沙箱。
 
 编辑器可选择 `tool_approvals` 应答端，复用单次授权通道。此时 `auto` 和 `ask` 对写操作和命令要求逐次授权。拒绝、断开、无调用身份和取消均不放行。显式 `read-only`、`accept-edits`、`bypass-permissions` 沿用原策略。终端的 `command_approvals` 只处理命令。

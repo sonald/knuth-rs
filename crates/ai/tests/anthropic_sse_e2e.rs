@@ -398,6 +398,68 @@ async fn abort_cancels_pending_sse_drain() {
 }
 
 #[tokio::test]
+async fn sonnet_empty_input_delta_is_distinct_from_a_missing_or_partial_object() {
+    use serde_json::json;
+
+    let mut ctx = user_ctx("list files");
+    ctx.tools = Some(vec![ai::Tool {
+        name: "list_dir".into(),
+        description: "List the current directory by default".into(),
+        parameters: json!({
+            "type":"object", "properties":{"path":{"type":"string"}}, "required":[]
+        }),
+    }]);
+    let options = StreamOptions {
+        api_key: Some("local".into()),
+        ..Default::default()
+    };
+    let start = r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","name":"list_dir","id":"a","input":{}}}"#;
+    let delta = |s: &str| {
+        let d = json!({"type":"input_json_delta","partial_json":s});
+        format!("data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{d}}}\n\n")
+    };
+    let empty = delta("");
+    let end = "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n\
+        data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}\n\n\
+        data: {\"type\":\"message_stop\"}\n\n";
+    let wire = format!("{start}\n\n{empty}{end}");
+    let mut required = ctx.clone();
+    required.tools.as_mut().unwrap()[0].parameters["required"] = json!(["path"]);
+    for (context, body, valid) in [
+        (&ctx, wire.clone(), true),
+        (&required, wire.clone(), false),
+        (&ctx, wire.replace("list_dir", "unknown"), false),
+        (&ctx, wire.replace(",\"input\":{}", ""), false),
+        (&ctx, wire.replace(&empty, ""), false),
+        (&ctx, wire.replace(&empty, &delta(" ")), false),
+        (
+            &ctx,
+            format!("{start}\n\n{empty}{}{end}", delta("{")),
+            false,
+        ),
+        (
+            &ctx,
+            wire.replace("stop_reason\":\"tool_use", "stop_reason\":\"max_tokens"),
+            false,
+        ),
+    ] {
+        let model = anthropic_model(serve_once(&body).await);
+        let message = stream(&model, context, Some(&options))
+            .result()
+            .await
+            .unwrap();
+        if valid {
+            assert_eq!(message.stop_reason, StopReason::ToolUse);
+            assert!(
+                matches!(&message.content[..], [ContentBlock::ToolCall(t)] if t.arguments.is_empty())
+            );
+        } else {
+            assert_eq!(message.stop_reason, StopReason::Error, "{body}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn tool_batches_require_complete_objects_and_an_unambiguous_terminal() {
     use serde_json::json;
 
