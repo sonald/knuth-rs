@@ -9,7 +9,7 @@
 //! - SSE → AssistantMessageEvent mapping for the happy path
 //! - `prompt_cache_key` and model-specific prompt cache controls
 //! - `reasoning.effort` + `reasoning.summary` + `include: ["reasoning.encrypted_content"]`
-//! - service_tier request knob; usage cost remains based on the static `Model.cost` catalog
+//! - service_tier request knob; cost estimates assume standard service
 //!
 //! TODO:
 //! - Cross-provider transform_messages
@@ -955,8 +955,7 @@ fn update_usage(usage: &mut Usage, val: &Value) {
         .pointer("/input_tokens_details/cached_tokens")
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
-    // Non-standard but reported by local inference servers (ds4): tokens newly
-    // written into the prompt cache this request.
+    // Sol and some local inference servers report new writes separately from hits.
     let cache_write = val
         .pointer("/input_tokens_details/cache_write_tokens")
         .and_then(|v| v.as_u64())

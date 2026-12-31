@@ -56,6 +56,20 @@ async fn billed_usage(provider: &str, id: &str, sse: &'static [u8]) -> ai::Usage
 
 #[cfg(feature = "openai-responses")]
 #[tokio::test]
+async fn sol_prices_long_input_including_cached_tokens() {
+    // Usage from a Django review. Only three tokens were fresh.
+    let u = billed_usage("openai", "gpt-6.2-sol", br#"data: {"type":"response.completed","response":{"status":"completed","output":[],"usage":{"input_tokens":295489,"output_tokens":265,"input_tokens_details":{"cached_tokens":223806,"cache_write_tokens":71680,"cache_write_tokens_details":{"ttl_30m_tokens":71680,"ttl_12h_tokens":0}}}}}
+
+"#).await;
+    assert_eq!(
+        (u.input, u.cache_read, u.cache_write, u.total_tokens),
+        (3, 223_806, 71_680, 295_754)
+    );
+    assert!((u.cost.total - 0.407_148_2).abs() < 1e-12);
+}
+
+#[cfg(feature = "openai-responses")]
+#[tokio::test]
 async fn sol_prices_reported_long_writes_once() {
     let u = billed_usage("openai", "gpt-6.2-sol", br#"data: {"type":"response.completed","response":{"status":"completed","output":[],"usage":{"input_tokens":105,"output_tokens":2,"input_tokens_details":{"cached_tokens":80,"cache_write_tokens":20,"cache_write_tokens_details":{"ttl_30m_tokens":8,"ttl_12h_tokens":12}}}}}
 
