@@ -28,16 +28,19 @@ behavior and the explicit remaining limitations.
 | Cloudflare | catalog + base-url placeholder support; the `cloudflare` feature alone does not wire a provider. Enable the model's corresponding `anthropic`, `openai-responses`, or `openai-completions` feature to make requests. |
 | Faux | scriptable — queue `AssistantMessage`s, replayed as event sequences |
 | Models registry | generated catalog loaded from `models.generated.json` |
-| Cost accounting | static catalog-price accounting for streamed usage across built-in providers; `Usage.cost` is populated from `Model.cost` |
+| Cost accounting | `Usage.cost` uses `Model.cost` and reported cache write lifetimes for the models listed below |
 | Cross-provider `transform_messages` | implemented helper (image downgrade, thinking, id normalization, synthetic results); provider-local conversion remains the default and global handoff is caller-owned |
 | Context-overflow detection (`overflow.rs`) | implemented — all provider error patterns |
 | Anthropic OAuth (PKCE) | implemented — authorize URL, local listener, exchange, refresh |
 | OpenAI Codex / Copilot OAuth | not implemented |
 | Images | unsupported — `images(...)` returns an explicit error |
 
-Cost accounting always uses the static per-million-token catalog prices in `Model.cost`. A provider's
-`service_tier` option is sent as request metadata, but pie-ai does not apply service-tier-specific
-dynamic pricing or mutate the model catalog price.
+Cost estimates use the per-million-token prices in `Model.cost`. With the standard
+$2.50 cache write price, [GPT-6.2 Sol](https://developers.openai.com/api/docs/models/gpt-6.2-sol)
+12-hour writes cost $5 per million and [Claude Sonnet 5.6](https://platform.claude.com/docs/en/about-claude/pricing)
+1-hour writes cost $4 per million. Only the subset reported by the service at
+that lifetime gets this rate. Missing breakdowns and other configured prices
+retain the catalog calculation. Service tiers remain outside this estimate.
 
 `bedrock_anthropic::Converter` is a standalone utility for legacy Bedrock-Anthropic event
 envelopes. It is not a provider registered by `register_builtins`; the built-in Amazon Bedrock

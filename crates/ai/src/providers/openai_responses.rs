@@ -24,7 +24,7 @@ use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 
 use crate::api_registry::ApiProvider;
-use crate::models::calculate_usage_cost;
+use crate::models::{calculate_usage_cost, calculate_usage_cost_with_long_writes};
 use crate::providers::simple_options::{clamp_reasoning_effort, resolve_reasoning_effort};
 use crate::types::*;
 use crate::utils::abort::{self as abort_utils, AbortErrorOrReqwest, AbortableNext};
@@ -411,12 +411,9 @@ fn apply_event(
             state
                 .tools
                 .validate(&payload["response"], partial, "completed")?;
-            if let Some(u) = payload.pointer("/response/usage") {
-                update_usage(&mut partial.usage, u);
-            }
+            finish_usage(model, &mut partial.usage, &payload);
             let stop = openai_stop_reason(&payload);
             partial.stop_reason = stop;
-            calculate_usage_cost(model, &mut partial.usage);
             let reason = match stop {
                 StopReason::ToolUse => DoneReason::ToolUse,
                 StopReason::Length => DoneReason::Length,
@@ -432,11 +429,8 @@ fn apply_event(
             state
                 .tools
                 .validate(&payload["response"], partial, "incomplete")?;
-            if let Some(u) = payload.pointer("/response/usage") {
-                update_usage(&mut partial.usage, u);
-            }
             partial.stop_reason = StopReason::Length;
-            calculate_usage_cost(model, &mut partial.usage);
+            finish_usage(model, &mut partial.usage, &payload);
             sender.push(AssistantMessageEvent::Done {
                 reason: DoneReason::Length,
                 message: partial.clone(),
@@ -444,11 +438,8 @@ fn apply_event(
             return Ok(false);
         }
         "response.cancelled" => {
-            if let Some(u) = payload.pointer("/response/usage") {
-                update_usage(&mut partial.usage, u);
-            }
             partial.stop_reason = StopReason::Aborted;
-            calculate_usage_cost(model, &mut partial.usage);
+            finish_usage(model, &mut partial.usage, &payload);
             sender.push(AssistantMessageEvent::Error {
                 reason: ErrorReason::Aborted,
                 error: partial.clone(),
@@ -464,7 +455,7 @@ fn apply_event(
                 .to_string();
             partial.stop_reason = StopReason::Error;
             partial.error_message = Some(msg);
-            calculate_usage_cost(model, &mut partial.usage);
+            finish_usage(model, &mut partial.usage, &payload);
             sender.push(AssistantMessageEvent::Error {
                 reason: ErrorReason::Error,
                 error: partial.clone(),
@@ -945,6 +936,18 @@ fn openai_stop_reason(payload: &Value) -> StopReason {
         "incomplete" => StopReason::Length,
         _ => StopReason::Stop,
     }
+}
+
+fn finish_usage(model: &Model, usage: &mut Usage, payload: &Value) {
+    let Some(u) = payload.pointer("/response/usage") else {
+        return calculate_usage_cost(model, usage);
+    };
+    update_usage(usage, u);
+    let long = u
+        .pointer("/input_tokens_details/cache_write_tokens_details/ttl_12h_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or_default();
+    calculate_usage_cost_with_long_writes(model, usage, long);
 }
 
 fn update_usage(usage: &mut Usage, val: &Value) {

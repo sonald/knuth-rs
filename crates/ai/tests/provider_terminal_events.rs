@@ -37,6 +37,58 @@ fn context() -> Context {
     }
 }
 
+#[cfg(any(feature = "anthropic", feature = "openai-responses"))]
+async fn billed_usage(provider: &str, id: &str, sse: &'static [u8]) -> ai::Usage {
+    let mut model = ai::get_model(&provider.into(), id).unwrap();
+    model.base_url = support::serve_once(sse, "text/event-stream").await;
+    let options = StreamOptions {
+        api_key: Some("test-key".into()),
+        ..Default::default()
+    };
+    let mut stream = stream(&model, &context(), Some(&options));
+    while let Some(event) = stream.next().await {
+        if let AssistantMessageEvent::Done { message, .. } = event {
+            return message.usage;
+        }
+    }
+    panic!("missing billed response");
+}
+
+#[cfg(feature = "openai-responses")]
+#[tokio::test]
+async fn sol_prices_reported_long_writes_once() {
+    let u = billed_usage("openai", "gpt-6.2-sol", br#"data: {"type":"response.completed","response":{"status":"completed","output":[],"usage":{"input_tokens":105,"output_tokens":2,"input_tokens_details":{"cached_tokens":80,"cache_write_tokens":20,"cache_write_tokens_details":{"ttl_30m_tokens":8,"ttl_12h_tokens":12}}}}}
+
+"#).await;
+    assert_eq!(
+        (u.input, u.cache_read, u.cache_write, u.total_tokens),
+        (5, 80, 20, 107)
+    );
+    assert!((u.cost.cache_write - 80.0 / 1e6).abs() < 1e-12);
+    assert!((u.cost.total - 118.0 / 1e6).abs() < 1e-12);
+}
+
+#[cfg(feature = "anthropic")]
+#[tokio::test]
+async fn sonnet_prices_reported_long_writes_once() {
+    let u = billed_usage("anthropic", "claude-sonnet-5-6", br#"event: message_start
+data: {"type":"message_start","message":{"usage":{"input_tokens":5,"cache_read_input_tokens":80,"cache_creation_input_tokens":20,"cache_creation":{"ephemeral_5m_input_tokens":8,"ephemeral_1h_input_tokens":12}}}}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+"#).await;
+    assert_eq!(
+        (u.input, u.cache_read, u.cache_write, u.total_tokens),
+        (5, 80, 20, 107)
+    );
+    assert!((u.cost.cache_write - 68.0 / 1e6).abs() < 1e-12);
+    assert!((u.cost.total - 106.0 / 1e6).abs() < 1e-12);
+}
+
 #[cfg(any(feature = "openai-responses", feature = "openai-codex-responses"))]
 const RESPONSES_REFUSAL_SSE: &[u8] = br#"data: {"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"msg_refusal","phase":"final_answer","content":[]}}
 

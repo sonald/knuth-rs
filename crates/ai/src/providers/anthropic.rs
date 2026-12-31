@@ -25,7 +25,7 @@ use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
 use crate::api_registry::ApiProvider;
-use crate::models::calculate_usage_cost;
+use crate::models::calculate_usage_cost_with_long_writes;
 use crate::types::*;
 use crate::utils::abort::{self, AbortErrorOrReqwest, AbortableNext};
 use crate::utils::event_stream::{AssistantMessageEventSender, AssistantMessageEventStream};
@@ -370,7 +370,7 @@ async fn run(
 
     partial.stop_reason = StopReason::Error;
     partial.error_message = Some("anthropic stream ended before terminal event".into());
-    calculate_usage_cost(&model, &mut partial.usage);
+    calculate_usage_cost_with_long_writes(&model, &mut partial.usage, state.long_writes);
     sender.push(AssistantMessageEvent::Error {
         reason: ErrorReason::Error,
         error: partial,
@@ -398,6 +398,20 @@ struct ResponseState {
     saw_message_event: bool,
     blocks: BTreeMap<usize, Block>,
     stop_reason: Option<String>,
+    long_writes: u64,
+}
+
+impl ResponseState {
+    fn observe_usage(&mut self, usage: &mut Usage, snapshot: &Value) {
+        update_usage(usage, snapshot);
+        // A later message_delta may report only output_tokens.
+        if let Some(long) = snapshot
+            .pointer("/cache_creation/ephemeral_1h_input_tokens")
+            .and_then(Value::as_u64)
+        {
+            self.long_writes = long;
+        }
+    }
 }
 
 fn block_index(payload: &Value) -> Result<usize, &'static str> {
@@ -437,7 +451,7 @@ fn handle_sse(
         "message_start" => {
             state.saw_message_event = true;
             if let Some(u) = payload.pointer("/message/usage") {
-                update_usage(&mut partial.usage, u);
+                state.observe_usage(&mut partial.usage, u);
             }
             if let Some(id) = payload.pointer("/message/id").and_then(|v| v.as_str()) {
                 partial.response_id = Some(id.to_string());
@@ -584,11 +598,11 @@ fn handle_sse(
                 partial.stop_reason = map_stop_reason(reason);
             }
             if let Some(u) = payload.get("usage") {
-                update_usage(&mut partial.usage, u);
+                state.observe_usage(&mut partial.usage, u);
             }
         }
         "message_stop" => {
-            calculate_usage_cost(model, &mut partial.usage);
+            calculate_usage_cost_with_long_writes(model, &mut partial.usage, state.long_writes);
             if partial.stop_reason == StopReason::Error {
                 if partial.error_message.is_none() {
                     partial.error_message = Some("anthropic refusal".into());
@@ -644,7 +658,7 @@ fn handle_sse(
                 .to_string();
             partial.stop_reason = StopReason::Error;
             partial.error_message = Some(msg);
-            calculate_usage_cost(model, &mut partial.usage);
+            calculate_usage_cost_with_long_writes(model, &mut partial.usage, state.long_writes);
             sender.push(AssistantMessageEvent::Error {
                 reason: ErrorReason::Error,
                 error: partial.clone(),

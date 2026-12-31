@@ -54,6 +54,16 @@ pub fn list_apis() -> Vec<Api> {
 }
 
 pub(crate) fn calculate_usage_cost(model: &Model, usage: &mut Usage) {
+    calculate_usage_cost_with_long_writes(model, usage, 0);
+}
+
+/// The wire breakdown is a subset of cache_write, not additional input.
+/// Preserve explicit custom prices and never infer a write from a requested TTL.
+pub(crate) fn calculate_usage_cost_with_long_writes(
+    model: &Model,
+    usage: &mut Usage,
+    long_writes: u64,
+) {
     usage.total_tokens = usage
         .input
         .saturating_add(usage.output)
@@ -62,7 +72,19 @@ pub(crate) fn calculate_usage_cost(model: &Model, usage: &mut Usage) {
     usage.cost.input = usage.input as f64 * model.cost.input / 1_000_000.0;
     usage.cost.output = usage.output as f64 * model.cost.output / 1_000_000.0;
     usage.cost.cache_read = usage.cache_read as f64 * model.cost.cache_read / 1_000_000.0;
-    usage.cost.cache_write = usage.cache_write as f64 * model.cost.cache_write / 1_000_000.0;
+    let long_price = match (
+        model.provider.0.as_str(),
+        model.id.as_str(),
+        model.cost.cache_write,
+    ) {
+        ("openai", "gpt-6.2-sol", 2.5) => 5.0,
+        ("anthropic", "claude-sonnet-5-6", 2.5) => 4.0,
+        _ => model.cost.cache_write,
+    };
+    let long = long_writes.min(usage.cache_write);
+    usage.cost.cache_write = ((usage.cache_write - long) as f64 * model.cost.cache_write
+        + long as f64 * long_price)
+        / 1_000_000.0;
     usage.cost.total =
         usage.cost.input + usage.cost.output + usage.cost.cache_read + usage.cost.cache_write;
 }
@@ -71,6 +93,24 @@ pub(crate) fn calculate_usage_cost(model: &Model, usage: &mut Usage) {
 mod tests {
     use super::*;
     use crate::types::{KnownApi, ModelCost, Usage};
+
+    #[test]
+    fn long_writes_are_bounded_and_respect_custom_prices() {
+        let mut sol = get_model(&"openai".into(), "gpt-6.2-sol").unwrap();
+        let mut usage = Usage {
+            cache_write: 100,
+            ..Default::default()
+        };
+        calculate_usage_cost_with_long_writes(&sol, &mut usage, 200);
+        assert_eq!(usage.cost.total, 500.0 / 1e6);
+        sol.cost.cache_write = 1.0;
+        calculate_usage_cost_with_long_writes(&sol, &mut usage, 100);
+        assert_eq!(usage.cost.total, 100.0 / 1e6);
+        sol.provider = "custom".into();
+        sol.cost.cache_write = 2.5;
+        calculate_usage_cost_with_long_writes(&sol, &mut usage, 100);
+        assert_eq!(usage.cost.total, 250.0 / 1e6);
+    }
 
     #[test]
     fn calculate_usage_cost_uses_per_million_prices() {
