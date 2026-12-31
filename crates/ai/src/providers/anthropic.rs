@@ -959,6 +959,23 @@ fn serialize_tools(tools: &[Tool], cc: Option<&Value>, compat: &Compat) -> Vec<V
         .collect()
 }
 
+// Responses stores call_id|item_id. Messages accepts only [a-zA-Z0-9_-]+.
+// Map both sides from the full ID, independent of result arrival order, and
+// leave native IDs and the original conversation untouched.
+fn messages_tool_id(id: &str) -> std::borrow::Cow<'_, str> {
+    use sha2::{Digest, Sha256};
+
+    if !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        id.into()
+    } else {
+        hex::encode(Sha256::digest(id)).into()
+    }
+}
+
 fn convert_messages(msgs: &[Message], cc: Option<&Value>, compat: &Compat) -> Vec<Value> {
     let last_user_idx = msgs
         .iter()
@@ -974,12 +991,17 @@ fn convert_messages(msgs: &[Message], cc: Option<&Value>, compat: &Compat) -> Ve
                 out.push(json!({ "role": "user", "content": content }));
             }
             Message::Assistant(a) => {
+                // A foreign reasoning item is not a signed Claude block.
+                let native = a.api.0 == KnownApi::AnthropicMessages.as_str();
                 let arr: Vec<Value> = a
                     .content
                     .iter()
+                    .filter(|b| native || !matches!(b, ContentBlock::Thinking(_)))
                     .filter_map(|b| content_block_to_value(b, compat))
                     .collect();
-                out.push(json!({ "role": "assistant", "content": arr }));
+                if !arr.is_empty() {
+                    out.push(json!({ "role": "assistant", "content": arr }));
+                }
             }
             Message::ToolResult(_) => {
                 let start = i;
@@ -988,7 +1010,7 @@ fn convert_messages(msgs: &[Message], cc: Option<&Value>, compat: &Compat) -> Ve
                     let inner: Vec<Value> = tr.content.iter().map(user_block_to_value).collect();
                     let mut result_block = json!({
                         "type": "tool_result",
-                        "tool_use_id": tr.tool_call_id,
+                        "tool_use_id": messages_tool_id(&tr.tool_call_id),
                         "is_error": tr.is_error,
                         "content": inner,
                     });
@@ -1075,7 +1097,7 @@ fn content_block_to_value(b: &ContentBlock, compat: &Compat) -> Option<Value> {
         })),
         ContentBlock::ToolCall(tc) => Some(json!({
             "type": "tool_use",
-            "id": tc.id,
+            "id": messages_tool_id(&tc.id),
             "name": tc.name,
             "input": tc.arguments,
         })),
@@ -1249,6 +1271,66 @@ mod tests {
 
         assert_eq!(messages[0]["content"][0]["type"], "thinking");
         assert_eq!(messages[0]["content"][0]["signature"], "");
+    }
+
+    #[test]
+    fn responses_history_uses_matching_messages_ids_without_foreign_signatures() {
+        let model = mk_model();
+        let mut reply = empty_partial(&model);
+        reply.api = Api::known(KnownApi::OpenAIResponses);
+        reply.provider = "openai".into();
+        reply.model = "gpt-6.2-sol".into();
+        reply.content.push(ContentBlock::Thinking(ThinkingContent {
+            thinking_signature: Some(r#"{"type":"reasoning","encrypted_content":"opaque"}"#.into()),
+            ..Default::default()
+        }));
+        let thinking_only = reply.clone();
+        reply.content.push(ContentBlock::text("Reading files"));
+        let call = |id: &str| {
+            ContentBlock::ToolCall(ToolCall {
+                id: id.into(),
+                name: "read_file".into(),
+                arguments: Map::new(),
+                thought_signature: None,
+            })
+        };
+        let result = |id: &str| {
+            Message::ToolResult(ToolResultMessage {
+                role: ToolResultRole::ToolResult,
+                tool_call_id: id.into(),
+                tool_name: "read_file".into(),
+                content: vec![UserContentBlock::text("file contents")],
+                details: None,
+                is_error: false,
+                timestamp: 0,
+            })
+        };
+        let (a, b) = ("call_a|fc_1", "call_b|fc_2");
+        reply.content.extend([call(a), call(b)]);
+        let history = [
+            Message::Assistant(thinking_only),
+            Message::Assistant(reply),
+            result(b),
+            result(a),
+        ];
+        let messages = convert_messages(&history, None, &resolve_compat(&model));
+        assert_eq!(messages.len(), 2, "{messages:?}");
+        let calls = &messages[0]["content"];
+        assert_eq!(calls[0]["text"], "Reading files");
+        assert_eq!(calls.as_array().unwrap().len(), 3);
+        let results = &messages[1]["content"];
+        assert_ne!(calls[1]["id"], calls[2]["id"]);
+        for i in 1..=2 {
+            let id = calls[i]["id"].as_str().unwrap();
+            assert!(!id.is_empty());
+            assert!(
+                id.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            );
+            assert_eq!(id, results[2 - i]["tool_use_id"]);
+        }
+        assert!(!json!(messages).to_string().contains("opaque"));
+        assert!(json!(history).to_string().contains(a));
     }
 
     #[test]
