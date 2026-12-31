@@ -392,7 +392,7 @@ pub(crate) struct ConversationState {
     messages: Vec<Message>,
     system_prompt: Option<String>,
     active_prompt: Option<(TurnId, usize)>,
-    stopped_prompts: Vec<(usize, &'static str)>,
+    model_notes: Vec<(usize, &'static str)>,
 }
 
 impl ConversationState {
@@ -401,9 +401,11 @@ impl ConversationState {
 
     pub(crate) fn model_messages(&self) -> Vec<Message> {
         let mut messages = self.messages.clone();
-        for &(index, note) in &self.stopped_prompts {
-            if let Message::User(user) = &mut messages[index] {
-                user.content = ai::UserContent::Text(note.into());
+        for &(index, note) in &self.model_notes {
+            match &mut messages[index] {
+                Message::User(user) => user.content = ai::UserContent::Text(note.into()),
+                Message::Assistant(reply) => reply.content = vec![ai::ContentBlock::text(note)],
+                Message::ToolResult(_) => unreachable!("tool evidence is never replaced"),
             }
         }
         messages
@@ -411,8 +413,16 @@ impl ConversationState {
 
     fn stop_prompt(&mut self, note: &'static str) {
         if let Some((_, index)) = self.active_prompt.take() {
-            self.stopped_prompts.push((index, note));
+            self.model_notes.push((index, note));
         }
+    }
+
+    fn has_reply_or_call(message: &ai::AssistantMessage) -> bool {
+        message.content.iter().any(|part| match part {
+            ai::ContentBlock::Thinking(_) => false,
+            ai::ContentBlock::Text(t) => !t.text.trim().is_empty(),
+            ai::ContentBlock::Image(_) | ai::ContentBlock::ToolCall(_) => true,
+        })
     }
 
     fn add_message(&mut self, message: Message) {
@@ -433,6 +443,19 @@ impl ConversationState {
                 match reason {
                     ModelStepEndReason::Cancelled => return self.stop_prompt(Self::CANCELLED),
                     ModelStepEndReason::Error(_) => return self.stop_prompt(Self::FAILED),
+                    ModelStepEndReason::Length
+                        if !assistant_message
+                            .as_ref()
+                            .is_some_and(Self::has_reply_or_call) =>
+                    {
+                        // With no visible reply, even a partial reasoning item can
+                        // carry the abandoned plan forward. Keep both slots stable.
+                        self.stop_prompt("[Previous request truncated. Do not retry it.]");
+                        if assistant_message.is_some() {
+                            self.model_notes
+                                .push((self.messages.len(), "[No answer was produced.]"));
+                        }
+                    }
                     ModelStepEndReason::Success | ModelStepEndReason::Length => {
                         self.active_prompt = None;
                     }
@@ -606,8 +629,8 @@ mod tests {
             replay.conversation.active_prompt
         );
         assert_eq!(
-            live.conversation.stopped_prompts,
-            replay.conversation.stopped_prompts
+            live.conversation.model_notes,
+            replay.conversation.model_notes
         );
         assert_eq!(live.usage, replay.usage);
         assert_eq!(live.pending.seen, replay.pending.seen);
@@ -669,6 +692,57 @@ mod tests {
             serde_json::to_value(log.messages()).unwrap()[1]["content"],
             "withdrawn task"
         );
+    }
+
+    #[tokio::test]
+    async fn truncation_before_visible_output_does_not_reissue_unanswered_instructions() {
+        use ai::providers::faux::{faux_assistant_message, faux_text, faux_thinking};
+
+        let mut log = mk_log();
+        for (input, blocks) in [
+            (
+                "create old.txt",
+                vec![faux_thinking("abandoned plan"), faux_text(" \n")],
+            ),
+            ("write a poem", vec![faux_text("the first line")]),
+        ] {
+            let turn_id = TurnId::new();
+            let step_id = StepId::new();
+            log.commit(AgentEvent::AgentTurnStarted {
+                turn_id,
+                trigger_message_ids: vec![MessageId::new()],
+                content: ai::UserContent::Text(input.into()),
+                submission: None,
+            })
+            .await
+            .unwrap();
+            log.commit(AgentEvent::ModelStepStarted { step_id })
+                .await
+                .unwrap();
+            let mut reply = faux_assistant_message(blocks);
+            reply.stop_reason = ai::StopReason::Length;
+            log.commit(AgentEvent::ModelStepEnded {
+                step_id,
+                reason: ModelStepEndReason::Length,
+                assistant_message: Some(reply),
+            })
+            .await
+            .unwrap();
+            log.commit(AgentEvent::AgentTurnEnded { turn_id })
+                .await
+                .unwrap();
+        }
+        let sent = serde_json::to_string(&log.conversation().model_messages()).unwrap();
+        assert!(!sent.contains("old.txt") && !sent.contains("abandoned plan"));
+        assert!(sent.contains("write a poem") && sent.contains("the first line"));
+        log.recover().await.unwrap();
+        assert_eq!(
+            serde_json::to_string(&log.conversation().model_messages()).unwrap(),
+            sent
+        );
+        let original = serde_json::to_string(log.messages()).unwrap();
+        assert!(original.contains("old.txt") && original.contains("abandoned plan"));
+        assert_eq!(log.usage().steps, 2);
     }
 
     #[tokio::test]
