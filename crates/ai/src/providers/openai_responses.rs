@@ -7,7 +7,7 @@
 //! - `OpenAIResponsesOptions` typed knobs
 //! - HTTP request shape (POST /v1/responses, streaming JSON SSE)
 //! - SSE → AssistantMessageEvent mapping for the happy path
-//! - `prompt_cache_key` + `prompt_cache_retention` ("24h" when retention is long)
+//! - `prompt_cache_key` and model-specific prompt cache controls
 //! - `reasoning.effort` + `reasoning.summary` + `include: ["reasoning.encrypted_content"]`
 //! - service_tier request knob; usage cost remains based on the static `Model.cost` catalog
 //!
@@ -36,6 +36,7 @@ const OPENAI_BASE_URL: &str = "https://api.openai.com";
 #[derive(Clone, Debug)]
 pub(crate) struct Compat {
     pub send_session_id_header: bool,
+    pub supports_explicit_prompt_cache_mode: bool,
     pub supports_long_cache_retention: bool,
     pub supports_temperature: bool,
     /// Replay assistant thinking content as `{"type":"reasoning"}` input items.
@@ -56,6 +57,7 @@ pub(crate) fn resolve_compat(model: &Model) -> Compat {
     };
     Compat {
         send_session_id_header: read_bool("sendSessionIdHeader", true),
+        supports_explicit_prompt_cache_mode: read_bool("supportsExplicitPromptCacheMode", false),
         supports_long_cache_retention: read_bool("supportsLongCacheRetention", true),
         // The pinned catalog omits this flag for Sol. The Responses API
         // rejects temperature both with and without an explicit effort.
@@ -997,12 +999,22 @@ pub(crate) fn build_request_body(
     });
 
     let retention = options.cache_retention.unwrap_or(CacheRetention::Short);
-    if !matches!(retention, CacheRetention::None) {
+    if matches!(retention, CacheRetention::None) {
+        // Implicit caching is on by default. Explicit mode without any
+        // breakpoints disables both reads and writes on capable models.
+        if compat.supports_explicit_prompt_cache_mode {
+            body["prompt_cache_options"] = json!({"mode": "explicit"});
+        }
+    } else {
         if let Some(sid) = &options.session_id {
             body["prompt_cache_key"] = json!(sid);
         }
         if matches!(retention, CacheRetention::Long) && compat.supports_long_cache_retention {
-            body["prompt_cache_retention"] = json!("24h");
+            if compat.supports_explicit_prompt_cache_mode {
+                body["prompt_cache_options"] = json!({"mode": "implicit", "ttl": "12h"});
+            } else {
+                body["prompt_cache_retention"] = json!("24h");
+            }
         }
     }
 
@@ -1337,6 +1349,52 @@ mod tests {
         assert_eq!(body(&sol)["temperature"], 0.25);
         sol.compat = Some(json!({"supportsTemperature": false}));
         assert!(body(&sol).get("temperature").is_none());
+    }
+
+    #[test]
+    fn explicit_cache_models_honor_disabled_and_long_retention() {
+        let sol = crate::get_model(&"openai".into(), "gpt-6.2-sol").unwrap();
+        let body = |model: &Model, retention| {
+            let opts = StreamOptions {
+                cache_retention: retention,
+                session_id: Some("cache-test".into()),
+                ..Default::default()
+            };
+            build_request_body(model, &Context::default(), &opts, &resolve_compat(model)).unwrap()
+        };
+        let disabled = body(&sol, Some(CacheRetention::None));
+        assert_eq!(disabled["prompt_cache_options"], json!({"mode":"explicit"}));
+        assert!(disabled.get("prompt_cache_key").is_none());
+        assert!(disabled.get("prompt_cache_retention").is_none());
+
+        let long = body(&sol, Some(CacheRetention::Long));
+        assert_eq!(long["prompt_cache_key"], "cache-test");
+        assert_eq!(
+            long["prompt_cache_options"],
+            json!({"mode":"implicit","ttl":"12h"})
+        );
+        assert!(long.get("prompt_cache_retention").is_none());
+        let short = body(&sol, Some(CacheRetention::Short));
+        assert_eq!(short, body(&sol, None));
+        assert_eq!(short["prompt_cache_key"], "cache-test");
+        assert!(short.get("prompt_cache_options").is_none());
+        assert!(short.get("prompt_cache_retention").is_none());
+
+        let mut custom = sol;
+        custom.compat = Some(json!({
+            "supportsExplicitPromptCacheMode": true,
+            "supportsLongCacheRetention": false
+        }));
+        assert_eq!(body(&custom, Some(CacheRetention::Long)), short);
+        custom.compat = Some(json!({"supportsExplicitPromptCacheMode": false}));
+        let legacy = body(&custom, Some(CacheRetention::Long));
+        assert_eq!(legacy["prompt_cache_retention"], "24h");
+        assert!(legacy.get("prompt_cache_options").is_none());
+        assert!(
+            body(&custom, Some(CacheRetention::None))
+                .get("prompt_cache_options")
+                .is_none()
+        );
     }
 
     #[test]

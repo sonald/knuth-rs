@@ -17,7 +17,7 @@ behavior and the explicit remaining limitations.
 | Event stream (`utils/event_stream.rs`) | implemented + tested |
 | Registry + entry points (`api_registry.rs` / `stream.rs`) | implemented |
 | Anthropic | working — SSE, text/thinking/tool_use, cache_control, budget/adaptive thinking, model-aware effort, compat |
-| OpenAI Responses | working — text/refusal/reasoning/function_call, model-aware effort, output-item replay, cache key + 24h retention |
+| OpenAI Responses | working — text/refusal/reasoning/function_call, model-aware effort, output-item replay, cache key and model-specific retention |
 | OpenAI Completions | working — catch-all; parallel tool_calls, reasoning_content, `[DONE]` |
 | OpenAI Codex | working (HTTP/SSE path) — instructions body, codex headers, model-aware effort; WebSocket transport TODO |
 | Azure OpenAI Responses | working — reuses Responses consumer; deployment-name + api-key header |
@@ -52,6 +52,13 @@ updates remain unimplemented; see the [catalog update record](MODEL_CATALOG.md).
 Responses function tools explicitly send `strict: false` so the API keeps optional
 arguments optional. For instance, creating a file must omit `expected_version`.
 Tool batch validation and file version checks still run locally.
+
+For [Responses prompt caching](https://developers.openai.com/api/docs/guides/prompt-caching)
+on models advertising `supportsExplicitPromptCacheMode` (including GPT-6.2 Sol),
+`cache_retention: none` uses explicit mode with no breakpoints. The default
+`short` uses automatic 30-minute caching. Opting into `long` requests 12 hours
+and doubles the cache write rate on Sol. Older endpoints retain the legacy
+24-hour option where supported.
 
 ### HTTPS
 
