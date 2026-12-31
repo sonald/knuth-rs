@@ -38,6 +38,7 @@ pub struct ToolResult {
     /// Inline text, or a bounded preview when the full result is spooled.
     pub content: String,
     pub(super) capture: Option<Arc<super::output::Capture>>,
+    pub(crate) cancelled_before_execution: bool,
 }
 
 impl ToolResult {
@@ -47,6 +48,18 @@ impl ToolResult {
             outcome,
             content,
             capture: None,
+            cancelled_before_execution: false,
+        }
+    }
+
+    /// Only a policy that has not dispatched the tool can rule out side effects.
+    pub fn cancelled_before_execution() -> Self {
+        Self {
+            cancelled_before_execution: true,
+            ..Self::new(
+                ToolOutcome::Cancelled,
+                "Tool cancelled before execution.".into(),
+            )
         }
     }
 }

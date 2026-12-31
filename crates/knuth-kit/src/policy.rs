@@ -196,10 +196,7 @@ impl PolicyEngineTrait for DefaultPolicyEngine {
             }
             Decision::Allow if !cancel.is_cancelled() => {}
             Decision::Cancelled | Decision::Allow => {
-                return ToolResult::new(
-                    ToolOutcome::Cancelled,
-                    "Cancelled before tool execution".into(),
-                );
+                return ToolResult::cancelled_before_execution();
             }
         }
 

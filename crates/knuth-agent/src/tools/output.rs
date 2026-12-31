@@ -124,9 +124,8 @@ impl ToolResult {
             None
         };
         Self {
-            outcome,
-            content,
             capture,
+            ..Self::new(outcome, content)
         }
     }
 

@@ -46,6 +46,8 @@ async fn acp_v2_cancel_one_permission_ignores_late_allow_and_keeps_sibling() {
     assert_eq!(editor.result(5).await, json!({}));
     let stopped = editor.until(|m| update(m)["status"] == "cancelled").await;
     assert_eq!(update(&stopped)["toolCallId"], *first_id);
+    let receipt = update(&stopped)["rawOutput"].as_str().unwrap();
+    assert!(receipt.contains("cancelled before execution"), "{receipt}");
     assert_eq!(update(&stopped)["capabilities"], json!({}));
     let withdrawn: Vec<_> = editor
         .seen
@@ -61,7 +63,7 @@ async fn acp_v2_cancel_one_permission_ignores_late_allow_and_keeps_sibling() {
     let complete = editor.until(|m| update(m)["status"] == "completed").await;
     assert_eq!(update(&complete)["toolCallId"], sibling["toolCallId"]);
     let mut model = Model::next(&listener).await;
-    assert!(model.body["messages"].to_string().contains("cancelled"));
+    assert!(model.body["messages"].to_string().contains(receipt));
     assert!(model.body["messages"].to_string().contains("run both"));
     model.text("Only one command ran.").await;
     model.finish().await;
@@ -88,11 +90,9 @@ async fn acp_v2_cancel_one_permission_ignores_late_allow_and_keeps_sibling() {
         .collect();
     assert_eq!(tools.len(), 2);
     assert!(tools.iter().all(|u| u["capabilities"] == json!({})));
-    assert!(
-        tools
-            .iter()
-            .any(|u| u["status"] == "cancelled" && u["toolCallId"] == *first_id)
-    );
+    assert!(tools.iter().any(|u| u["status"] == "cancelled"
+        && u["toolCallId"] == *first_id
+        && u["rawOutput"] == receipt));
     editor.close(8, &sid).await;
     editor.eof().await;
 }
@@ -134,6 +134,10 @@ async fn acp_v2_cancel_running_bash_after_live_output_then_continue() {
     assert_eq!(update(&stopped)["toolCallId"], *id);
     let receipt = update(&stopped)["rawOutput"].as_str().unwrap();
     assert!(receipt.len() <= 4000 && !receipt.contains("output_id"));
+    assert!(
+        receipt.contains("Side effects may have occurred"),
+        "{receipt}"
+    );
     let mut model = Model::next(&listener).await;
     model.text("Stopped the command.").await;
     model.finish().await;

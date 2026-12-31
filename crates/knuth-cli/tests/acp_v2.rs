@@ -473,6 +473,20 @@ async fn acp_v2_disconnect_during_permission_cancels_without_executing_or_replay
             .to_string()
             .contains("discard when disconnected")
     );
+    for receipt in editor
+        .seen
+        .iter()
+        .map(update)
+        .filter(|u| u["status"] == "cancelled")
+    {
+        assert!(
+            receipt["rawOutput"]
+                .as_str()
+                .unwrap()
+                .contains("cancelled before execution"),
+            "{receipt}"
+        );
+    }
     editor.prompt(3, &sid, "needs approval", "edit").await;
     assert_eq!(editor.result(3).await, ack);
     editor.eof().await;

@@ -1309,6 +1309,17 @@ impl AgentActor {
             self.append_additional_hints(additional_content);
         }
 
+        self.commit_finalized_result(key, effective, result, ctx)
+            .await
+    }
+
+    async fn commit_finalized_result(
+        &mut self,
+        key: ToolInvocationKey,
+        effective: ToolCall,
+        result: ToolResult,
+        ctx: &mut ActorContext<AgentActorMessage>,
+    ) -> Result<(), AgentSessionError> {
         if !result.outcome.is_success() {
             self.log
                 .commit(AgentEvent::ErrorOccurred {
@@ -1323,7 +1334,7 @@ impl AgentActor {
                 .await?;
         }
 
-        self.commit_invocation_result(key, effective.clone(), result, ctx)
+        self.commit_invocation_result(key, effective, result, ctx)
             .await
     }
 
@@ -1361,6 +1372,18 @@ impl AgentActor {
         .await?;
 
         if cancel.is_cancelled() {
+            // Keep a known pre-dispatch cancellation distinct from a late
+            // result. Never forward arbitrary output that bypassed the hooks.
+            if result.cancelled_before_execution {
+                return self
+                    .commit_finalized_result(
+                        key,
+                        effective,
+                        ToolResult::cancelled_before_execution(),
+                        ctx,
+                    )
+                    .await;
+            }
             let data = Err(HookError::Cancelled);
             return self.handle_tool_result_finalized(key, data, ctx).await;
         }
