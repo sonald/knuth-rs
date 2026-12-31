@@ -337,7 +337,7 @@ fn checked_text(path: &Path, input: &ToolInput) -> Result<(String, TextEncoding)
         _ => ToolError::Message(error.to_string()),
     })?;
     if file_version(&raw) != version {
-        return Err(conflict("content changed"));
+        return Err(conflict("expected_version does not match the current file"));
     }
     decode_text(&raw)
 }

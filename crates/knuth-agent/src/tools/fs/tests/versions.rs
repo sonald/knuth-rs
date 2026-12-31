@@ -19,6 +19,34 @@ async fn read_version(path: &Path) -> String {
 }
 
 #[tokio::test]
+async fn mistyped_versions_do_not_imply_that_the_file_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("checklist");
+    let initial = "forms=waiting\nextra=waiting\n";
+    fs::write(&path, initial).await.unwrap();
+    let mut copied = read_version(&path).await;
+    let last = copied.pop().unwrap();
+    copied.push(if last == '0' { '1' } else { '0' });
+    let cancel = CancellationToken::new();
+    let edit = input(json!({
+        "path": path, "expected_version": copied,
+        "edits": [{"old_string": "forms=waiting", "new_string": "forms=passed"}]
+    }));
+    let overwrite = input(json!({
+        "path": path, "expected_version": copied, "overwrite": true, "content": "passed"
+    }));
+    for result in [
+        EditFileTool::apply(Path::new("."), &edit, &cancel),
+        WriteFileTool::apply(Path::new("."), &overwrite, &cancel),
+    ] {
+        let message = result.unwrap_err().to_string();
+        assert!(!message.contains("content changed"), "{message}");
+        assert!(message.contains("expected_version") && message.contains("read_file"));
+        assert_eq!(fs::read_to_string(&path).await.unwrap(), initial);
+    }
+}
+
+#[tokio::test]
 async fn stale_or_missing_versions_never_change_even_unique_matches() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("settings");
@@ -58,7 +86,7 @@ async fn stale_or_missing_versions_never_change_even_unique_matches() {
             EditFileTool::apply(Path::new("."), &args, &cancel)
                 .unwrap_err()
                 .to_string()
-                .contains("content changed")
+                .contains("expected_version does not match the current file")
         );
         assert_eq!(fs::read_to_string(&path).await.unwrap(), current);
     }
