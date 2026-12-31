@@ -429,6 +429,10 @@ fn apply_event(
             state
                 .tools
                 .validate(&payload["response"], partial, "incomplete")?;
+            // A cut batch cannot authorize even its completed siblings.
+            partial
+                .content
+                .retain(|c| !matches!(c, ContentBlock::ToolCall(_)));
             partial.stop_reason = StopReason::Length;
             finish_usage(model, &mut partial.usage, &payload);
             sender.push(AssistantMessageEvent::Done {
@@ -2765,7 +2769,7 @@ mod tests {
 
     // Exercise the real event consumer through the first terminal, including
     // the sender's terminal count. All fields except the one under test agree.
-    async fn check_batch(events: Vec<Value>, expected: StopReason) {
+    async fn check_batch(events: Vec<Value>, expected: StopReason) -> AssistantMessage {
         let model = mk_model();
         let (mut stream, mut sender) = AssistantMessageEventStream::new();
         let mut partial = empty_partial(&model);
@@ -2783,18 +2787,24 @@ mod tests {
             }
         }
         drop(sender);
-        let mut terminal = Vec::new();
+        let mut terminal = None;
         while let Some(ev) = stream.next().await {
-            match ev {
-                AssistantMessageEvent::Error { .. } => terminal.push(StopReason::Error),
+            let message = match ev {
+                AssistantMessageEvent::Error { error, .. } => {
+                    assert_eq!(error.stop_reason, StopReason::Error);
+                    error
+                }
                 AssistantMessageEvent::Done { message, .. } => {
                     assert_ne!(message.stop_reason, StopReason::Error);
-                    terminal.push(message.stop_reason);
+                    message
                 }
-                _ => {}
-            }
+                _ => continue,
+            };
+            assert!(terminal.replace(message).is_none());
         }
-        assert_eq!(terminal, [expected]);
+        let message = terminal.expect("missing terminal");
+        assert_eq!(message.stop_reason, expected);
+        message
     }
 
     fn function(index: usize, call: &str) -> [Value; 2] {
@@ -2805,6 +2815,59 @@ mod tests {
             start,
             json!({"type":"response.output_item.done","output_index":index,"item":item}),
         ]
+    }
+
+    #[tokio::test]
+    async fn output_limit_in_function_arguments_preserves_usage_and_discards_the_batch() {
+        let [first, closed] = function(0, "a");
+        let [second, mut cut] = function(1, "b");
+        let prefix = r#"{"x":"part"#;
+        let delta = json!({"type":"response.function_call_arguments.delta", "item_id":"fc_1","delta":prefix});
+        let args = json!({"type":"response.function_call_arguments.done", "item_id":"fc_1","arguments":prefix});
+        cut["item"]["status"] = json!("incomplete");
+        cut["item"]["arguments"] = json!(prefix);
+        let end = json!({"type":"response.incomplete","response":{
+            "status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},
+            "output":[closed["item"],cut["item"]],
+            "usage":{"input_tokens":118616,"input_tokens_details":{"cached_tokens":118510,"cache_write_tokens":103},"output_tokens":64}
+        }});
+        let batch = vec![first, closed, second, delta, args, cut, end];
+        let message = check_batch(batch.clone(), StopReason::Length).await;
+        assert!(message.content.is_empty());
+        assert_eq!(message.usage.cache_read, 118510);
+        assert_eq!(message.usage.cache_write, 103);
+        assert_eq!(message.usage.total_tokens, 118680);
+
+        // Sol may send the argument snapshot without any deltas.
+        let mut no_deltas = batch.clone();
+        no_deltas.remove(3);
+        let message = check_batch(no_deltas, StopReason::Length).await;
+        assert!(message.content.is_empty());
+        assert_eq!(message.usage.total_tokens, 118680);
+
+        for (i, path, replacement) in [
+            (3, "/delta", "other"),
+            (4, "/arguments", "{}"),
+            (5, "/item/status", "completed"),
+            (5, "/item/call_id", "wrong"),
+            (6, "/response/output/1/arguments", "{}"),
+            (6, "/response/output/1/name", "wrong"),
+            (6, "/response/incomplete_details/reason", "content_filter"),
+            (6, "/response/status", "completed"),
+            (6, "/type", "response.completed"),
+        ] {
+            let mut wrong = batch.clone();
+            *wrong[i].pointer_mut(path).unwrap() = json!(replacement);
+            check_batch(wrong, StopReason::Error).await;
+        }
+        let mut misleading = batch.clone();
+        misleading[6] = json!({"type":"response.completed","response":{"status":"completed"}});
+        check_batch(misleading, StopReason::Error).await;
+        for i in [4, 5] {
+            let mut missing = batch.clone();
+            missing.remove(i);
+            check_batch(missing, StopReason::Error).await;
+        }
     }
 
     #[tokio::test]

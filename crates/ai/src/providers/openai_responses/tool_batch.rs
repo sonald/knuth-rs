@@ -29,6 +29,10 @@ enum Phase {
     Collecting(Option<String>),
     ArgumentsDone,
     Closed,
+    // A JSON prefix is never executable. Check it against the item and
+    // response snapshots before accepting an explicit output-limit stop.
+    TruncatedArguments(String),
+    TruncatedItem(String),
 }
 
 fn required<'a>(v: &'a Value, key: &str) -> Check<&'a str> {
@@ -53,13 +57,20 @@ impl Call {
         tool
     }
 
-    fn check_item(&self, item: &Value, partial: &AssistantMessage) -> Check<Map<String, Value>> {
+    fn check_identity(&self, item: &Value, partial: &AssistantMessage) -> Check {
         if item["id"] != self.item_id
             || item["call_id"] != self.call_id
             || item["name"] != self.tool(partial).name
-            || item.get("status").is_some_and(|s| s != "completed")
         {
-            return Err("inconsistent or incomplete function call");
+            return Err("inconsistent function call");
+        }
+        Ok(())
+    }
+
+    fn check_item(&self, item: &Value, partial: &AssistantMessage) -> Check<Map<String, Value>> {
+        self.check_identity(item, partial)?;
+        if item.get("status").is_some_and(|s| s != "completed") {
+            return Err("incomplete function call");
         }
         arguments(item)
     }
@@ -80,7 +91,9 @@ impl Call {
             Phase::ArgumentsDone if !matches!(next, Phase::Closed) || tool.arguments != args => {
                 return Err("repeated or conflicting arguments.done");
             }
-            Phase::Closed => return Err("function call already closed"),
+            Phase::Closed | Phase::TruncatedArguments(_) | Phase::TruncatedItem(_) => {
+                return Err("function call already closed");
+            }
             _ => {}
         }
         tool.arguments = args;
@@ -202,8 +215,20 @@ impl ToolBatch {
     }
 
     pub(super) fn arguments_done(&mut self, p: &Value, partial: &mut AssistantMessage) -> Check {
-        self.lookup(p, partial)?
-            .accept(partial, arguments(p)?, Phase::ArgumentsDone)
+        let call = self.lookup(p, partial)?;
+        let raw = required(p, "arguments")?;
+        match serde_json::from_str::<Unique>(raw) {
+            Ok(Unique(Value::Object(args))) => call.accept(partial, args, Phase::ArgumentsDone),
+            Err(e)
+                if e.is_eof()
+                    && matches!(&call.phase, Phase::Collecting(buf)
+                        if buf.as_deref().is_none_or(|fragments| fragments == raw)) =>
+            {
+                call.phase = Phase::TruncatedArguments(raw.into());
+                Ok(())
+            }
+            _ => Err("expected a complete JSON object with unique keys"),
+        }
     }
 
     pub(super) fn close(
@@ -213,6 +238,18 @@ impl ToolBatch {
         sender: &mut AssistantMessageEventSender,
     ) -> Check {
         let call = self.lookup(p, partial)?;
+        if p["item"]["status"] == "incomplete" {
+            let item = &p["item"];
+            call.check_identity(item, partial)?;
+            let raw = required(item, "arguments")?;
+            match &call.phase {
+                Phase::TruncatedArguments(prefix) if prefix == raw => {}
+                Phase::ArgumentsDone if parse_object(raw)? == call.tool(partial).arguments => {}
+                _ => return Err("inconsistent incomplete function call"),
+            }
+            call.phase = Phase::TruncatedItem(raw.into());
+            return Ok(());
+        }
         let args = call.check_item(&p["item"], partial)?;
         call.accept(partial, args, Phase::Closed)?;
         sender.push(AssistantMessageEvent::ToolCallEnd {
@@ -229,19 +266,28 @@ impl ToolBatch {
         partial: &AssistantMessage,
         status: &str,
     ) -> Check {
-        if !self.calls.is_empty()
+        let mut truncated = false;
+        for call in self.calls.values() {
+            match call.phase {
+                Phase::Closed => {}
+                Phase::TruncatedItem(_) => truncated = true,
+                _ => return Err("unclosed function call"),
+            }
+        }
+        if truncated {
+            if status != "incomplete"
+                || response["status"] != "incomplete"
+                || response["incomplete_details"]["reason"] != "max_output_tokens"
+                || !response["output"].is_array()
+            {
+                return Err("unconfirmed output limit in function call");
+            }
+        } else if !self.calls.is_empty()
             && (status != "completed"
                 || response.get("status").is_some_and(|s| s != status)
                 || !response.is_object())
         {
             return Err("incomplete response with function calls");
-        }
-        if self
-            .calls
-            .values()
-            .any(|c| !matches!(c.phase, Phase::Closed))
-        {
-            return Err("unclosed function call");
         }
         // Some endpoints omit output. An explicitly supplied array must account
         // for the entire batch, even when one side contains no calls.
@@ -260,7 +306,12 @@ impl ToolBatch {
                     .calls
                     .get(&index)
                     .ok_or("unexpected function in response output")?;
-                if call.check_item(item, partial)? != call.tool(partial).arguments {
+                if let Phase::TruncatedItem(prefix) = &call.phase {
+                    call.check_identity(item, partial)?;
+                    if item["status"] != "incomplete" || item["arguments"] != *prefix {
+                        return Err("conflicting incomplete function snapshot");
+                    }
+                } else if call.check_item(item, partial)? != call.tool(partial).arguments {
                     return Err("conflicting final function arguments");
                 }
                 count += 1;

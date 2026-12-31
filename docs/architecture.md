@@ -62,6 +62,8 @@ Sonnet 5.6 使用默认参数调用 `list_dir` 时，起始块带 `input: {}`，
 
 Sonnet 在生成工具参数时耗尽输出额度，可能先发 `max_tokens`，再以 `message_stop` 结束，省略未完成工具的结束块。此时保留截断标记、正文和用量，整批工具都不派发，包括已经关闭的同批调用。缺少终止事件或停止原因冲突仍报错。
 
+Responses 可能在参数尚未写完时发出 `function_call_arguments.done`，也可能省略之前的增量。已有片段必须与参数快照一致。只有工具项明确为 `incomplete`、调用身份与最终快照吻合且终止事件确认 `max_output_tokens` 时，才按截断保留用量并丢弃整批调用。完成事件不能放行截断的调用。
+
 [默认工具策略](../crates/knuth-kit/src/policy.rs) 在调用工具实现前检查其声明的能力。`accept-edits` 允许读写、编辑和只读 Skill，凡含命令执行或网络访问能力（即使混有文件能力）都返回 `PolicyDenied`。因此 Bash 和 Python 也不能自动跑测试。拒绝走正常工具回执，Loop 可继续。`read-only` 还拒绝写入，默认 `auto` 和 `bypass-permissions` 仍放行。此检查信任能力声明，不限制文件路径，也不提供沙箱。
 
 编辑器可选择 `tool_approvals` 应答端，复用单次授权通道。此时 `auto` 和 `ask` 对写操作和命令要求逐次授权。拒绝、断开、无调用身份和取消均不放行。显式 `read-only`、`accept-edits`、`bypass-permissions` 沿用原策略。终端的 `command_approvals` 只处理命令。
