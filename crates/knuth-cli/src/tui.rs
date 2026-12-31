@@ -1143,6 +1143,20 @@ impl App {
         }
     }
 
+    // Only this run's queue can be recalled. Earlier inputs can still be
+    // dispatched on the next submission, even though the editor is idle.
+    fn show_restored_inputs(&mut self) {
+        self.screen.block(
+            &format!(
+                "Pending inputs: {} (not started)\n\
+                 Sending a message may run earlier inputs. Start a new chat to avoid this.\n\
+                 /dequeue only works for messages queued in this run.",
+                self.restored.len()
+            ),
+            Color::Yellow,
+        );
+    }
+
     fn discard_inputs(&mut self, ids: &[MessageId]) {
         for inputs in [&mut self.restored, &mut self.queued] {
             inputs.retain(|input| !ids.contains(&input.id));
@@ -1222,10 +1236,7 @@ impl App {
         }
         self.restored = transcript.pending;
         if !self.restored.is_empty() {
-            self.screen.push(
-                &format!("Pending inputs: {} (not started)\n", self.restored.len()),
-                Color::DarkGrey,
-            );
+            self.show_restored_inputs();
         }
         self.screen.push("── Resumed ──\n", Color::DarkGrey);
     }
@@ -1691,6 +1702,8 @@ pub async fn run(
                                 Ok(withdrawn) => app.recall(withdrawn),
                                 Err(err) => app.screen.block(&format!("Withdrawal failed: {err}"), Color::Red),
                             }
+                        } else if !app.restored.is_empty() {
+                            app.show_restored_inputs();
                         } else {
                             app.screen.block("The queue is empty.", MUTED);
                         }
@@ -2047,7 +2060,7 @@ mod tests {
             }],
         });
         let lines: Vec<_> = app.screen.committed.iter().map(plain).collect();
-        assert!(lines.windows(7).any(|w| w
+        assert!(lines.windows(9).any(|w| w
             == [
                 "❯ one",
                 "",
@@ -2055,7 +2068,9 @@ mod tests {
                 "(truncated)",
                 "✕ read_file [PolicyDenied]",
                 "  safe",
-                "Pending inputs: 1 (not started)"
+                "Pending inputs: 1 (not started)",
+                "Sending a message may run earlier inputs. Start a new chat to avoid this.",
+                "/dequeue only works for messages queued in this run."
             ]));
         assert!(app.screen.pending.is_empty());
         assert!(!app.busy());

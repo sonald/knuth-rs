@@ -11,7 +11,7 @@ pub(super) const COMMANDS: &[(&str, &str)] = &[
     ("/style", "Toggle tool output  ·  ctrl+o"),
     ("/last", "Inspect the last tool result"),
     ("/clear", "Clear screen, keep context"),
-    ("/dequeue", "Edit the last queued message"),
+    ("/dequeue", "Edit the last message queued in this run"),
     ("/usage", "Reported session tokens and cache usage"),
     ("/tools", "List registered tools"),
     ("/skills", "List available skills"),
