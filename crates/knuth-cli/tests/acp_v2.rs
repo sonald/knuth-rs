@@ -584,6 +584,17 @@ async fn acp_v2_invalid_input_does_not_consume_the_key_or_poison_the_connection(
     assert_eq!(editor.state(&sid, "idle").await["stopReason"], "error");
     editor.prompt(21, &sid, "good", "valid").await;
     assert_eq!(editor.result(21).await, receipt);
+    editor.prompt(22, &sid, "next question", "next").await;
+    editor.result(22).await;
+    let mut model = Model::next(&listener).await;
+    let body = model.body["messages"].to_string();
+    assert!(
+        body.contains("next question") && !body.contains("good"),
+        "{body}"
+    );
+    model.text("recovered").await;
+    model.finish().await;
+    assert_eq!(editor.state(&sid, "idle").await["stopReason"], "end_turn");
     editor.eof().await;
 }
 

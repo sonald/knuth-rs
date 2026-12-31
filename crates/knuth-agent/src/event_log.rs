@@ -392,25 +392,26 @@ pub(crate) struct ConversationState {
     messages: Vec<Message>,
     system_prompt: Option<String>,
     active_prompt: Option<(TurnId, usize)>,
-    cancelled_prompts: Vec<usize>,
+    stopped_prompts: Vec<(usize, &'static str)>,
 }
 
 impl ConversationState {
+    const CANCELLED: &str = "[Previous request cancelled. Do not continue it.]";
+    const FAILED: &str = "[Previous request failed. Do not retry it.]";
+
     pub(crate) fn model_messages(&self) -> Vec<Message> {
         let mut messages = self.messages.clone();
-        for &index in &self.cancelled_prompts {
+        for &(index, note) in &self.stopped_prompts {
             if let Message::User(user) = &mut messages[index] {
-                user.content = ai::UserContent::Text(
-                    "[Previous request cancelled. Do not continue it.]".into(),
-                );
+                user.content = ai::UserContent::Text(note.into());
             }
         }
         messages
     }
 
-    fn cancel_prompt(&mut self) {
+    fn stop_prompt(&mut self, note: &'static str) {
         if let Some((_, index)) = self.active_prompt.take() {
-            self.cancelled_prompts.push(index);
+            self.stopped_prompts.push((index, note));
         }
     }
 
@@ -430,11 +431,8 @@ impl ConversationState {
                 ..
             } => {
                 match reason {
-                    ModelStepEndReason::Cancelled => return self.cancel_prompt(),
-                    ModelStepEndReason::Error(_) => {
-                        self.active_prompt = None;
-                        return;
-                    }
+                    ModelStepEndReason::Cancelled => return self.stop_prompt(Self::CANCELLED),
+                    ModelStepEndReason::Error(_) => return self.stop_prompt(Self::FAILED),
                     ModelStepEndReason::Success | ModelStepEndReason::Length => {
                         self.active_prompt = None;
                     }
@@ -452,7 +450,7 @@ impl ConversationState {
                     .active_prompt
                     .is_some_and(|(active, _)| active == *turn_id)
                 {
-                    self.cancel_prompt();
+                    self.stop_prompt(Self::CANCELLED);
                 }
             }
             AgentEvent::AgentTurnStarted { content, .. }
@@ -602,6 +600,14 @@ mod tests {
         assert_eq!(
             to_value(&live.conversation.messages).unwrap(),
             to_value(&replay.conversation.messages).unwrap()
+        );
+        assert_eq!(
+            live.conversation.active_prompt,
+            replay.conversation.active_prompt
+        );
+        assert_eq!(
+            live.conversation.stopped_prompts,
+            replay.conversation.stopped_prompts
         );
         assert_eq!(live.usage, replay.usage);
         assert_eq!(live.pending.seen, replay.pending.seen);
