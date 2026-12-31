@@ -728,7 +728,7 @@ async fn chat_loop(
         }
     }
 
-    session.close().await?;
+    session.close_gracefully().await?;
     Ok(exit)
 }
 

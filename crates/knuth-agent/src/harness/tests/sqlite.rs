@@ -810,6 +810,97 @@ async fn sqlite_same_step_edits_acknowledge_only_the_winning_version() {
 }
 
 #[tokio::test]
+async fn graceful_close_settles_active_tools_before_shutdown_without_starting_queued_work() {
+    struct BlockResults(HookId);
+    #[async_trait]
+    impl AfterToolUseHook for BlockResults {
+        fn id(&self) -> HookId {
+            self.0
+        }
+        async fn transform(
+            &self,
+            _: &HookContext,
+            _: &ToolResultView,
+        ) -> Result<AfterToolUseResult, HookError> {
+            std::future::pending().await
+        }
+    }
+    let _guard = faux_lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let id = SessionId::new();
+    let mut cfg = config(path);
+    let mut hooks = HookRegistry::new();
+    hooks.register(Hook::AfterToolUse(Arc::new(BlockResults(HookId::new()))));
+    cfg.hooks = Arc::new(hooks);
+    let writes = ["first", "second"].map(|file| {
+        let args = serde_json::json!({"path":path.join(file),"content":"once"});
+        faux_tool_call("write_file", args.as_object().unwrap().clone())
+    });
+    set_faux_responses(vec![faux_assistant_message(writes.to_vec())]);
+    let mut session = AgentSession::open(id, "test".into(), String::new(), cfg, false)
+        .await
+        .unwrap();
+    session.set_system_prompt("local".into()).await.unwrap();
+    let mut sub = session.subscribe(None).await.unwrap();
+    session.submit_input("run".into(), vec![]).await.unwrap();
+    let mut observed = 0;
+    while observed < 2 {
+        if matches!(
+            next_durable_event(&mut sub).await,
+            AgentEvent::ToolExecutionObserved { .. }
+        ) {
+            observed += 1;
+        }
+    }
+    let queued = session.submit_input("later".into(), vec![]).await.unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.close_gracefully(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let events = store(path, id, true).await.range(0, 100).await.unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(
+                e.event,
+                AgentEvent::ToolResultReceived {
+                    outcome: ToolOutcome::Cancelled,
+                    ..
+                }
+            ))
+            .count(),
+        2
+    );
+    assert!(matches!(
+        events[events.len() - 2].event,
+        AgentEvent::AgentTurnEnded { .. }
+    ));
+    assert!(matches!(
+        events.last().unwrap().event,
+        AgentEvent::SessionEnded { .. }
+    ));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e.event, AgentEvent::AgentTurnStarted { .. }))
+            .count(),
+        1
+    );
+    let (session, _, history) =
+        AgentSession::resume_with_transcript(id, "test".into(), String::new(), config(path))
+            .await
+            .unwrap();
+    assert_eq!(history.pending.len(), 1);
+    assert_eq!(history.pending[0].id, queued);
+    assert!(history.unconfirmed_turn_starts.is_empty());
+    session.close_gracefully().await.unwrap();
+}
+
+#[tokio::test]
 async fn sqlite_after_write_cancellation_or_failed_hook_never_commits_a_success_diff() {
     struct WaitForCancel(HookId);
     #[async_trait]

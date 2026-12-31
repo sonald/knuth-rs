@@ -205,6 +205,9 @@ pub enum AgentCommand {
         invocation_id: ToolInvocationId,
         reply: oneshot::Sender<bool>,
     },
+    CloseAfterTurn {
+        reply: oneshot::Sender<Result<(), AgentSessionError>>,
+    },
     Cancel {},
 }
 
@@ -223,6 +226,7 @@ impl std::fmt::Display for AgentCommand {
                 write!(f, "CancelTool({invocation_id})")
             }
             AgentCommand::Cancel {} => write!(f, "Cancel"),
+            AgentCommand::CloseAfterTurn { .. } => write!(f, "CloseAfterTurn"),
         }
     }
 }
@@ -293,6 +297,7 @@ pub(crate) struct AgentActor {
 
     turn: TurnState,
     end_reason: SessionEndReason,
+    closing: Option<oneshot::Sender<Result<(), AgentSessionError>>>,
 }
 
 #[async_trait]
@@ -388,23 +393,38 @@ impl Actor for AgentActor {
                 }
             }
         }
-        ControlFlow::Continue(())
+        if self.closing.is_some() && matches!(self.turn, TurnState::Idle) {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
     }
 
     async fn on_stop(&mut self, _ctx: &mut ActorContext<Self::Message>) {
-        match self
+        let unfinished = self.closing.is_some() && !matches!(self.turn, TurnState::Idle);
+        if unfinished {
+            self.end_reason = SessionEndReason::Error;
+        }
+        let result = self
             .log
             .commit(AgentEvent::SessionEnded {
                 reason: self.end_reason.clone(),
             })
-            .await
-        {
-            Ok(_) => {
-                debug!("Session ended");
-            }
-            Err(e) => {
-                debug!("Failed to end session: {:?}", e);
-            }
+            .await;
+        if let Err(e) = &result {
+            debug!("Failed to end session: {:?}", e);
+        }
+        if let Some(reply) = self.closing.take() {
+            let result = result.map_err(AgentSessionError::from).and_then(|_| {
+                if unfinished {
+                    Err(AgentSessionError::InvalidState(
+                        "Active turn did not finish".into(),
+                    ))
+                } else {
+                    Ok(())
+                }
+            });
+            let _ = reply.send(result);
         }
     }
 }
@@ -426,6 +446,7 @@ impl AgentActor {
             generation: Generation::new(),
             turn: TurnState::Idle,
             end_reason: SessionEndReason::Success,
+            closing: None,
         }
     }
 
@@ -557,6 +578,12 @@ impl AgentActor {
                     false
                 };
                 let _ = reply.send(accepted);
+            }
+            AgentCommand::CloseAfterTurn { reply } => {
+                // Cancel inside the mailbox so a natural completion cannot
+                // dispatch another queued turn after the close request.
+                self.closing = Some(reply);
+                self.turn.cancel().await;
             }
             AgentCommand::Cancel {} => self.turn.cancel().await,
         }
@@ -820,6 +847,9 @@ impl AgentActor {
         ctx: &mut ActorContext<AgentActorMessage>,
     ) -> Result<(), AgentSessionError> {
         self.close_turn_without_dispatch(turn_id).await?;
+        if self.closing.is_some() {
+            return Ok(());
+        }
         self.try_dispatch_next_input(ctx).await
     }
 
@@ -1670,6 +1700,18 @@ impl AgentSession {
     pub async fn close(self) -> Result<(), AgentSessionError> {
         self.runtime.shutdown().await;
         Ok(())
+    }
+
+    /// Cancel any active turn and wait for its tool receipts and the session
+    /// end event. Unstarted inputs stay pending and are never dispatched here.
+    pub async fn close_gracefully(self) -> Result<(), AgentSessionError> {
+        let result = self
+            .runtime
+            .handle()
+            .ask(|reply| AgentActorMessage::Command(AgentCommand::CloseAfterTurn { reply }))
+            .await;
+        self.runtime.shutdown().await;
+        result?
     }
 
     /// Withdraw the specified still-pending inputs, then request cancellation
@@ -3349,6 +3391,19 @@ mod tests {
         }
 
         EventLog::new(Box::new(FailingStore(InMemoryEventStore::new(), reject)))
+    }
+
+    #[tokio::test]
+    async fn graceful_close_reports_a_missing_session_end_receipt() {
+        let mut actor = AgentActor::new(SessionId::new(), test_config(passthrough_engine()));
+        actor.log = failing_event_log(|event| matches!(event, AgentEvent::SessionEnded { .. }));
+        let session = AgentSession::spawn_initialized(actor, "test".into(), String::new()).await;
+        assert!(matches!(
+            session.close_gracefully().await,
+            Err(AgentSessionError::StoreError(
+                EventStoreError::AppendFailed(_)
+            ))
+        ));
     }
 
     #[tokio::test]
