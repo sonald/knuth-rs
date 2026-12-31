@@ -187,6 +187,7 @@ pub fn update(m: &Value) -> &Value {
 
 pub struct Model {
     socket: TcpStream,
+    betas: String,
     pub body: Value,
 }
 
@@ -195,6 +196,7 @@ impl Model {
         timeout(WAIT, async {
             let mut stream = BufReader::new(listener.accept().await.unwrap().0);
             let mut size = 0;
+            let mut betas = String::new();
             let mut line = String::new();
             loop {
                 line.clear();
@@ -203,13 +205,16 @@ impl Model {
                 if let Some(n)=line.to_ascii_lowercase().strip_prefix("content-length:"){
                     size=n.trim().parse::<usize>().unwrap();
                 }
+                if let Some(value)=line.to_ascii_lowercase().strip_prefix("anthropic-beta:"){
+                    betas.push_str(value.trim());
+                }
             }
             let mut buf=vec![0;size];
             stream.read_exact(&mut buf).await.unwrap();
             let body = serde_json::from_slice(&buf).unwrap();
             let mut socket = stream.into_inner();
             socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").await.unwrap();
-            let mut model = Self { socket, body };
+            let mut model = Self { socket, body, betas };
             model.event("message_start",json!({"message":{"id":"local","usage":{"input_tokens":9,"output_tokens":0}}})).await;
             model
         }).await.expect("no request arrived at local model")

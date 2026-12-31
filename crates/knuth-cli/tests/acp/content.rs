@@ -3,6 +3,74 @@ use crate::fixture;
 use serde_json::json;
 
 #[tokio::test]
+async fn sonnet_rechecks_preserved_thinking_only_after_rebuilding_the_prefix() {
+    let (home, listener) = fixture().await;
+    let dir = home.path();
+    let mut command = cli(dir, &listener, "read-only");
+    command.env("KNUTH_MODEL", "anthropic/claude-sonnet-5-6");
+    let mut editor = Editor::launch(command).await;
+    let sid = editor.create(2, dir).await;
+    editor.prompt(3, &sid, "first", "one").await;
+    editor.result(3).await;
+    let mut model = Model::next(&listener).await;
+    let beta = "thinking-binding-controls-2026-08-01";
+    assert!(!model.betas.contains(beta));
+    model
+        .event(
+            "content_block_start",
+            json!({"index":0,"content_block":{"type":"thinking","thinking":""}}),
+        )
+        .await;
+    model
+        .event(
+            "content_block_delta",
+            json!({"index":0,"delta":{"type":"signature_delta","signature":"opaque"}}),
+        )
+        .await;
+    model.event("content_block_stop", json!({"index":0})).await;
+    model
+        .event(
+            "content_block_start",
+            json!({"index":1,"content_block":{"type":"text","text":""}}),
+        )
+        .await;
+    model
+        .event(
+            "content_block_delta",
+            json!({"index":1,"delta":{"type":"text_delta","text":"answer"}}),
+        )
+        .await;
+    model.event("content_block_stop", json!({"index":1})).await;
+    model.stop("end_turn").await;
+    editor.state(&sid, "idle").await;
+
+    for (id, changed) in [(4, false), (6, true)] {
+        if changed {
+            editor.request(5, "session/resume", json!({
+                "sessionId":sid,"cwd":dir,
+                "systemPrompt":{"mode":"append","content":[{"type":"text","text":"New guidance."}]}
+            })).await;
+            editor.result(5).await;
+        }
+        editor.prompt(id, &sid, "next", &id.to_string()).await;
+        editor.result(id).await;
+        let mut model = Model::next(&listener).await;
+        let prior = &model.body["messages"][1]["content"];
+        assert_eq!(prior[0]["signature"], "opaque");
+        assert_eq!(prior[1]["text"], "answer");
+        assert_eq!(model.betas.contains(beta), changed);
+        assert_eq!(
+            model.body["thinking"]["block_binding"]["prefix_mismatch_behavior"].as_str(),
+            changed.then_some("drop_block")
+        );
+        model.text("done").await;
+        model.finish().await;
+        assert_eq!(editor.state(&sid, "idle").await["stopReason"], "end_turn");
+    }
+    editor.eof().await;
+}
+
+#[tokio::test]
 async fn acp_v2_unconfigured_editor_can_discover_but_cannot_execute() {
     let (home, listener) = fixture().await;
     let dir = home.path();

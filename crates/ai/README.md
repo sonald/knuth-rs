@@ -143,6 +143,13 @@ impossible budget returns a local error. Explicit budgets must be at least 1024 
 Models with `off: null` reject disabled thinking; Haiku 5.5 permits disabled thinking only
 through `high` effort. Existing budget-thinking models keep their budget path.
 
+When `StreamOptions.provider_extras["rebuilt_history"]` is true and a request to
+`anthropic/claude-sonnet-5-6` includes preserved thinking with thinking enabled,
+the adapter asks Anthropic to [drop blocks whose original prefix no longer matches](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks).
+It sends the corresponding beta header and respects an explicit `thinking.block_binding`.
+Knuth sets the hint after reopening a saved conversation, changing system instructions,
+or replacing earlier prompts. A normal append-only conversation keeps the API default.
+
 Example Knuth YAML (credentials configured separately):
 
 ```yaml

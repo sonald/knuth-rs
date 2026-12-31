@@ -33,6 +33,7 @@
 - 新建和恢复可用 `systemPrompt` 传入非空的文本块数组。`append` 在默认提示后追加，`override` 替换内置指令，保留环境和 `~/.agents/AGENTS.md`。都不改变工具权限。更新从下一次构建模型上下文生效，恢复时省略则沿用已保存的提示，包括以后从终端恢复时。
 - 会话保存在同一用户配置目录的 `knuth/sessions` 中，包含输入、附件和工具记录。只连接可信客户端，它可以跨项目列出并恢复历史。关闭后可在原目录用同版本 `knuth-cli chat --resume <ID>` 继续。含终端待处理输入、缺少工具回执或已被占用的会话会拒绝恢复。旧版 Knuth 无法校验写入 ACP 输入后的新记录。
 - 从 OpenAI Responses 切换到 Anthropic Messages 续聊时，发送给 Claude 的历史保留原回答和工具回执，省略外部推理块，并为不符合 Messages 格式的工具 ID 生成配对标识。已保存的事件保持原样，切回原模型仍可使用原标识。
+- Sonnet 5.6 的推理块绑定此前的消息、系统提示和工具定义。重新打开有历史的会话、修改系统提示或隔离停止的指令后，若请求带有原生推理块，客户端使用 [Anthropic 的前缀校验选项](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks)让服务端只略过已失效的块。代理需要转发 `anthropic-beta` 请求头。
 
 ## 权限和兼容范围
 

@@ -261,11 +261,15 @@ async fn run(
         }
     };
     let url = format!("{}/v1/messages", base.trim_end_matches('/'));
+    let mut betas = ANTHROPIC_BETAS.join(",");
+    if body.pointer("/thinking/block_binding").is_some() {
+        betas.push_str(",thinking-binding-controls-2026-08-01");
+    }
     let mut req = client
         .post(&url)
         .header("x-api-key", api_key)
         .header("anthropic-version", ANTHROPIC_API_VERSION)
-        .header("anthropic-beta", ANTHROPIC_BETAS.join(","))
+        .header("anthropic-beta", betas)
         .header("content-type", "application/json")
         .header("accept", "text/event-stream");
 
@@ -945,7 +949,19 @@ fn build_request_body(
     if let Some(tools) = &context.tools {
         body["tools"] = json!(serialize_tools(tools, cache_control.as_ref(), compat));
     }
-    if let Some(thinking) = thinking {
+    if let Some(mut thinking) = thinking {
+        // Sonnet binds preserved thinking to the original system prompt,
+        // tools and preceding messages. When reconstructing history, let the
+        // API discard only mismatches. Never edit or re-sign a block.
+        if thinking_enabled
+            && model.provider.0 == "anthropic"
+            && model.id == "claude-sonnet-5-6"
+            && options.provider_extras.get("rebuilt_history") == Some(&Value::Bool(true))
+            && thinking.get("block_binding").is_none()
+            && messages.iter().any(carries_preserved_thinking)
+        {
+            thinking["block_binding"] = json!({"prefix_mismatch_behavior":"drop_block"});
+        }
         body["thinking"] = thinking;
     }
     if let Some(meta) = &options.metadata {
@@ -954,6 +970,20 @@ fn build_request_body(
         }
     }
     Ok(body)
+}
+
+// Inspect the final representation after foreign and unsigned blocks have
+// been filtered or converted. An empty thinking string can still be signed.
+fn carries_preserved_thinking(message: &Value) -> bool {
+    message["role"] == "assistant"
+        && message["content"].as_array().is_some_and(|blocks| {
+            blocks.iter().any(|block| {
+                matches!(
+                    block["type"].as_str(),
+                    Some("thinking" | "redacted_thinking")
+                )
+            })
+        })
 }
 
 fn build_cache_control(retention: CacheRetention, compat: &Compat) -> Option<Value> {
@@ -1180,6 +1210,48 @@ mod tests {
             headers: None,
             compat: None,
         }
+    }
+
+    #[test]
+    fn binding_controls_require_rebuilt_sonnet_history_and_respect_explicit_options() {
+        let mut model = mk_model();
+        model.id = "claude-sonnet-5-6".into();
+        model.reasoning = true;
+        model.compat = Some(json!({"forceAdaptiveThinking":true}));
+        let mut options = StreamOptions::default();
+        options
+            .provider_extras
+            .insert("rebuilt_history".into(), true.into());
+        let mut reply = empty_partial(&model);
+        reply.content.push(ContentBlock::Thinking(ThinkingContent {
+            redacted: true,
+            thinking_signature: Some("opaque".into()),
+            ..Default::default()
+        }));
+        let binding = |m: &Model, opts: &StreamOptions, response: &AssistantMessage| {
+            let context = Context {
+                messages: vec![Message::Assistant(response.clone())],
+                ..Default::default()
+            };
+            let body = build_request_body(m, &context, opts, &resolve_compat(m)).unwrap();
+            assert!(body.get("rebuilt_history").is_none());
+            body["thinking"]["block_binding"]["prefix_mismatch_behavior"].clone()
+        };
+        assert_eq!(binding(&model, &options, &reply), "drop_block");
+        assert!(binding(&model, &StreamOptions::default(), &reply).is_null());
+        let mut other = model.clone();
+        other.id = "claude-test".into();
+        assert!(binding(&other, &options, &reply).is_null());
+        let mut foreign = reply.clone();
+        foreign.api = Api::known(KnownApi::OpenAIResponses);
+        assert!(binding(&model, &options, &foreign).is_null());
+        options.provider_extras.insert(
+            "thinking".into(),
+            json!({
+                "type":"adaptive", "block_binding":{"prefix_mismatch_behavior":"error"}
+            }),
+        );
+        assert_eq!(binding(&model, &options, &reply), "error");
     }
 
     #[test]

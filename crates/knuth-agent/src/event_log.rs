@@ -393,11 +393,16 @@ pub(crate) struct ConversationState {
     system_prompt: Option<String>,
     active_prompt: Option<(TurnId, usize)>,
     model_notes: Vec<(usize, &'static str)>,
+    rebuilt_history: bool,
 }
 
 impl ConversationState {
     const CANCELLED: &str = "[Previous request cancelled. Do not continue it.]";
     const FAILED: &str = "[Previous request failed. Do not retry it.]";
+
+    pub(crate) fn rebuilt_history(&self) -> bool {
+        self.rebuilt_history || !self.model_notes.is_empty()
+    }
 
     pub(crate) fn model_messages(&self) -> Vec<Message> {
         let mut messages = self.messages.clone();
@@ -431,7 +436,13 @@ impl ConversationState {
 
     fn apply_event(&mut self, event: &StoredEvent) {
         match &event.event {
-            AgentEvent::SessionStarted { .. } | AgentEvent::SessionEnded { .. } => {
+            AgentEvent::SessionStarted { .. } => {
+                // Recovery reconstructs the tools from today's registry. Their
+                // original definitions are not part of the saved conversation.
+                self.rebuilt_history |= !self.messages.is_empty();
+                self.active_prompt = None;
+            }
+            AgentEvent::SessionEnded { .. } => {
                 // An unconfirmed turn after process loss is not a cancellation.
                 self.active_prompt = None;
             }
@@ -516,6 +527,8 @@ impl ConversationState {
                 }));
             }
             AgentEvent::SystemPromptSet { prompt } => {
+                self.rebuilt_history |=
+                    !self.messages.is_empty() && self.system_prompt.as_ref() != Some(prompt);
                 self.system_prompt = Some(prompt.clone());
             }
             _ => {}
@@ -631,6 +644,10 @@ mod tests {
         assert_eq!(
             live.conversation.model_notes,
             replay.conversation.model_notes
+        );
+        assert_eq!(
+            live.conversation.rebuilt_history(),
+            replay.conversation.rebuilt_history()
         );
         assert_eq!(live.usage, replay.usage);
         assert_eq!(live.pending.seen, replay.pending.seen);

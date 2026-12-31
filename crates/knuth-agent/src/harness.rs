@@ -814,11 +814,17 @@ impl AgentActor {
             }));
         }
 
+        let mut options = self.config.options.clone();
+        if self.log.conversation().rebuilt_history() {
+            options
+                .provider_extras
+                .insert("rebuilt_history".into(), true.into());
+        }
         let step = AgentStepRunner::new(
             step_id,
             generation,
             self.config.model.clone(),
-            self.config.options.clone(),
+            options,
             mailbox,
             context,
         )
