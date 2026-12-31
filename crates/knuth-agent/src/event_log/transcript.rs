@@ -113,11 +113,12 @@ impl ResumeTranscript {
                     })
                     .collect::<Vec<_>>()
                     .join("\n");
-                if !text.is_empty() {
-                    self.entries.push(TranscriptEntry::Assistant {
-                        text,
-                        truncated: matches!(reason, ModelStepEndReason::Length),
-                    });
+                // Reasoning can consume the output budget before the first
+                // visible token. Keep the truncation marker in that case.
+                let truncated = matches!(reason, ModelStepEndReason::Length);
+                if truncated || !text.is_empty() {
+                    self.entries
+                        .push(TranscriptEntry::Assistant { text, truncated });
                 }
             }
             AgentEvent::ToolResultReceived {
@@ -294,6 +295,30 @@ mod tests {
             committed_tool_summary(id, "python_exec", &ToolOutcome::Error, &receipt).unwrap();
         assert!(summary.contains("exit status: 7.") && summary.contains(&id.to_string()));
         assert!(summary.ends_with("stderr:\ndetails") && summary.lines().count() < 76);
+    }
+
+    #[tokio::test]
+    async fn truncated_thinking_only_reply_leaves_a_marker_without_private_content() {
+        let mut log = EventLog::new(Box::new(InMemoryEventStore::new()));
+        let step_id = StepId::new();
+        log.commit(AgentEvent::ModelStepStarted { step_id })
+            .await
+            .unwrap();
+        log.commit(AgentEvent::ModelStepEnded {
+            step_id,
+            reason: ModelStepEndReason::Length,
+            assistant_message: Some(faux_assistant_message(vec![faux_thinking("private")])),
+        })
+        .await
+        .unwrap();
+        let history = log.recover_with_transcript().await.unwrap();
+        assert_eq!(
+            history.entries,
+            [TranscriptEntry::Assistant {
+                text: String::new(),
+                truncated: true
+            }]
+        );
     }
 
     #[tokio::test]

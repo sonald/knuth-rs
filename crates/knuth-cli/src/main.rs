@@ -483,6 +483,12 @@ impl CliRenderer {
     /// Only the durable outcome can finalize a reviewed command or file change.
     fn render_durable(&mut self, event: &AgentEvent) {
         match event {
+            AgentEvent::ModelStepEnded {
+                reason: knuth_core::ModelStepEndReason::Length,
+                ..
+            } => self.progress.suspend(|| {
+                eprintln!("Model response truncated. Check options.max_tokens.");
+            }),
             AgentEvent::ToolExecutionRequested {
                 invocation_id,
                 tool_name,

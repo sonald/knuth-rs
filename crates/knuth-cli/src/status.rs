@@ -15,7 +15,13 @@ pub fn report(state: &'static str) {
 pub fn observe(event: &SessionEvent, outcome: &mut &'static str) {
     match event.as_durable().map(|stored| &stored.event) {
         Some(AgentEvent::ModelStepStarted { .. }) => *outcome = "done",
-        Some(AgentEvent::ErrorOccurred { .. }) => *outcome = "error",
+        Some(
+            AgentEvent::ErrorOccurred { .. }
+            | AgentEvent::ModelStepEnded {
+                reason: ModelStepEndReason::Length,
+                ..
+            },
+        ) => *outcome = "error",
         Some(AgentEvent::ModelStepEnded {
             reason: ModelStepEndReason::Cancelled,
             ..

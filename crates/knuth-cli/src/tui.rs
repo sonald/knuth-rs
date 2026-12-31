@@ -1268,11 +1268,16 @@ impl App {
                         turn.drafts.clear();
                     }
                 }
-                AgentEvent::ModelStepEnded { step_id, .. } => {
+                AgentEvent::ModelStepEnded {
+                    step_id, reason, ..
+                } => {
                     if let Some(turn) = &mut self.turn
                         && turn.step == Some(*step_id)
                     {
                         self.screen.end_answer();
+                        if matches!(reason, knuth_core::ModelStepEndReason::Length) {
+                            self.screen.push("(truncated)\n", Color::DarkGrey);
+                        }
                         turn.thinking = false;
                         turn.step = None;
                         turn.drafts.clear();
@@ -1755,6 +1760,30 @@ mod tests {
 
     pub(super) fn durable(event: AgentEvent) -> SessionEvent {
         SessionEvent::Durable(knuth_core::StoredEvent::new(event, 0, None).unwrap())
+    }
+
+    #[test]
+    fn live_step_reports_truncation_even_without_text() {
+        let mut app = queued_app(&[]);
+        app.on_agent_event(&durable(AgentEvent::AgentTurnStarted {
+            submission: None,
+            turn_id: TurnId::new(),
+            trigger_message_ids: vec![],
+            content: serde_json::from_value(serde_json::json!("go")).unwrap(),
+        }));
+        let step_id = StepId::new();
+        app.on_agent_event(&durable(AgentEvent::ModelStepStarted { step_id }));
+        app.on_agent_event(&durable(AgentEvent::ModelStepEnded {
+            step_id,
+            reason: knuth_core::ModelStepEndReason::Length,
+            assistant_message: None,
+        }));
+        assert!(
+            app.screen
+                .committed
+                .iter()
+                .any(|line| plain(line).contains("truncated"))
+        );
     }
 
     #[test]

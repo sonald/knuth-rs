@@ -275,3 +275,55 @@ impl Model {
         self.event("message_stop", json!({})).await;
     }
 }
+
+#[tokio::test]
+async fn truncated_reply_is_visible_to_editors_and_fails_chat_even_if_the_next_line_succeeds() {
+    let (home, listener) = crate::fixture().await;
+    let partial = async || {
+        let mut model = Model::next(&listener).await;
+        model.text("partial").await;
+        model.event("content_block_stop", json!({"index":0})).await;
+        model.stop("max_tokens").await;
+    };
+
+    let mut editor = Editor::start(home.path(), &listener, "read-only").await;
+    let sid = editor.create(2, home.path()).await;
+    editor.prompt(3, &sid, "long", "one").await;
+    editor.result(3).await;
+    partial().await;
+    assert_eq!(editor.state(&sid, "idle").await["stopReason"], "max_tokens");
+    editor.eof().await;
+
+    for piped in [false, true] {
+        let mut command = cli(home.path(), &listener, "read-only");
+        command
+            .arg("chat")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if piped {
+            command.stdin(Stdio::piped());
+        } else {
+            command.args(["-p", "long"]);
+        }
+        let mut child = command.spawn().unwrap();
+        if let Some(mut input) = child.stdin.take() {
+            input.write_all(b"long\nshort\n").await.unwrap();
+        }
+        partial().await;
+        if piped {
+            let mut model = Model::next(&listener).await;
+            model.text("second").await;
+            model.finish().await;
+        }
+        let result = timeout(WAIT, child.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        let stdout = String::from_utf8(result.stdout).unwrap();
+        let stderr = String::from_utf8(result.stderr).unwrap();
+        assert!(stdout.contains("partial"));
+        assert_eq!(stdout.contains("second"), piped);
+        assert!(!result.status.success(), "{stdout} {stderr}");
+        assert_eq!(stderr.matches("truncated").count(), 1, "{stderr}");
+    }
+}
