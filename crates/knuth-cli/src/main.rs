@@ -78,7 +78,7 @@ enum Commands {
         #[arg(short('p'), long)]
         input: Option<String>,
         /// Attach an image to a single prompt (-p). Repeat for more images.
-        #[arg(short('i'), long)]
+        #[arg(short('i'), long, requires = "input")]
         images: Option<Vec<String>>,
     },
 
@@ -838,6 +838,27 @@ mod tests {
                 SessionMode::Resume { id, interactive }
             );
         }
+    }
+
+    #[test]
+    fn image_flags_require_an_explicit_one_shot_prompt() {
+        let err = Args::try_parse_from(["knuth", "chat", "-i", "first.png"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+        assert!(err.to_string().contains("--input"));
+        let args = Args::try_parse_from([
+            "knuth",
+            "chat",
+            "-p",
+            "",
+            "-i",
+            "first.png",
+            "-i",
+            "second.jpg",
+        ])
+        .unwrap();
+        assert!(matches!(args.commands, Commands::Chat {
+            input: Some(text), images: Some(images), ..
+        } if text.is_empty() && images == ["first.png", "second.jpg"]));
     }
 
     #[test]
