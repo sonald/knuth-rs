@@ -179,7 +179,10 @@ fn heading_preview(text: &str) -> String {
 }
 
 pub fn concise_body(tool_name: &str, result: &str) -> String {
-    indent_result(&concise_result_body(tool_name, result))
+    indent_result(&knuth_agent::with_output_notice(
+        result,
+        concise_result_body(tool_name, result),
+    ))
 }
 
 fn concise_result_body(tool_name: &str, result: &str) -> String {
@@ -410,6 +413,20 @@ mod tests {
             rendered,
             "* read_file(src/main.rs)\n  ⎿ Read lines 1-200 of 400\n"
         );
+    }
+
+    #[test]
+    fn concise_read_preserves_a_retrieval_hint_without_copying_file_data() {
+        let id = knuth_core::ids::ToolInvocationId::new();
+        let marker = format!("[truncated; read_output output_id={id}]");
+        let view = concise_body(
+            "read_file",
+            &format!(
+                "File(a) - Lines 1-1 of 1 total:\nVersion: sha256:abc\nEncoding: utf-8\n  1: body\n{marker}\ntail"
+            ),
+        );
+        assert!(view.contains("Version: sha256:abc") && view.contains(&marker));
+        assert!(!view.contains("body") && !view.contains("tail"));
     }
 
     #[test]

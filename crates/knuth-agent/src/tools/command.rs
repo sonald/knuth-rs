@@ -167,6 +167,7 @@ pub(super) async fn run(
                 }
             }
         }
+        out.output.bound_pair(&mut err.output);
     };
     let incomplete = if out_open || err_open {
         " [output incomplete: pipe still open]"

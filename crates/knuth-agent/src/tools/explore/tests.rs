@@ -10,7 +10,7 @@ fn run(kind: Kind, args: Value) -> Value {
     )
     .unwrap();
     assert_eq!(result.outcome, ToolOutcome::ExecSuccess);
-    assert!(result.content.len() <= MAX_OUTPUT);
+    assert!(result.content.len() <= PAGE_BYTES);
     serde_json::from_str(&result.content).unwrap()
 }
 
@@ -321,4 +321,26 @@ fn grep_files_only_returns_each_path_once_across_pages() {
         args["offset"] = page["next_offset"].clone();
     }
     assert!(args["offset"].is_null());
+}
+
+#[test]
+fn exploration_paginates_around_a_single_oversized_path_without_skipping_it() {
+    let long = "文".repeat(2000);
+    for offset in 1..=3 {
+        let mut page = Page::new(json!({"offset":offset}).as_object().unwrap()).unwrap();
+        let paths = ["first", &long, "last"];
+        for path in paths {
+            if !page.push(json!({"path":path})) {
+                break;
+            }
+        }
+        let result: Value = serde_json::from_str(&page.finish().content).unwrap();
+        assert_eq!(result["results"], json!([{"path":paths[offset-1]}]));
+        assert_eq!(
+            result["next_offset"],
+            json!((offset < 3).then_some(offset + 1))
+        );
+        assert_eq!(result["skipped"], 0);
+        assert!(result["incomplete"].is_null());
+    }
 }

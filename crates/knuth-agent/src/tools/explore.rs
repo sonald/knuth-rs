@@ -22,8 +22,8 @@ use super::{
 };
 
 const MAX_RESULTS: usize = 50;
-// Include pagination metadata inside the default output-offload threshold.
-const MAX_OUTPUT: usize = 4000;
+// Soft page size. Return one oversized row intact so the hook can preserve it.
+const PAGE_BYTES: usize = 4000;
 const MAX_ENTRIES: usize = 20_000;
 const MAX_FILE: usize = 1024 * 1024;
 const MAX_SCAN: usize = 32 * MAX_FILE;
@@ -79,7 +79,7 @@ pub(super) fn register(registry: &mut AgentToolRegistry) {
             properties["files_only"] = json!({"type":"boolean","default":false,
                 "description":"Only paths, once per matching file. Requires context=0."});
         }
-        description.push_str(" No symlink traversal. JSON results, up to 50 rows or 4000 bytes. Repeat with offset=next_offset for more. If incomplete, narrow path or pattern.");
+        description.push_str(" No symlink traversal. JSON pages of up to 50 rows. Repeat with offset=next_offset for more. Use read_output when an output_id is supplied. Otherwise narrow the path or pattern if incomplete.");
         let schema = Tool {
             name: name.into(),
             description,
@@ -192,13 +192,10 @@ impl Page {
             return true;
         }
         let row = row.to_string();
-        // Leave room for metadata. Never shorten a path the caller will reuse.
-        if row.len() + 2 > MAX_OUTPUT - 256 {
-            self.skipped += 1;
-            self.incomplete = Some("result too large to return");
-            return true;
-        }
-        if self.rows.len() == self.limit || self.bytes + row.len() + 2 > MAX_OUTPUT - 256 {
+        // Leave room for pagination metadata without splitting or dropping paths.
+        if self.rows.len() == self.limit
+            || (!self.rows.is_empty() && self.bytes + row.len() + 2 > PAGE_BYTES - 256)
+        {
             self.more = true;
             return false;
         }
@@ -219,7 +216,7 @@ impl Page {
             self.skipped,
             self.rows.join(",\n")
         );
-        debug_assert!(content.len() <= MAX_OUTPUT);
+        debug_assert!(self.rows.len() <= 1 || content.len() <= PAGE_BYTES);
         ToolResult::new(ToolOutcome::ExecSuccess, content)
     }
 }

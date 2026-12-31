@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::io::{ErrorKind, Write};
 use std::path::Path;
 use std::sync::Arc;
@@ -9,6 +10,7 @@ use knuth_core::ToolOutcome;
 use once_cell::sync::Lazy;
 use sha2::{Digest, Sha256};
 use tokio::fs;
+use tokio::io::AsyncReadExt;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
@@ -16,9 +18,27 @@ use crate::{ToolCapabilities, ToolDescription, ToolError};
 
 use super::{AgentTool, ToolInput, ToolResult, required_string, required_string_allow_empty};
 
-pub(crate) mod diff;
+mod diff;
 
-const MAX_READ_BYTES: usize = 32 * 1024;
+// The decoder and file version both require a consistent full-file snapshot.
+const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
+
+async fn read_snapshot(path: &Path) -> Result<Vec<u8>, ToolError> {
+    let mut raw = Vec::new();
+    let file = fs::File::open(path)
+        .await
+        .map_err(|e| ToolError::Message(e.to_string()))?;
+    file.take(MAX_FILE_BYTES + 1)
+        .read_to_end(&mut raw)
+        .await
+        .map_err(|e| ToolError::Message(e.to_string()))?;
+    if raw.len() as u64 > MAX_FILE_BYTES {
+        return Err(ToolError::Message(
+            "read_file requires a file of at most 32 MiB".into(),
+        ));
+    }
+    Ok(raw)
+}
 
 pub(crate) fn file_version(raw: &[u8]) -> String {
     format!("sha256:{:x}", Sha256::digest(raw))
@@ -68,12 +88,14 @@ impl AgentTool for ReadFileTool {
             })
         })? as usize;
 
+        let file = workspace.join(path);
         let raw = tokio::select! {
             _ = cancel_token.cancelled() => return Ok(ToolResult::new(ToolOutcome::Cancelled, "File read cancelled".to_string())),
-            result = fs::read(workspace.join(path)) => result.map_err(|error| ToolError::Message(error.to_string()))?,
+            result = read_snapshot(&file) => result?,
         };
         let version = file_version(&raw);
         let (content, encoding) = decode_text(&raw)?;
+        drop(raw);
         let endings = match (
             content.contains("\r\n"),
             content
@@ -85,59 +107,50 @@ impl AgentTool for ReadFileTool {
             (false, true) => "LF",
             _ => "none",
         };
-        let lines: Vec<&str> = content.split_inclusive('\n').collect();
-        let selected = lines.iter().skip(offset - 1).take(limit);
-        let mut rendered = Vec::new();
-        let mut bytes = 0;
-
-        for (index, line) in selected.enumerate() {
-            let line_number = offset + index;
-            let line_bytes = line.len();
-            if line_bytes > MAX_READ_BYTES {
-                return Ok(ToolResult::new(
-                    ToolOutcome::Error,
-                    format!(
-                        "Line {line_number} is {line_bytes} bytes, exceeding read_file max of {MAX_READ_BYTES} bytes; no content returned"
-                    ),
-                ));
-            }
-            bytes += line_bytes;
-            if bytes > MAX_READ_BYTES {
-                return Ok(ToolResult::new(
-                    ToolOutcome::Error,
-                    format!(
-                        "Requested content exceeds read_file max of {MAX_READ_BYTES} bytes ({bytes} bytes needed); no content returned"
-                    ),
-                ));
-            }
-            rendered.push(format!(
-                "{line_number:4}: {}",
-                line.trim_end_matches(['\n', '\r'])
-            ));
-        }
-
-        if rendered.is_empty() && !(lines.is_empty() && offset == 1) {
+        let lines = content.split_inclusive('\n');
+        let total = lines.clone().count();
+        if offset > total && !(total == 0 && offset == 1) {
             return Ok(ToolResult::new(
                 ToolOutcome::Error,
-                format!(
-                    "No content found in the specified range (file has {} total lines)",
-                    lines.len()
-                ),
+                format!("No content found in the specified range (file has {total} total lines)"),
             ));
         }
 
-        let end_line = offset - 1 + rendered.len();
-        let start_line = offset.min(end_line);
-        Ok(ToolResult::new(
+        let end = offset.saturating_add(limit - 1).min(total);
+        let start = offset.min(end);
+        let header = format!(
+            "File({}) - Lines {start}-{end} of {total} total:\nVersion: {version}\nEncoding: {} ({endings}, final newline: {})\n",
+            path.escape_debug(),
+            encoding.name,
+            content.ends_with('\n')
+        );
+        let mut output = super::output::OutputCollector::default();
+        let mut batch = String::new();
+        for (index, line) in lines.skip(offset - 1).take(limit).enumerate() {
+            if cancel_token.is_cancelled() {
+                return Ok(ToolResult::new(
+                    ToolOutcome::Cancelled,
+                    "File read cancelled".into(),
+                ));
+            }
+            if index != 0 {
+                batch.push('\n');
+            }
+            write!(batch, "{:4}: ", offset + index).unwrap();
+            let text = line.trim_end_matches(['\n', '\r']);
+            if batch.len() + text.len() >= 8192 {
+                output.push(&batch).await;
+                batch.clear();
+                output.push(text).await;
+            } else {
+                batch.push_str(text);
+            }
+        }
+        output.push(&batch).await;
+        Ok(ToolResult::collected(
             ToolOutcome::ExecSuccess,
-            format!(
-                "File({}) - Lines {start_line}-{end_line} of {} total:\nVersion: {version}\nEncoding: {} ({endings}, final newline: {})\n{}",
-                path.escape_debug(),
-                lines.len(),
-                encoding.name,
-                content.ends_with('\n'),
-                rendered.join("\n")
-            ),
+            vec![(header, output)],
+            true,
         ))
     }
 }
@@ -631,6 +644,49 @@ mod tests {
 
     fn temp_path(name: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("knuth-agent-{}-{name}", Uuid::new_v4()))
+    }
+
+    #[tokio::test]
+    async fn read_file_bounds_the_snapshot_and_spools_numbered_ranges_losslessly() {
+        use tokio::io::AsyncSeekExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("long");
+        let raw = format!(
+            "skip\n{}🧪\r\n{}\nlast\n",
+            "汉".repeat(35_000),
+            "b".repeat(42_000)
+        );
+        fs::write(&path, raw.as_bytes()).await.unwrap();
+        let tool = ReadFileTool {};
+        let args = input(json!({"path":path,"offset":2,"limit":2}));
+        let result = tool
+            .execute(args.clone(), CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(result.outcome.is_success() && result.is_preview());
+        assert!(result.content.contains(&file_version(raw.as_bytes())));
+        let mut file = fs::File::from_std(tempfile::tempfile().unwrap());
+        result.write_full_output(&mut file).await.unwrap();
+        file.rewind().await.unwrap();
+        let mut full = String::new();
+        file.read_to_string(&mut full).await.unwrap();
+        assert!(full.ends_with(&format!(
+            "\n   2: {}🧪\n   3: {}",
+            "汉".repeat(35_000),
+            "b".repeat(42_000)
+        )));
+        assert!(full.contains("Lines 2-3 of 4 total"));
+        fs::File::create(&path)
+            .await
+            .unwrap()
+            .set_len(MAX_FILE_BYTES + 1)
+            .await
+            .unwrap();
+        let err = tool
+            .execute(args, CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("32 MiB"));
     }
 
     #[tokio::test]

@@ -153,7 +153,14 @@ pub fn committed_tool_summary(
     let text = if content.len() <= 4000 && content.lines().count() <= 76 {
         content.to_owned()
     } else {
-        summarize(content)
+        // Three leading lines can be just the status, notice and stdout label.
+        // Keep the final diagnostics visible in both live and replayed output.
+        let front = &content[..content.floor_char_boundary(1950)];
+        let back = &content[content.ceil_char_boundary(content.len().saturating_sub(1950))..];
+        let head = front.lines().take(32).collect::<Vec<_>>().join("\n");
+        let mut tail = back.lines().rev().take(32).collect::<Vec<_>>();
+        tail.reverse();
+        format!("{head}\n…\n{}", tail.join("\n"))
     };
     Some(format!(
         "{} {}",
@@ -168,7 +175,8 @@ pub fn is_file_mutation(name: &str) -> bool {
 
 /// Shared by subscribers and replay. Only a committed success can carry a change.
 pub fn file_mutation_summary(name: &str, outcome: &ToolOutcome, content: &str) -> Option<String> {
-    use crate::tools::fs::diff::{MAX_BYTES, MAX_LINES};
+    const MAX_BYTES: usize = 4000;
+    const MAX_LINES: usize = 40;
     if !is_file_mutation(name) {
         return None;
     }
@@ -184,9 +192,42 @@ pub fn file_mutation_summary(name: &str, outcome: &ToolOutcome, content: &str) -
         && content.lines().count() <= MAX_LINES
     {
         content.to_owned()
+    } else if outcome.is_success()
+        && versioned
+        && let Some((at, _)) = content.match_indices('\n').nth(1)
+        && let Some(diff) = super::diff_excerpt(
+            &content[at + 1..],
+            MAX_BYTES.saturating_sub(at + 128),
+            MAX_LINES - 3,
+        )
+    {
+        let note = output_notice(content).unwrap_or("[diff truncated: selected changes only]");
+        format!("{}\n{diff}\n{note}", &content[..at])
     } else {
         summarize(content)
     })
+}
+
+fn output_notice(content: &str) -> Option<&str> {
+    content.lines().rev().find(|s| {
+        *s == "[truncated; full output unavailable]"
+            || s.strip_prefix("[truncated; read_output output_id=")
+                .and_then(|s| s.strip_suffix(']'))
+                .is_some_and(|id| {
+                    id.len() == 36 && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+                })
+    })
+}
+
+/// Keep the retrieval hint when a client collapses an already budgeted receipt.
+pub fn with_output_notice(content: &str, mut summary: String) -> String {
+    if let Some(note) = output_notice(content)
+        && !summary.contains(note)
+    {
+        summary.push('\n');
+        summary.push_str(note);
+    }
+    summary
 }
 
 fn history_summary(name: &str, content: &str) -> String {
@@ -201,13 +242,16 @@ fn history_summary(name: &str, content: &str) -> String {
             .nth(2)
             .is_some_and(|s| s.starts_with("Encoding: "))
     {
-        return summarize_lines(content.lines().take(2).chain(content.lines().skip(3)));
+        return with_output_notice(
+            content,
+            summarize_lines(content.lines().take(2).chain(content.lines().skip(3))),
+        );
     }
     summarize(content)
 }
 
 fn summarize(content: &str) -> String {
-    summarize_lines(content.lines())
+    with_output_notice(content, summarize_lines(content.lines()))
 }
 
 fn summarize_lines<'a>(mut lines: impl Iterator<Item = &'a str>) -> String {
@@ -238,6 +282,19 @@ mod tests {
         InMemoryEventStore, UserMessageIntent,
         ids::{MessageId, StepId, TurnId},
     };
+
+    #[test]
+    fn command_summary_keeps_exit_status_and_last_error_after_many_short_lines() {
+        let id = knuth_core::ids::ToolInvocationId::new();
+        let receipt = format!(
+            "Python exited with exit status: 7.\n[truncated; read_output output_id={id}]\nstdout:\n{}\nstderr:\ndetails",
+            "line\n".repeat(150)
+        );
+        let summary =
+            committed_tool_summary(id, "python_exec", &ToolOutcome::Error, &receipt).unwrap();
+        assert!(summary.contains("exit status: 7.") && summary.contains(&id.to_string()));
+        assert!(summary.ends_with("stderr:\ndetails") && summary.lines().count() < 76);
+    }
 
     #[tokio::test]
     async fn original_submissions_appear_at_turn_start_not_acceptance() {

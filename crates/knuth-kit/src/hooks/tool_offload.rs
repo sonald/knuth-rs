@@ -90,8 +90,21 @@ impl AfterToolUseHook for OutputOffloadHook {
                 .saturating_sub(knuth_agent::TOOL_ERROR_PREFIX.len());
         }
         let budget = config.max_bytes;
-        if !current.result.is_preview() && content.len() <= budget {
-            return Ok(AfterToolUseResult::pass_through());
+        if let Some(bytes) = current.result.full_output_len().filter(|n| *n <= budget) {
+            if !current.result.is_preview() {
+                return Ok(AfterToolUseResult::pass_through());
+            }
+            // The spool threshold is an implementation detail, not a second
+            // receipt limit for sessions with a larger configured budget.
+            let mut full = Vec::with_capacity(bytes);
+            if current.result.write_full_output(&mut full).await.is_ok()
+                && let Ok(text) = String::from_utf8(full)
+            {
+                return Ok(AfterToolUseResult {
+                    modified: Some(ToolResult::new(current.result.outcome.clone(), text)),
+                    additional_content: None,
+                });
+            }
         }
 
         let name = current.tool_call.name.as_str();
@@ -114,7 +127,13 @@ impl AfterToolUseHook for OutputOffloadHook {
         let text = if matches!(name, "list_dir" | "glob" | "grep")
             && current.result.outcome.is_success()
         {
-            page(content, budget, saved)
+            let offset = current
+                .tool_call
+                .arguments
+                .get("offset")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(1);
+            page(content, offset, budget, saved)
         } else {
             None
         }
@@ -127,22 +146,49 @@ impl AfterToolUseHook for OutputOffloadHook {
     }
 }
 
-// A saved page keeps its original cursor. Never split a path or emit partial JSON.
-fn page(content: &str, budget: usize, saved: Option<ToolInvocationId>) -> Option<String> {
+// A search cursor counts whole rows. Never expose a partial path or skip a
+// result just because a custom model budget is smaller than the search page.
+fn page(
+    content: &str,
+    offset: u64,
+    budget: usize,
+    saved: Option<ToolInvocationId>,
+) -> Option<String> {
     let mut page: serde_json::Value = serde_json::from_str(content).ok()?;
-    let rows = page.get_mut("results")?.as_array_mut()?;
-    rows.clear();
+    let rows = std::mem::take(page.get_mut("results")?.as_array_mut()?);
     page["incomplete"] = "page truncated".into();
     if let Some(id) = saved {
         page["read_output"] = serde_json::json!({"output_id":id});
     }
-    let result = page.to_string();
-    if result.len() <= budget {
-        Some(result)
-    } else {
+    let mut result = page.to_string();
+    if result.len() > budget {
+        if let Some(id) = saved {
+            let compact = serde_json::json!({"read_output":{"output_id":id}}).to_string();
+            if compact.len() <= budget {
+                return Some(compact);
+            }
+        }
         let marker = r#"{"incomplete":"page truncated"}"#;
-        (marker.len() <= budget).then(|| marker.into())
+        return Some(if marker.len() <= budget {
+            marker.into()
+        } else if budget >= 2 {
+            "{}".into()
+        } else {
+            String::new()
+        });
     }
+    // When even one row cannot fit, read_output gives the intact page and
+    // the original next_offset continues from there.
+    for (i, row) in rows.into_iter().enumerate() {
+        page["results"].as_array_mut()?.push(row);
+        page["next_offset"] = offset.saturating_add(i as u64 + 1).into();
+        let candidate = page.to_string();
+        if candidate.len() > budget {
+            break;
+        }
+        result = candidate;
+    }
+    Some(result)
 }
 
 fn excerpt(name: &str, text: &str, cfg: &OffloadConfig, saved: Option<ToolInvocationId>) -> String {
@@ -209,6 +255,17 @@ fn excerpt(name: &str, text: &str, cfg: &OffloadConfig, saved: Option<ToolInvoca
         let err = stream_excerpt(err, cfg, err_bytes);
         return format!("{header}{note}\nstdout:\n{out}\nstderr:\n{err}");
     }
+    if knuth_agent::is_file_mutation(name)
+        && cfg.strategy == TruncationStrategy::HeadTail
+        && cfg.head_lines.min(cfg.tail_lines) > 0
+        && let Some(diff) = knuth_agent::diff_excerpt(
+            body,
+            remaining - 1,
+            cfg.head_lines.saturating_add(cfg.tail_lines),
+        )
+    {
+        return format!("{header}{diff}\n{note}");
+    }
     let (head, tail) = ends(body, cfg, remaining - 2);
     format!("{header}{head}\n{note}\n{tail}")
 }
@@ -261,25 +318,8 @@ mod tests {
     use ai::ToolCall;
     use knuth_core::ids::{SessionId, ToolInvocationId};
     use serde_json::Map;
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
     use tokio_util::sync::CancellationToken;
-
-    struct TempDir(PathBuf);
-    impl TempDir {
-        fn new() -> Self {
-            let path = std::env::temp_dir().join(format!("knuth-test-{}", uuid::Uuid::new_v4()));
-            std::fs::create_dir_all(&path).unwrap();
-            Self(path)
-        }
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
 
     fn test_context(session_dir: PathBuf, invocation_id: Option<ToolInvocationId>) -> HookContext {
         HookContext {
@@ -305,7 +345,7 @@ mod tests {
 
     #[tokio::test]
     async fn versioned_reads_keep_metadata_for_every_offload_strategy() {
-        let dir = TempDir::new();
+        let dir = tempfile::tempdir().unwrap();
         for strategy in [
             TruncationStrategy::Head,
             TruncationStrategy::Tail,
@@ -338,7 +378,7 @@ mod tests {
 
     #[tokio::test]
     async fn bounded_changes_keep_versions_and_changed_lines_for_every_strategy() {
-        let dir = TempDir::new();
+        let dir = tempfile::tempdir().unwrap();
         let header = format!("Edited test\nVersion: sha256:{}\n", "f".repeat(64));
         for strategy in [
             TruncationStrategy::Head,
@@ -377,7 +417,7 @@ mod tests {
 
     #[tokio::test]
     async fn output_budget_includes_the_marker_and_covers_failed_commands() {
-        let dir = TempDir::new();
+        let dir = tempfile::tempdir().unwrap();
         let hook = OutputOffloadHook::new(OffloadConfig::default());
         for outcome in [ToolOutcome::ExecSuccess, ToolOutcome::Error] {
             let id = ToolInvocationId::new();
@@ -407,7 +447,7 @@ mod tests {
             max_bytes: 100,
             ..Default::default()
         });
-        let temp_dir = TempDir::new();
+        let temp_dir = tempfile::tempdir().unwrap();
         let ctx = test_context(temp_dir.path().to_path_buf(), None);
         let view = test_view(ToolOutcome::ExecSuccess, "short output".into());
 
@@ -418,7 +458,7 @@ mod tests {
     #[tokio::test]
     async fn strategies_bound_utf8_lines_and_tiny_budgets() {
         use TruncationStrategy::*;
-        let dir = TempDir::new();
+        let dir = tempfile::tempdir().unwrap();
         let ctx = test_context(dir.path().into(), None);
         let long = format!(
             "first\nsecond\nthird\n{}\nlast-but-one\nlast",
@@ -464,7 +504,7 @@ mod tests {
 
     #[tokio::test]
     async fn disk_failure_does_not_change_outcome_or_claim_an_archive() {
-        let dir = TempDir::new();
+        let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("offload"), "blocked").unwrap();
         let ctx = test_context(dir.path().into(), Some(ToolInvocationId::new()));
         let hook = OutputOffloadHook::new(OffloadConfig::default());
@@ -476,7 +516,7 @@ mod tests {
 
     #[tokio::test]
     async fn saved_page_always_stays_json() {
-        let dir = TempDir::new();
+        let dir = tempfile::tempdir().unwrap();
         let id = ToolInvocationId::new();
         let ctx = test_context(dir.path().into(), Some(id));
         let content = serde_json::json!({"next_offset":2,"incomplete":null,"skipped":0,"results":[{"path":"长".repeat(400)}]}).to_string();
@@ -496,6 +536,20 @@ mod tests {
         );
     }
 
+    #[test]
+    fn smaller_budget_advances_only_past_visible_search_rows() {
+        let content = serde_json::json!({"next_offset":null,"incomplete":null,"skipped":0,
+            "results":[{"path":"first"},{"path":"大".repeat(400)}]})
+        .to_string();
+        for saved in [Some(ToolInvocationId::new()), None] {
+            let output = page(&content, 7, 256, saved).unwrap();
+            let visible: serde_json::Value = serde_json::from_str(&output).unwrap();
+            assert_eq!(visible["results"], serde_json::json!([{"path":"first"}]));
+            assert_eq!(visible["next_offset"], 8);
+            assert_eq!(visible["read_output"].is_object(), saved.is_some());
+        }
+    }
+
     #[tokio::test]
     async fn save_original_and_idempotency_via_disk() {
         let config = OffloadConfig {
@@ -506,7 +560,7 @@ mod tests {
             ..Default::default()
         };
         let hook = OutputOffloadHook::new(config);
-        let temp_dir = TempDir::new();
+        let temp_dir = tempfile::tempdir().unwrap();
         let invocation_id = ToolInvocationId::new();
         let ctx = test_context(temp_dir.path().to_path_buf(), Some(invocation_id));
 
@@ -548,7 +602,7 @@ mod tests {
     #[tokio::test]
     async fn spooled_commands_keep_both_streams_and_retrieve_the_middle_on_success_and_error() {
         use knuth_agent::{AgentTool, BashTool, PythonTool};
-        let dir = TempDir::new();
+        let dir = tempfile::tempdir().unwrap();
         let hook = OutputOffloadHook::new(OffloadConfig::default());
         for (tool, key) in [
             (&BashTool {} as &dyn AgentTool, "command"),
@@ -606,6 +660,31 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn custom_budget_larger_than_spool_threshold_preserves_inline_text() {
+        use knuth_agent::{AgentTool, BashTool};
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path().into(), Some(ToolInvocationId::new()));
+        let mut view = test_view(ToolOutcome::ExecSuccess, String::new());
+        view.result = BashTool {}
+            .execute(
+                Map::from_iter([("command".into(), "printf '%070000d' 0".into())]),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(view.result.is_preview());
+        let bytes = view.result.full_output_len().unwrap();
+        let hook = OutputOffloadHook::new(OffloadConfig {
+            max_bytes: bytes,
+            ..Default::default()
+        });
+        let result = hook.transform(&ctx, &view).await.unwrap().modified.unwrap();
+        assert_eq!(result.content.len(), bytes);
+        assert!(!result.is_preview() && result.content.contains(&"0".repeat(70000)));
+        assert!(!dir.path().join("offload").exists());
     }
 
     #[test]

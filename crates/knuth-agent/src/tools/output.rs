@@ -4,7 +4,7 @@ use knuth_core::ToolOutcome;
 use std::{io, sync::Arc};
 use tokio::{
     fs::File,
-    io::{AsyncSeekExt, AsyncWriteExt},
+    io::{AsyncSeekExt, AsyncWrite, AsyncWriteExt},
     sync::Mutex,
 };
 
@@ -19,7 +19,15 @@ pub(super) struct OutputCollector {
 }
 
 impl OutputCollector {
-    pub(super) async fn push(&mut self, text: &str) {
+    pub(super) async fn push(&mut self, mut text: &str) {
+        while !text.is_empty() {
+            let (chunk, rest) = text.split_at(text.floor_char_boundary(8192));
+            self.append(chunk).await;
+            text = rest;
+        }
+    }
+
+    async fn append(&mut self, text: &str) {
         let old = self.len;
         self.len = old.saturating_add(text.len());
         if self.len > 2 * WINDOW {
@@ -57,13 +65,20 @@ impl OutputCollector {
         self.text.replace_range(left..right, "\n… [truncated] …\n");
     }
 
+    pub(super) fn bound_pair(&mut self, other: &mut Self) {
+        if self.len.saturating_add(other.len) > MAX_BYTES {
+            self.spill = None;
+            other.spill = None;
+        }
+    }
+
     pub(super) fn preview(&self) -> String {
         let text = self.text.trim_end();
         let last = &text[text.ceil_char_boundary(text.len().saturating_sub(256))..];
         last.split_whitespace().collect::<Vec<_>>().join(" ")
     }
 
-    async fn copy_to(&mut self, dest: &mut File) -> io::Result<()> {
+    async fn copy_to(&mut self, dest: &mut (impl AsyncWrite + Unpin)) -> io::Result<()> {
         if let Some(file) = &mut self.spill {
             file.flush().await?;
             file.rewind().await?;
@@ -80,7 +95,7 @@ impl OutputCollector {
 #[derive(Debug)]
 pub(super) enum Capture {
     Unavailable,
-    Spilled(Mutex<Vec<(String, OutputCollector)>>),
+    Spilled(usize, Mutex<Vec<(String, OutputCollector)>>),
 }
 
 impl ToolResult {
@@ -104,7 +119,7 @@ impl ToolResult {
         let capture = if !available || total > MAX_BYTES {
             Some(Arc::new(Capture::Unavailable))
         } else if parts.iter().any(|(_, p)| p.spill.is_some()) {
-            Some(Arc::new(Capture::Spilled(Mutex::new(parts))))
+            Some(Arc::new(Capture::Spilled(total, Mutex::new(parts))))
         } else {
             None
         };
@@ -119,13 +134,22 @@ impl ToolResult {
         self.capture.is_some()
     }
 
+    /// Size in bytes before previewing, if the complete text is available.
+    pub fn full_output_len(&self) -> Option<usize> {
+        match self.capture.as_deref() {
+            Some(Capture::Unavailable) => None,
+            Some(Capture::Spilled(bytes, _)) => Some(*bytes),
+            None => Some(self.content.len()),
+        }
+    }
+
     /// Copy the exact text, including stream labels, or fail without claiming completeness.
-    pub async fn write_full_output(&self, dest: &mut File) -> io::Result<()> {
+    pub async fn write_full_output(&self, dest: &mut (impl AsyncWrite + Unpin)) -> io::Result<()> {
         match self.capture.as_deref() {
             Some(Capture::Unavailable) => {
                 Err(io::Error::other("incomplete or oversized tool output"))
             }
-            Some(Capture::Spilled(parts)) => {
+            Some(Capture::Spilled(_, parts)) => {
                 for (prefix, part) in parts.lock().await.iter_mut() {
                     dest.write_all(prefix.as_bytes()).await?;
                     part.copy_to(dest).await?;

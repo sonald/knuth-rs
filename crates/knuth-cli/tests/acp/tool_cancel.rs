@@ -108,7 +108,8 @@ async fn acp_v2_cancel_running_bash_after_live_output_then_continue() {
         .await
         .tools(&[(
             "bash",
-            json!({"command":"echo already-running; sleep 30; touch should-not-finish"}),
+            // Wait for output *after* the anonymous spool is in use.
+            json!({"command":"printf '%080000d' 0; echo already-running; sleep 30; touch should-not-finish"}),
         )])
         .await;
     let permission = editor.permission().await;
@@ -130,6 +131,8 @@ async fn acp_v2_cancel_running_bash_after_live_output_then_continue() {
     assert_eq!(editor.result(4).await, json!({}));
     let stopped = editor.until(|m| update(m)["status"] == "cancelled").await;
     assert_eq!(update(&stopped)["toolCallId"], *id);
+    let receipt = update(&stopped)["rawOutput"].as_str().unwrap();
+    assert!(receipt.len() <= 4000 && !receipt.contains("output_id"));
     let mut model = Model::next(&listener).await;
     model.text("Stopped the command.").await;
     model.finish().await;

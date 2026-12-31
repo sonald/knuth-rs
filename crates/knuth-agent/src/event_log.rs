@@ -1,3 +1,5 @@
+mod diff;
+pub use diff::diff_excerpt;
 pub(crate) mod execution;
 mod recovery;
 mod step_tools;
@@ -6,7 +8,7 @@ mod transcript;
 pub use recovery::*;
 pub use transcript::{
     InputEcho, ResumeTranscript, TranscriptEntry, committed_tool_summary, file_mutation_summary,
-    is_file_mutation,
+    is_file_mutation, with_output_notice,
 };
 
 use ai::{Message, ToolResultMessage, ToolResultRole, UserContentBlock, UserMessage, UserRole};
