@@ -62,6 +62,7 @@ async fn acp_v2_cancel_one_permission_ignores_late_allow_and_keeps_sibling() {
     assert_eq!(update(&complete)["toolCallId"], sibling["toolCallId"]);
     let mut model = Model::next(&listener).await;
     assert!(model.body["messages"].to_string().contains("cancelled"));
+    assert!(model.body["messages"].to_string().contains("run both"));
     model.text("Only one command ran.").await;
     model.finish().await;
     assert_eq!(editor.state(&sid, "idle").await["stopReason"], "end_turn");

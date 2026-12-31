@@ -385,33 +385,81 @@ impl PendingInputs {
     }
 }
 
-/// Conversation projection rebuilt by replaying events; the messages sent to
-/// the model on the next step are exactly what this projection contains.
+/// Keep the full conversation for replay and tool evidence. An interrupted
+/// request must not become an unanswered instruction in the next model step.
 #[derive(Debug, Default)]
 pub(crate) struct ConversationState {
     messages: Vec<Message>,
     system_prompt: Option<String>,
+    active_prompt: Option<(TurnId, usize)>,
+    cancelled_prompts: Vec<usize>,
 }
 
 impl ConversationState {
+    pub(crate) fn model_messages(&self) -> Vec<Message> {
+        let mut messages = self.messages.clone();
+        for &index in &self.cancelled_prompts {
+            if let Message::User(user) = &mut messages[index] {
+                user.content = ai::UserContent::Text(
+                    "[Previous request cancelled. Do not continue it.]".into(),
+                );
+            }
+        }
+        messages
+    }
+
+    fn cancel_prompt(&mut self) {
+        if let Some((_, index)) = self.active_prompt.take() {
+            self.cancelled_prompts.push(index);
+        }
+    }
+
     fn add_message(&mut self, message: Message) {
         self.messages.push(message);
     }
 
     fn apply_event(&mut self, event: &StoredEvent) {
         match &event.event {
+            AgentEvent::SessionStarted { .. } | AgentEvent::SessionEnded { .. } => {
+                // An unconfirmed turn after process loss is not a cancellation.
+                self.active_prompt = None;
+            }
             AgentEvent::ModelStepEnded {
-                reason:
-                    ModelStepEndReason::Success
-                    | ModelStepEndReason::Length
-                    | ModelStepEndReason::ToolUse,
-                assistant_message: Some(assistant_message),
+                reason,
+                assistant_message,
                 ..
             } => {
-                self.add_message(Message::Assistant(assistant_message.clone()));
+                match reason {
+                    ModelStepEndReason::Cancelled => return self.cancel_prompt(),
+                    ModelStepEndReason::Error(_) => {
+                        self.active_prompt = None;
+                        return;
+                    }
+                    ModelStepEndReason::Success | ModelStepEndReason::Length => {
+                        self.active_prompt = None;
+                    }
+                    ModelStepEndReason::ToolUse => {}
+                }
+                if let Some(message) = assistant_message {
+                    self.add_message(Message::Assistant(message.clone()));
+                }
+            }
+            AgentEvent::AgentTurnEnded { turn_id } => {
+                // Stopping during context preparation or a tool batch ends the
+                // turn without a final model step. Individual tool cancellations
+                // still continue to a model step before the turn ends.
+                if self
+                    .active_prompt
+                    .is_some_and(|(active, _)| active == *turn_id)
+                {
+                    self.cancel_prompt();
+                }
             }
             AgentEvent::AgentTurnStarted { content, .. }
             | AgentEvent::UserMessageCommitted { content, .. } => {
+                if let AgentEvent::AgentTurnStarted { turn_id, .. } = &event.event {
+                    self.active_prompt = Some((*turn_id, self.messages.len()));
+                }
                 self.add_message(Message::User(UserMessage {
                     role: UserRole::User,
                     content: content.clone(),
@@ -572,6 +620,49 @@ mod tests {
             live.pending.queue.len(),
             replay.step_tools.check_recovery().is_ok(),
         )
+    }
+
+    #[tokio::test]
+    async fn stopped_before_the_first_step_is_distinct_from_a_lost_process() {
+        let mut log = mk_log();
+        for (text, stopped) in [
+            ("lost work", false),
+            ("withdrawn task", true),
+            ("current", false),
+        ] {
+            log.commit(AgentEvent::SessionStarted {
+                session_id: Default::default(),
+            })
+            .await
+            .unwrap();
+            let turn_id = TurnId::new();
+            log.commit(AgentEvent::AgentTurnStarted {
+                turn_id,
+                trigger_message_ids: vec![MessageId::new()],
+                content: ai::UserContent::Text(text.into()),
+                submission: None,
+            })
+            .await
+            .unwrap();
+            if stopped {
+                log.commit(AgentEvent::AgentTurnEnded { turn_id })
+                    .await
+                    .unwrap();
+            }
+        }
+        let sent = serde_json::to_value(log.conversation().model_messages()).unwrap();
+        assert_eq!(sent[0]["content"], "lost work");
+        assert_ne!(sent[1]["content"], "withdrawn task");
+        assert_eq!(sent[2]["content"], "current");
+        log.recover().await.unwrap();
+        assert_eq!(
+            serde_json::to_value(log.conversation().model_messages()).unwrap(),
+            sent
+        );
+        assert_eq!(
+            serde_json::to_value(log.messages()).unwrap()[1]["content"],
+            "withdrawn task"
+        );
     }
 
     #[tokio::test]

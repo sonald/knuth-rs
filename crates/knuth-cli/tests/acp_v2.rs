@@ -118,7 +118,9 @@ async fn acp_v2_confirm_effective_changes_reject_stale_options_and_cancel_held_r
     std::fs::create_dir(&project).unwrap();
     let mut editor = Editor::start(dir, &listener, "auto").await;
     let sid = editor.create(2, &project).await;
-    editor.prompt(3, &sid, "write", "original").await;
+    editor
+        .prompt(3, &sid, "write OLD_CANCELLED_INSTRUCTION", "original")
+        .await;
     editor.result(3).await;
     editor.state(&sid, "running").await;
     let model = Model::next(&listener).await;
@@ -213,6 +215,16 @@ async fn acp_v2_confirm_effective_changes_reject_stale_options_and_cancel_held_r
         )
     );
     assert!(!project.join("cancelled").exists());
+    editor.prompt(8, &sid, "New task", "new").await;
+    editor.result(8).await;
+    let mut next = Model::next(&listener).await;
+    let sent = next.body["messages"].to_string();
+    assert!(sent.contains("New task") && !sent.contains("OLD_CANCELLED_INSTRUCTION"));
+    // The cancellation cannot erase evidence of the tools that ran.
+    assert!(sent.contains("edited") && sent.contains("tool_result"));
+    next.text("OK").await;
+    next.finish().await;
+    editor.state(&sid, "idle").await;
     editor.close(7, &sid).await;
     editor.eof().await;
 }
@@ -362,7 +374,8 @@ async fn acp_v2_fifo_and_cancel_barriers_are_per_session() {
     editor.result(10).await;
     editor.state(&a, "running").await;
     let after = Model::next(&listener).await;
-    assert!(after.body["messages"].to_string().contains("after"));
+    let sent = after.body["messages"].to_string();
+    assert!(sent.contains("after") && sent.contains("second") && !sent.contains("third"));
     editor
         .request(11, "session/list", json!({"cwd":other}))
         .await;
@@ -383,6 +396,30 @@ async fn acp_v2_fifo_and_cancel_barriers_are_per_session() {
     assert_eq!(error["error"]["code"], -32002);
     assert_eq!(error["error"]["data"]["sessionId"], a);
     editor.close(14, &b).await;
+    editor.eof().await;
+
+    let mut editor = Editor::start(root, &listener, "read-only").await;
+    editor
+        .request(
+            2,
+            "session/resume",
+            json!({
+                "sessionId":a,"cwd":root,"replayFrom":{"type":"start"}
+            }),
+        )
+        .await;
+    editor.result(2).await;
+    let replay = json!(editor.seen).to_string();
+    assert!(replay.contains("third") && replay.contains("after"));
+    editor.prompt(3, &a, "current question", "new-key").await;
+    editor.result(3).await;
+    let mut next = Model::next(&listener).await;
+    let sent = next.body["messages"].to_string();
+    assert!(sent.contains("current question") && sent.contains("second"));
+    assert!(!sent.contains("third") && !sent.contains("after"));
+    next.text("OK").await;
+    next.finish().await;
+    editor.state(&a, "idle").await;
     editor.eof().await;
 }
 

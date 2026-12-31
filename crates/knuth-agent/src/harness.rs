@@ -726,7 +726,7 @@ impl AgentActor {
     fn assemble_context(&self) -> ai::Context {
         ai::Context {
             system_prompt: Some(self.log.system_prompt().to_string()),
-            messages: self.log.messages().to_vec(),
+            messages: self.log.conversation().model_messages(),
             tools: Some(self.config.policy_engine.schemas()),
         }
     }

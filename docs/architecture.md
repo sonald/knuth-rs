@@ -12,6 +12,8 @@
 
 ## 输入与客户端
 
+整轮取消后，后续模型上下文用取消说明替代那一轮的用户指令，避免模型将未答复的指令与下一轮合并执行。依据已提交的模型取消或在准备上下文、执行工具期间结束的回合判断。保留工具调用和回执配对、原始会话及重放。取消单个工具不撤销整轮，进程丢失也不推定为主动取消。
+
 旧版可能已把空输入或损坏的图片提交到会话，每轮重发都会被模型拒绝。默认[历史处理 Hook](../crates/knuth-kit/src/hooks/history.rs) 只在构建模型请求时用说明替代这类旧消息，连同失去附件的指令一起略过。有效图片旁的空白块单独略过。保留原始事件、回显、重试回执和当前输入。
 
 [Actor](../crates/knuth-agent/src/harness.rs) 入队前分配 MessageId，提交 `MessageAccepted` 后确认接收。未消费输入可按 ID 撤回。启动 Turn 时，Loop 的 [InputPolicy](../crates/knuth-agent/src/hooks/types.rs) 取 FIFO 前缀，默认合并距首条不超过五秒的已排队普通输入，不额外等五秒。保留原文、ID 和 accepted_at，`AgentTurnStarted` 记录 trigger_message_ids 和有效消息，重放不重新归并。调度失败单独记录，后续输入可继续。
