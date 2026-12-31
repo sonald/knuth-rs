@@ -2,6 +2,27 @@
 use knuth_core::{AgentEvent, EventStore, SqliteEventStore, ids::SessionId};
 use std::{fs, process::Command};
 
+#[test]
+fn oneshot_provider_errors_fail_the_process_and_print_once() {
+    let home = tempfile::tempdir().unwrap();
+    for model in ["openai/gpt-6.2-sol", "anthropic/claude-sonnet-5-6"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_knuth-cli"))
+            .current_dir(home.path())
+            .env_clear()
+            .env("HOME", home.path())
+            .env("XDG_CONFIG_HOME", home.path())
+            .env("APPDATA", home.path())
+            .env("KNUTH_BASE_URL", "http://127.0.0.1:1")
+            .args(["-m", model, "chat", "-p", "hello"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("API_KEY"), "{stderr}");
+        assert_eq!(stderr.matches("LLM error").count(), 1, "{stderr}");
+        assert!(!output.status.success(), "{model}: {output:?}");
+    }
+}
+
 #[tokio::test]
 async fn resume_requires_a_committed_prompt_and_never_replaces_it() {
     let id = SessionId::new();

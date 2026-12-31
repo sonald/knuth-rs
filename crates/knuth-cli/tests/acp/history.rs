@@ -3,6 +3,52 @@ use crate::fixture;
 use serde_json::json;
 
 #[tokio::test]
+async fn resumed_pipe_keeps_failed_exit_status_but_finishes_later_lines() {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+
+    let (home, listener) = fixture().await;
+    let dir = home.path();
+    let mut editor = Editor::start(dir, &listener, "read-only").await;
+    let sid = editor.create(2, dir).await;
+    editor.close(3, &sid).await;
+    editor.eof().await;
+
+    // The next process must not inherit an earlier model failure. A failed
+    // tool followed by a successful model step is a recovered turn.
+    for with_failure in [true, false] {
+        let mut child = super::cli(dir, &listener, "read-only")
+            .args(["chat", "--resume", sid.as_str().unwrap()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        if with_failure {
+            stdin.write_all(b"first\n").await.unwrap();
+            drop(Model::next(&listener).await); // EOF before message_stop.
+        }
+        stdin.write_all(b"second\n").await.unwrap();
+        drop(stdin);
+        Model::next(&listener)
+            .await
+            .tools(&[("read_file", json!({"path":"missing.txt"}))])
+            .await;
+        let mut model = Model::next(&listener).await;
+        assert!(model.body.to_string().contains("\"is_error\":true"));
+        model.text("recovered").await;
+        model.finish().await;
+        let out = tokio::time::timeout(super::WAIT, child.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&out.stdout).contains("recovered"));
+        assert_eq!(out.status.success(), !with_failure, "{out:?}");
+    }
+}
+
+#[tokio::test]
 async fn acp_v2_user_titles_survive_prompts_close_and_restart() {
     let (home, listener) = fixture().await;
     let dir = home.path();

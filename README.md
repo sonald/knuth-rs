@@ -31,5 +31,6 @@ knuth-cli chat
 - 用 `/help` 查快捷键，`/st` 加 Tab 补全 `/status`，查看当前目录、模型、权限和会话 ID。`/tools` 与 `/skills` 列出本次可见的工具和技能。`/usage` 显示已报告的累计 token。
 - Ctrl+C 中断当前任务，已发生的文件修改或命令副作用可能保留。空输入框按 Ctrl+D 退出。退出前检查排队消息，旧输入可能在恢复后提交新消息时先执行。
 - 交互会话默认保存到本机。在原目录用 `knuth-cli sessions --search login -n 5` 按 ID 或首条输入查找，显式加 `--preview` 显示首条输入摘要。用 `knuth-cli chat --resume <ID>` 恢复，启动前检查本次权限配置。
+- `chat -p` 和管道输入遇到模型请求失败时以非零状态退出。管道仍会处理后续行，后续成功不会覆盖之前的失败。同一轮中工具失败后模型继续并正常回答，仍算成功。
 
 更多用法见 `knuth-cli chat --help` 和 `knuth-cli sessions --help`。参与开发前请读[开发约定](AGENTS.md)、[架构取舍](docs/architecture.md)和[当前进度](docs/progress.md)。

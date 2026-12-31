@@ -5,6 +5,7 @@ use std::{
     collections::HashMap,
     io::{self, BufRead, IsTerminal, Write},
     path::PathBuf,
+    process::ExitCode,
     time::Duration,
 };
 
@@ -96,7 +97,7 @@ enum Commands {
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() -> Result<ExitCode> {
     let args = Args::parse();
     let acp = matches!(args.commands, Commands::Acp);
     // An editor can start us in an arbitrary project. Do not let a project
@@ -143,18 +144,11 @@ async fn main() -> Result<()> {
             if args.print_config {
                 print_effective_config(&user_settings);
             }
-            match input {
-                Some(input) => {
-                    oneshot(input, images.unwrap_or_default(), user_settings)
-                        .await
-                        .inspect_err(|_| status::report("error"))?;
-                }
-                None => {
-                    chat_loop(user_settings, resume, model, config, args.output_style)
-                        .await
-                        .inspect_err(|_| status::report("error"))?;
-                }
+            return match input {
+                Some(input) => oneshot(input, images.unwrap_or_default(), user_settings).await,
+                None => chat_loop(user_settings, resume, model, config, args.output_style).await,
             }
+            .inspect_err(|_| status::report("error"));
         }
         Commands::Sessions {
             preview,
@@ -164,7 +158,7 @@ async fn main() -> Result<()> {
             sessions::list_sessions(preview, search.as_deref(), limit).await?;
         }
     }
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 fn build_environment(workspace: &std::path::Path) -> String {
@@ -559,14 +553,14 @@ impl Drop for CliRenderer {
 async fn run_turn(
     session: &mut AgentSession,
     subscription: &mut AgentSubscription,
-    pipe_input: Option<MessageId>,
+    pipe_input: MessageId,
     settings: &UserSettings,
-) -> Result<()> {
+) -> Result<ExitCode> {
     status::report("working");
     let mut outcome = "done";
     let mut cancel_requested = false;
     let mut renderer = CliRenderer::new(settings.output_style);
-    let mut pipe_turn = pipe_input.map(pipe::PipeTurn::new);
+    let mut pipe_turn = pipe::PipeTurn::new(pipe_input);
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
@@ -583,7 +577,7 @@ async fn run_turn(
                 let Some(event) = maybe_event else {
                     anyhow::bail!("event stream closed unexpectedly");
                 };
-                if let Some(target) = &mut pipe_turn && !target.includes(&event)? {
+                if !pipe_turn.includes(&event)? {
                     continue;
                 }
                 status::observe(&event, &mut outcome);
@@ -594,22 +588,32 @@ async fn run_turn(
                 ) {
                     println!();
                     status::report(if cancel_requested { "idle" } else { outcome });
-                    return Ok(());
+                    // The renderer already printed the error. Preserve the
+                    // status without printing it again or skipping close().
+                    return Ok(if outcome == "error" {
+                        ExitCode::FAILURE
+                    } else {
+                        ExitCode::SUCCESS
+                    });
                 }
             }
         }
     }
 }
 
-async fn oneshot(input: String, images: Vec<String>, user_settings: UserSettings) -> Result<()> {
+async fn oneshot(
+    input: String,
+    images: Vec<String>,
+    user_settings: UserSettings,
+) -> Result<ExitCode> {
     let (mut session, mut subscription, _, _) =
         build_session(&user_settings, SessionMode::CreateInMemory).await?;
 
-    session.submit_input(input, images).await?;
-    run_turn(&mut session, &mut subscription, None, &user_settings).await?;
+    let id = session.submit_input(input, images).await?;
+    let status = run_turn(&mut session, &mut subscription, id, &user_settings).await?;
 
     session.close().await?;
-    Ok(())
+    Ok(status)
 }
 
 fn resume_report(
@@ -677,7 +681,8 @@ async fn chat_loop(
     model: Option<String>,
     config: Option<PathBuf>,
     style: Option<OutputStyle>,
-) -> Result<()> {
+) -> Result<ExitCode> {
+    let mut exit = ExitCode::SUCCESS;
     let interactive = io::stdin().is_terminal() && io::stdout().is_terminal();
     let mode = SessionMode::for_chat(resume, interactive);
     let (mut session, mut subscription, transcript, client) =
@@ -709,12 +714,16 @@ async fn chat_loop(
                 continue;
             }
             let id = session.submit_input(line, vec![]).await?;
-            run_turn(&mut session, &mut subscription, Some(id), &user_settings).await?;
+            if run_turn(&mut session, &mut subscription, id, &user_settings).await?
+                == ExitCode::FAILURE
+            {
+                exit = ExitCode::FAILURE;
+            }
         }
     }
 
     session.close().await?;
-    Ok(())
+    Ok(exit)
 }
 
 fn print_effective_config(settings: &UserSettings) {
