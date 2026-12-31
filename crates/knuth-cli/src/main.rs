@@ -28,7 +28,7 @@ use knuth_kit::skill::SkillSet;
 use output::{OutputStyle, format_tool_finished, format_tool_running};
 
 use clap::{Parser, Subcommand};
-use crossterm::style::Stylize;
+use crossterm::style::{StyledContent, Stylize};
 use serde_json::Value;
 use tracing::{debug, info};
 use tracing_subscriber::EnvFilter;
@@ -329,6 +329,7 @@ struct CliRenderer {
     tools: HashMap<String, InFlightTool>,
     commands: HashMap<knuth_core::ids::ToolInvocationId, CommandSpinner>,
     style: OutputStyle,
+    stdout_is_terminal: bool,
 }
 
 /// How many characters of the in-progress thinking text are shown next to the
@@ -344,6 +345,7 @@ impl CliRenderer {
             tools: HashMap::new(),
             commands: HashMap::new(),
             style,
+            stdout_is_terminal: io::stdout().is_terminal(),
         }
     }
 
@@ -359,9 +361,13 @@ impl CliRenderer {
         spinner
     }
 
-    fn print(&self, text: impl std::fmt::Display) {
+    fn print(&self, text: StyledContent<impl std::fmt::Display>) {
         self.progress.suspend(|| {
-            print!("{text}");
+            if self.stdout_is_terminal {
+                print!("{text}");
+            } else {
+                print!("{}", text.content());
+            }
             let _ = io::stdout().flush();
         });
     }
@@ -380,7 +386,7 @@ impl CliRenderer {
                 self.print(delta.as_str().green());
             }
             LiveEvent::AssistantMessageTextCompleted { .. } => {
-                self.print('\n');
+                self.print('\n'.stylize());
             }
             LiveEvent::AssistantMessageThinkingStarted { .. } => {
                 self.thinking_content.clear();

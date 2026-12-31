@@ -1048,6 +1048,29 @@ async fn acp_v2_changing_mode_revokes_pending_grants_and_applies_before_active_r
     editor.eof().await;
 }
 
+#[tokio::test]
+async fn redirected_oneshot_preserves_streamed_json() {
+    use tokio::time::{Duration, timeout};
+
+    let (home, listener) = fixture().await;
+    let child = acp::cli(home.path(), &listener, "read-only")
+        .args(["chat", "-p", "Output JSON"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut model = Model::next(&listener).await;
+    model.text("{\"ticket\":\"AB-").await;
+    model.delta("123\"}").await;
+    model.finish().await;
+    let result = timeout(Duration::from_secs(10), child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(result.status.success());
+    let stdout = String::from_utf8(result.stdout).unwrap();
+    assert_eq!(stdout.trim_end(), r#"{"ticket":"AB-123"}"#);
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn acp_v2_edit_test_and_continue_in_both_terminal_and_editor() {
@@ -1154,18 +1177,17 @@ async fn acp_v2_edit_test_and_continue_in_both_terminal_and_editor() {
     let mut model = Model::next(&listener).await;
     let context = model.body["messages"].to_string();
     assert!(context.contains("Explain the change") && context.contains("both limits verified"));
-    model.text("Ten is now allowed.").await;
+    model.text("Ten is ").await;
+    model.delta("now allowed.").await;
     model.finish().await;
     let result = timeout(Duration::from_secs(10), chat.wait_with_output())
         .await
         .unwrap()
         .unwrap();
     assert!(result.status.success());
-    assert!(
-        String::from_utf8(result.stdout)
-            .unwrap()
-            .contains("Ten is now allowed.")
-    );
+    let stdout = String::from_utf8(result.stdout).unwrap();
+    assert!(stdout.contains("Ten is now allowed."), "{stdout:?}");
+    assert!(!stdout.contains('\x1b'));
 
     let mut editor = Editor::start(&dir, &listener, "ask").await;
     editor
