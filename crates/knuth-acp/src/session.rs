@@ -440,7 +440,7 @@ impl Session {
         }
     }
 
-    fn prompt(&mut self, request: s::PromptRequest, reply: PromptReply) -> Result<()> {
+    async fn prompt(&mut self, request: s::PromptRequest, reply: PromptReply) -> Result<()> {
         // Look up receipts before model-dependent validation. A retry of an
         // image input stays valid if we reopened with a text-only model.
         if let Some(key) = request.idempotency_key.as_ref().map(|k| k.as_str()) {
@@ -457,7 +457,7 @@ impl Session {
             }
         }
         let local = commands::recognize(&request.prompt);
-        let input = match Input::parse(request, self.images) {
+        let input = match Input::parse(request, self.images).await {
             Ok(input) => input,
             Err(e) => return reply.respond_with_error(e),
         };
@@ -616,7 +616,7 @@ impl Session {
                 }
                 reply.respond(s::SetSessionConfigOptionResponse::new(self.config()))?;
             }
-            Command::Prompt(request, reply) => self.prompt(request, reply)?,
+            Command::Prompt(request, reply) => self.prompt(request, reply).await?,
             Command::CancelTool(call, reply) => {
                 let Some(id) = self.projection.active_invocation(&call) else {
                     return reply.respond_with_error(invalid("Unknown or finished tool call"));

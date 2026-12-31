@@ -1,6 +1,6 @@
 //! Convert model inputs without dereferencing any client-supplied URI.
 //! Echo and replay always use the original typed blocks, including metadata.
-use super::{invalid, s};
+use super::{internal, invalid, s};
 use agent_client_protocol::Result;
 use ai::{UserContent, UserContentBlock as Block};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -14,10 +14,7 @@ pub struct Input {
 }
 
 impl Input {
-    pub fn parse(request: s::PromptRequest, images: bool) -> Result<Self> {
-        if request.prompt.is_empty() {
-            return Err(invalid("prompt must contain at least one content block"));
-        }
+    pub async fn parse(request: s::PromptRequest, images: bool) -> Result<Self> {
         let mut blocks = Vec::new();
         for block in &request.prompt {
             let text = match block {
@@ -43,16 +40,19 @@ impl Input {
                     _ => return Err(invalid("Unsupported resource content")),
                 },
                 s::ContentBlock::Image(image) if images => {
-                    if !image.mime_type.0.starts_with("image/")
-                        || image.data.is_empty()
-                        || STANDARD.decode(&image.data).is_err()
-                    {
-                        return Err(invalid("Expected a base64 image with an image MIME type"));
-                    }
-                    blocks.push(Block::Image(ai::ImageContent {
+                    let image = ai::ImageContent {
                         data: image.data.clone(),
                         mime_type: image.mime_type.0.to_string(),
-                    }));
+                    };
+                    let image = tokio::task::spawn_blocking(move || {
+                        knuth_agent::validate_prompt_image(&image).map(|()| image)
+                    })
+                    .await
+                    .map_err(|_| internal("Image validation failed"))?
+                    .map_err(|_| {
+                        invalid("Expected base64 PNG, JPEG, GIF or WebP with matching MIME type")
+                    })?;
+                    blocks.push(Block::Image(image));
                     continue;
                 }
                 _ => return Err(invalid("Unsupported prompt content type")),
@@ -62,6 +62,14 @@ impl Input {
             } else {
                 blocks.push(Block::text(text));
             }
+        }
+        // Keep spacing between adjacent text fragments. Standalone empty
+        // captions cannot be forwarded as text blocks to Anthropic.
+        blocks.retain(|b| !matches!(b, Block::Text(t) if t.text.trim().is_empty()));
+        if blocks.is_empty() {
+            return Err(invalid(
+                "prompt must contain at least one nonempty content block",
+            ));
         }
         let original =
             serde_json::to_value(request.prompt).map_err(|_| invalid("Invalid prompt"))?;

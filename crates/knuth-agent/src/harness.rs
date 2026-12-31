@@ -572,7 +572,9 @@ impl AgentActor {
     ) -> Result<MessageId, AgentSessionError> {
         let content = {
             let mut v = vec![];
-            v.push(UserContentBlock::text(input));
+            if !input.trim().is_empty() {
+                v.push(UserContentBlock::text(input));
+            }
             for image in images {
                 v.push(UserContentBlock::Image(image));
             }
@@ -1551,19 +1553,14 @@ impl AgentSession {
         &self,
         images: Vec<String>,
     ) -> Result<Vec<ImageContent>, AgentSessionError> {
-        use base64::Engine;
-
         let mut image_contents = vec![];
         for path in images {
-            let bytes = tokio::fs::read(&path).await.map_err(|source| {
-                AgentSessionError::ImageLoadFailed {
-                    path: path.clone(),
-                    source,
-                }
-            })?;
-            let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
-            let mime_type = mime_type_from_path(&path);
-            image_contents.push(ImageContent { data, mime_type });
+            let image = tokio::task::spawn_blocking(move || {
+                crate::images::from_file(&path)
+                    .map_err(|source| AgentSessionError::ImageLoadFailed { path, source })
+            })
+            .await??;
+            image_contents.push(image);
         }
         Ok(image_contents)
     }
@@ -1575,6 +1572,9 @@ impl AgentSession {
         input: String,
         images: Vec<String>,
     ) -> Result<MessageId, AgentSessionError> {
+        if input.trim().is_empty() && images.is_empty() {
+            return Err(AgentSessionError::InvalidState("empty prompt".into()));
+        }
         let images = self.load_images(images).await?;
         self.runtime
             .handle()
@@ -1728,25 +1728,6 @@ fn apply_patch(mut context: ai::Context, patch: &ContextPatch) -> (ai::Context, 
     }
 
     (context, patch.hints.clone())
-}
-
-fn mime_type_from_path(path: &str) -> String {
-    let extension = std::path::Path::new(path)
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-
-    match extension.as_str() {
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "bmp" => "image/bmp",
-        "svg" => "image/svg+xml",
-        _ => "application/octet-stream",
-    }
-    .to_string()
 }
 
 #[cfg(test)]

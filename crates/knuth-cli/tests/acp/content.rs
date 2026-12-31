@@ -47,13 +47,22 @@ async fn acp_v2_input_metadata_is_private_to_the_editor_and_images_replay_across
     assert_eq!(caps["embeddedContext"], json!({}));
     let sid = editor.create(2, dir).await;
     let key = "opaque-submission-private";
+    let data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
     let invalid = [
         json!({"type":"image","data":"!","mimeType":"image/png"}),
         json!({"type":"image","data":"AAAA","mimeType":"text/plain"}),
         json!({"type":"resource","resource":{"uri":"file:///invalid","blob":"!!"}}),
+        json!({"type":"image","data":"bm90IGEgcG5n","mimeType":"image/png"}),
+        json!({"type":"image","data":"PHN2Zy8+","mimeType":"image/svg+xml"}),
+        json!({"type":"image","data":&data[..48],"mimeType":"image/png"}),
+        // Complete PNG with a bad IDAT checksum.
+        json!({"type":"image","data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aL8sAAAAASUVORK5CYII=","mimeType":"image/png"}),
+        json!({"type":"image","data":data,"mimeType":"image/jpeg"}),
+        json!({"type":"text","text":""}),
+        json!({"type":"text","text":" \t\n"}),
     ];
     for (i, block) in invalid.into_iter().enumerate() {
-        let id = i as u32 + 3;
+        let id = i as u32 + 10;
         editor
             .request(
                 id,
@@ -63,13 +72,13 @@ async fn acp_v2_input_metadata_is_private_to_the_editor_and_images_replay_across
             .await;
         assert_eq!(editor.response(id).await["error"]["code"], -32602);
     }
-    let data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aL8sAAAAASUVORK5CYII=";
     let secret = dir.join("private.txt");
     std::fs::write(&secret, "contents-should-not-be-fetched").unwrap();
     let uri = format!("file://{}", secret.display());
     let blocks = json!([
-        {"type":"text","text":"Look at this","_meta":{"test.example/annotation":"editor-only"}},
+        {"type":"text","text":""},
         {"type":"image","data":data,"mimeType":"image/png"},
+        {"type":"text","text":"Look at this","_meta":{"test.example/annotation":"editor-only"}},
         {"type":"resource_link","uri":uri,"name":"private"},
         {"type":"resource","resource":{"uri":"file:///utf8","blob":"dXRmOC1jb250ZW50"}},
         {"type":"resource","resource":{"uri":"file:///binary","blob":"/w=="}}
@@ -79,8 +88,8 @@ async fn acp_v2_input_metadata_is_private_to_the_editor_and_images_replay_across
     let original = editor.result(6).await;
     let mut model = Model::next(&listener).await;
     let content = &model.body["messages"][0]["content"];
-    assert_eq!(content[1]["source"]["data"], data);
-    assert_eq!(content[1]["source"]["media_type"], "image/png");
+    assert_eq!(content[0]["source"]["data"], data);
+    assert_eq!(content[0]["source"]["media_type"], "image/png");
     let forwarded = content.to_string();
     assert!(forwarded.contains("utf8-content") && forwarded.contains("/w=="));
     assert!(forwarded.contains(&uri));

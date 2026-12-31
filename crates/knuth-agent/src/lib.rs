@@ -17,6 +17,9 @@ pub use tools::*;
 
 pub mod hooks;
 
+mod images;
+pub use images::validate_prompt_image;
+
 #[cfg(test)]
 pub(crate) mod test_support {
     /// The faux provider's response queue is process-global; tests that use it

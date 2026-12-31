@@ -3,6 +3,37 @@ use knuth_core::{AgentEvent, EventStore, SqliteEventStore, ids::SessionId};
 use std::{fs, process::Command};
 
 #[test]
+fn oneshot_rejects_invalid_content_before_model_dispatch() {
+    let home = tempfile::tempdir().unwrap();
+    fs::write(home.path().join("broken.png"), b"not a png").unwrap();
+    for (args, expected) in [
+        (vec!["chat", "-p", " \n "], "empty prompt"),
+        (
+            vec!["chat", "-p", "check", "-i", "broken.png"],
+            "broken.png",
+        ),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_knuth-cli"))
+            .current_dir(home.path())
+            .env_clear()
+            .env("HOME", home.path())
+            .env("XDG_CONFIG_HOME", home.path())
+            .env("APPDATA", home.path())
+            .env("KNUTH_MODEL", "anthropic/claude-sonnet-5-6")
+            .env("KNUTH_BASE_URL", "http://127.0.0.1:1")
+            .args(args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(
+            stderr.contains(expected) && !stderr.contains("LLM error"),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
 fn oneshot_provider_errors_fail_the_process_and_print_once() {
     let home = tempfile::tempdir().unwrap();
     for model in ["openai/gpt-6.2-sol", "anthropic/claude-sonnet-5-6"] {
