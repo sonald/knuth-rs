@@ -323,18 +323,17 @@ struct InFlightTool {
     arguments: serde_json::Map<String, Value>,
 }
 
-struct BashSpinner {
+struct CommandSpinner {
     label: String,
     bar: Option<ProgressBar>,
 }
 
 struct CliRenderer {
-    ask: bool,
     progress: MultiProgress,
     thinking: Option<ProgressBar>,
     thinking_content: String,
     tools: HashMap<String, InFlightTool>,
-    bash: HashMap<knuth_core::ids::ToolInvocationId, BashSpinner>,
+    commands: HashMap<knuth_core::ids::ToolInvocationId, CommandSpinner>,
     style: OutputStyle,
 }
 
@@ -343,14 +342,13 @@ struct CliRenderer {
 const THINKING_PREVIEW_CHARS: usize = 60;
 
 impl CliRenderer {
-    fn new(style: OutputStyle, ask: bool) -> Self {
+    fn new(style: OutputStyle) -> Self {
         Self {
-            ask,
             progress: MultiProgress::new(),
             thinking: None,
             thinking_content: String::new(),
             tools: HashMap::new(),
-            bash: HashMap::new(),
+            commands: HashMap::new(),
             style,
         }
     }
@@ -420,7 +418,7 @@ impl CliRenderer {
                 arguments,
                 ..
             } => {
-                if output::waits_for_receipt(self.ask, tool_name) {
+                if output::waits_for_receipt(tool_name) {
                     return;
                 }
                 let message = format_tool_running(self.style, tool_name, arguments);
@@ -438,7 +436,7 @@ impl CliRenderer {
                 result,
                 ..
             } => {
-                if output::waits_for_receipt(self.ask, tool_name) {
+                if output::waits_for_receipt(tool_name) {
                     return;
                 }
                 let arguments = self.tools.remove(tool_call_id).map(|tool| {
@@ -466,14 +464,14 @@ impl CliRenderer {
                 snapshot,
                 ..
             } => {
-                if let Some(running) = self.bash.get_mut(invocation_id) {
+                if let Some(running) = self.commands.get_mut(invocation_id) {
                     let bar = running.bar.get_or_insert_with(|| {
                         let bar = self.progress.add(ProgressBar::new_spinner());
                         bar.set_style(
                             ProgressStyle::with_template(
                                 "{spinner:.cyan} {elapsed_precise} {prefix} {wide_msg}",
                             )
-                            .expect("valid Bash spinner template"),
+                            .expect("valid command spinner template"),
                         );
                         bar.set_prefix(running.label.clone());
                         bar.enable_steady_tick(Duration::from_millis(100));
@@ -496,12 +494,12 @@ impl CliRenderer {
                 tool_name,
                 arguments,
                 ..
-            } if tool_name == "bash" && io::stderr().is_terminal() => {
+            } if output::waits_for_receipt(tool_name) && io::stderr().is_terminal() => {
                 // Wait for actual progress before showing a spinner on the terminal.
-                self.bash.insert(
+                self.commands.insert(
                     *invocation_id,
-                    BashSpinner {
-                        label: output::bash_label(*invocation_id, arguments),
+                    CommandSpinner {
+                        label: output::command_label(tool_name, *invocation_id, arguments),
                         bar: None,
                     },
                 );
@@ -513,11 +511,11 @@ impl CliRenderer {
                 content,
                 ..
             } => {
-                if let Some(bar) = self.bash.remove(invocation_id).and_then(|b| b.bar) {
+                if let Some(bar) = self.commands.remove(invocation_id).and_then(|b| b.bar) {
                     bar.finish_and_clear();
                 }
                 if let Some(summary) =
-                    output::receipt_summary(self.ask, *invocation_id, tool_name, outcome, content)
+                    knuth_agent::committed_tool_summary(*invocation_id, tool_name, outcome, content)
                 {
                     let block = format!("* {tool_name} [{outcome:?}]\n{summary}\n");
                     self.print(if outcome.is_success() {
@@ -528,7 +526,7 @@ impl CliRenderer {
                 }
             }
             AgentEvent::ErrorOccurred { message, details } => {
-                if output::redundant_tool_error(self.ask, details) {
+                if output::redundant_tool_error(details) {
                     return;
                 }
                 self.progress
@@ -546,7 +544,7 @@ impl Drop for CliRenderer {
         if let Some(spinner) = self.thinking.take() {
             spinner.finish_and_clear();
         }
-        for bar in self.bash.drain().filter_map(|(_, b)| b.bar) {
+        for bar in self.commands.drain().filter_map(|(_, b)| b.bar) {
             bar.finish_and_clear();
         }
         for (_, tool) in self.tools.drain() {
@@ -567,10 +565,7 @@ async fn run_turn(
     status::report("working");
     let mut outcome = "done";
     let mut cancel_requested = false;
-    let mut renderer = CliRenderer::new(
-        settings.output_style,
-        matches!(settings.base.policy_mode, PolicyMode::Ask),
-    );
+    let mut renderer = CliRenderer::new(settings.output_style);
     let mut pipe_turn = pipe_input.map(pipe::PipeTurn::new);
     loop {
         tokio::select! {
@@ -891,7 +886,7 @@ mod tests {
 
     #[test]
     fn renderer_tracks_thinking_and_tool_lifetimes() {
-        let mut renderer = CliRenderer::new(OutputStyle::Default, false);
+        let mut renderer = CliRenderer::new(OutputStyle::Default);
         let step_id = StepId::new();
 
         renderer.render_live(&LiveEvent::AssistantMessageThinkingStarted {
@@ -925,7 +920,7 @@ mod tests {
         renderer.render_live(&LiveEvent::ToolExecutionStarted {
             step_id,
             tool_call_id: "call-1".to_string(),
-            tool_name: "python_exec".to_string(),
+            tool_name: "read_file".to_string(),
             arguments: serde_json::Map::new(),
         });
         assert!(renderer.tools.contains_key("call-1"));
@@ -933,7 +928,7 @@ mod tests {
         renderer.render_live(&LiveEvent::ToolExecutionEnded {
             step_id,
             tool_call_id: "call-1".to_string(),
-            tool_name: "python_exec".to_string(),
+            tool_name: "read_file".to_string(),
             result: "ok".to_string(),
         });
         assert!(renderer.tools.is_empty());

@@ -1,6 +1,8 @@
 pub mod bash;
+mod command;
 mod explore;
 pub mod fs;
+pub(crate) mod output;
 pub mod python;
 #[allow(clippy::module_inception)]
 pub mod tools;

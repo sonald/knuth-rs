@@ -146,10 +146,10 @@ pub fn committed_tool_summary(
     outcome: &ToolOutcome,
     content: &str,
 ) -> Option<String> {
-    if name != "bash" {
+    if !matches!(name, "bash" | "python_exec") {
         return file_mutation_summary(name, outcome, content);
     }
-    // Current results already bound both streams. Limit older or hook-replaced payloads.
+    // Limit terminal display independently of the configured model budget.
     let text = if content.len() <= 4000 && content.lines().count() <= 76 {
         content.to_owned()
     } else {
@@ -158,7 +158,7 @@ pub fn committed_tool_summary(
     Some(format!(
         "{} {}",
         id.short(),
-        crate::tools::bash::safe_display(&text)
+        crate::tools::output::safe_display(&text)
     ))
 }
 

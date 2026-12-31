@@ -7,9 +7,7 @@ use crate::{ToolCapabilities, ToolDescription, ToolError};
 
 use super::{AgentTool, ToolInput, ToolResult, required_string};
 
-mod output;
-pub(crate) use output::safe_display;
-mod run;
+use super::command::{self, Program};
 
 pub struct BashTool {}
 
@@ -53,7 +51,7 @@ impl AgentTool for BashTool {
         progress: Option<&crate::ToolProgress>,
     ) -> Result<ToolResult, ToolError> {
         let command = required_string(&input, "command")?;
-        run::run(workspace, command, cancel, |text| {
+        command::run(Program::Bash, workspace, command, cancel, |text| {
             if let Some(progress) = progress {
                 progress.report(text);
             }

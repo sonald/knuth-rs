@@ -26,10 +26,7 @@ async fn cancel_one_invocation_keeps_sibling_and_following_model_step() {
                 _ = self.0.notified(), if call.name == "keep" => {},
             }
             // Even a late success cannot override a cancellation the actor accepted.
-            ToolResult {
-                outcome: ToolOutcome::ExecSuccess,
-                content: "done".into(),
-            }
+            ToolResult::new(ToolOutcome::ExecSuccess, "done".into())
         }
     }
 

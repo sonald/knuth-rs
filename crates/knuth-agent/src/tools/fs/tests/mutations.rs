@@ -163,10 +163,7 @@ async fn dropping_waiter_during_write_keeps_lock_until_io_finishes() {
         started.send(()).unwrap();
         resume.recv_timeout(Duration::from_secs(5)).unwrap();
         out.write_all(b"0").unwrap();
-        Ok(ToolResult {
-            outcome: ExecSuccess,
-            content: String::new(),
-        })
+        Ok(ToolResult::new(ExecSuccess, String::new()))
     }));
     partial.await.unwrap();
     cancel.cancel();

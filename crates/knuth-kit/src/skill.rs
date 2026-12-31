@@ -315,15 +315,15 @@ impl AgentTool for SkillTool {
             })?;
         let body = split_frontmatter(&text).map_or(text.as_str(), |(_, body)| body);
 
-        Ok(ToolResult {
-            outcome: ToolOutcome::ExecSuccess,
-            content: format!(
+        Ok(ToolResult::new(
+            ToolOutcome::ExecSuccess,
+            format!(
                 "Skill \"{}\" (from {}):\n\n{}",
                 skill.name,
                 skill.dir().display(),
                 body.trim()
             ),
-        })
+        ))
     }
 }
 

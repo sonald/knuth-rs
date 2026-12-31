@@ -141,10 +141,7 @@ impl AgentTool for Explore {
 }
 
 fn cancelled() -> ToolResult {
-    ToolResult {
-        outcome: ToolOutcome::Cancelled,
-        content: "Search cancelled".into(),
-    }
+    ToolResult::new(ToolOutcome::Cancelled, "Search cancelled".into())
 }
 
 struct Page {
@@ -223,10 +220,7 @@ impl Page {
             self.rows.join(",\n")
         );
         debug_assert!(content.len() <= MAX_OUTPUT);
-        ToolResult {
-            outcome: ToolOutcome::ExecSuccess,
-            content,
-        }
+        ToolResult::new(ToolOutcome::ExecSuccess, content)
     }
 }
 

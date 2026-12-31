@@ -56,7 +56,7 @@ SDK 可能先结束等待中的审批请求，再报告连接结束。适配层�
 
 **F5 终端授权不变量。** 显式 `ask` 沿用 accept-edits 的文件能力，仅 Bash 和 python_exec 可逐次询问。先提交请求，再由策略把 Hook 改写后的实际参数、当前目录和调用身份交给交互端。请求不证明已经启动。仅该调用自己的单次回复可以放行，模型 ID、显示短码和历史都不能充当许可。并行调用各自等待，Actor 不等待用户，控制通道与可丢弃的进度分开。拒绝、无交互端或通道关闭均不执行。等待期间取消优先，放行后再检查取消及目录，已启动的副作用无法撤销。重放仅用已提交回执，缺回执沿用原恢复准入。若有重复授权负担，再评持久规则。
 
-运行 `KNUTH_POLICY_MODE=ask cargo run -p knuth-cli -- chat` 或在配置中写 `policy_mode: ask`。[TUI](../crates/knuth-cli/src/tui/approval.rs) 显示目录和完整 JSON 参数，长命令按左右键或 PgUp/PgDn 查看。到末页后手输本次短码并回车允许一次，`n` 加回车拒绝本次，Esc 或 Ctrl+C 中断整轮。每次应答消耗独立的 oneshot，短码含本次打开期间的请求序号，防止重复按键误批下一条。授权输入不进聊天记录，已提交的工具请求仍包含参数。Bash 进度沿用 F4，Python 不新增流式输出，两者都按已提交回执展示结果。管道和 `chat -p` 没有应答端，显式拒绝命令。
+运行 `KNUTH_POLICY_MODE=ask cargo run -p knuth-cli -- chat` 或在配置中写 `policy_mode: ask`。[TUI](../crates/knuth-cli/src/tui/approval.rs) 显示目录和完整 JSON 参数，长命令按左右键或 PgUp/PgDn 查看。到末页后手输本次短码并回车允许一次，`n` 加回车拒绝本次，Esc 或 Ctrl+C 中断整轮。每次应答消耗独立的 oneshot，短码含本次打开期间的请求序号，防止重复按键误批下一条。授权输入不进聊天记录，已提交的工具请求仍包含参数。两种命令都沿用 F4 的临时进度和已提交回执。管道和 `chat -p` 没有应答端，显式拒绝命令。
 
 SDK 使用 `PolicyContext::default()` 构造上下文，Actor 填入调用身份和会话工作目录。默认策略通过 `AgentTool::execute_in` 把目录交给文件工具、探索工具、Bash 和 Python，审批显示并复核同一目录。多会话不切换进程目录，自定义工具需显式使用这个参数。直接调用 `execute` 仍使用进程目录。自建客户端使用 [command_approvals](../crates/knuth-kit/src/policy.rs) 接收请求。无身份或未接入该通道的直接调用无法放行命令。只确认本次参数与目录，无法冻结脚本内容、环境、路径解析或命令的后续行为。授权执行可产生任意命令副作用。
 
@@ -67,6 +67,8 @@ SDK 使用 `PolicyContext::default()` 构造上下文，Actor 填入调用身份
 默认配置在所有客户端使用同一个 [OutputOffloadHook](../crates/knuth-kit/src/hooks/tool_offload.rs)。`hooks.output_offload.max_bytes` 默认 4,000，含提示和模型错误前缀，按 UTF-8 边界和配置的首尾行数截取。极小预算可能只够固定错误前缀或部分提示。已提交的回执决定历史和模型上下文，重放不重新执行或读取归档。
 
 超限的成功和失败结果在当前会话 `offload/<调用 UUID>.txt` 内保存，单条最多 16 MiB。先写临时文件，完整写入后再发布，写入失败保留原结论并标明全文不可用。取消和拒绝不归档。模型可调用只读工具 [read_output](../crates/knuth-kit/src/hooks/output_store.rs)，传提示中的 `output_id` 并按 `next_offset` 继续，offset 和 limit 均按字节计，不能指定路径。归档随会话目录保留，可能含敏感信息。
+
+[采集器](../crates/knuth-agent/src/tools/output.rs)分开处理两路命令输出，跨块解码 UTF-8，替换非法字节和终端控制字符，统一换行。归档保存处理后的文本。每路超过 64 KiB 转入匿名临时文件，仅保留有界首尾供预览，由 Hook 流式写入会话。管道未排空、临时文件失败或超过归档限制时仍保留可用的首尾。SDK 构造内联结果改用 `ToolResult::new(outcome, content)`，需要处理完整结果的 Hook 可用 `is_preview()` 和 `write_full_output()`。临时文件不进入事件。
 
 ## F2 只读代码探索
 
@@ -91,12 +93,12 @@ SDK 使用 `PolicyContext::default()` 构造上下文，Actor 填入调用身份
 
 ## F4 长命令
 
-执行进度允许丢失，不能阻塞工具、Agent 调度、用户取消或最终回执。模型和历史以已提交的 ToolResultReceived 为准。后续 Python、网络工具、子 Agent 和流式 UI 沿用这一原则。
+执行进度允许丢失，不能阻塞工具、Agent 调度、用户取消或最终回执。模型和历史以已提交的 ToolResultReceived 为准。
 
-- [Bash](../crates/knuth-agent/src/tools/bash/run.rs)并发排空两路管道，stdin 关闭。各流独立保留首尾各 800 字节，超过 32 行或字节预算时标明截断和原始字节数。无跨流顺序保证。两路关闭后直接等待外壳。管道仍开时约每 100 ms 检查外壳，发现退出后再排空最多 500 ms，届时仍未关闭会标记不完整。
+- [Bash 和 Python](../crates/knuth-agent/src/tools/command.rs)并发排空两路管道，stdin 关闭。Python 保留 30 秒超时。无跨流顺序保证。两路关闭后直接等待外壳。管道仍开时约每 100 ms 检查外壳，发现退出后再排空最多 500 ms，届时仍未关闭会标记不完整。
 - Unix 新建进程组。支持 waitid 的平台用 WNOWAIT 保留组长到排空结束，避免回收后丢失组身份或误用已复用的 PID。执行或排空中取消向组发 TERM，200 ms 后发 KILL，再回收直接子进程。缺少该接口时回收后无法再取消残留组，非 Unix 只处理直接子进程。脱组进程、正常返回后仍存活的后台任务和已有副作用不在保证内。需要常驻服务或交互时再评独立任务管理。
-- 工具与策略可选实现 execute_with_progress，默认沿用 execute，先过权限检查。Bash 每 100 ms 合并有变化的两路尾部，单路最多 256 字节。用非阻塞预留只向空 mailbox 投递，另留一个位置。Actor 核对 Turn、Step、InvocationId、代次和执行状态，取消后丢弃。Live 的 ToolExecutionUpdated 改为带 InvocationId 的 snapshot，替换原预留 delta 字段。调用方按需适配，不涉及持久化。与参数预览共用订阅队列额外一格，积压就丢进度。普通事件本身超出原缓冲时仍可掉订阅。
-- ToolExecutionRequested 发生在权限检查之前，只登记归属。进程启动后首个 100 ms 周期报告进度，静默时约每秒刷新一次，短命令可能只有结果。TUI 按 InvocationId 替换临时行，管道只在 stderr 是终端时显示进度。已提交的 ToolResultReceived 决定最终状态和内容，实时、管道与恢复复用同一有界展示。Live 结束不再重复打印。不会持久保存完整命令输出，若长日志诊断需要全文再评单独留存。
+- 工具与策略可选实现 execute_with_progress，默认沿用 execute，先过权限检查。Bash 和 Python 每 100 ms 合并有变化的两路尾部，单路最多 256 字节。用非阻塞预留只向空 mailbox 投递，另留一个位置。Actor 核对 Turn、Step、InvocationId、代次和执行状态，取消后丢弃。Live 的 ToolExecutionUpdated 改为带 InvocationId 的 snapshot，替换原预留 delta 字段。调用方按需适配，不涉及持久化。与参数预览共用订阅队列额外一格，积压就丢进度。普通事件本身超出原缓冲时仍可掉订阅。
+- ToolExecutionRequested 发生在权限检查之前，只登记归属。进程启动后首个 100 ms 周期报告进度，静默时约每秒刷新一次，短命令可能只有结果。TUI 按 InvocationId 替换临时行，管道只在 stderr 是终端时显示进度。已提交的 ToolResultReceived 决定最终状态和内容，实时、管道与恢复复用同一有界展示。Live 结束不再重复打印。超长结果按上文的工具输出规则取回。
 
 ## 产品决定与重评条件
 

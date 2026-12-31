@@ -108,10 +108,7 @@ impl PolicyEngineTrait for Gates {
         let (tx, rx) = oneshot::channel();
         self.execute.send(tx).unwrap();
         rx.await.unwrap();
-        ToolResult {
-            outcome: ToolOutcome::ExecSuccess,
-            content: "ticket-123".into(),
-        }
+        ToolResult::new(ToolOutcome::ExecSuccess, "ticket-123".into())
     }
 }
 

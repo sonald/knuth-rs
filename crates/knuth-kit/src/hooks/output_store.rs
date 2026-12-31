@@ -16,7 +16,6 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 pub(super) const OFFLOAD_SUBDIR: &str = "offload";
-const MAX_SAVED: usize = 16 * 1024 * 1024;
 
 async fn directory(root: &Path, create: bool) -> io::Result<PathBuf> {
     let dir = root.join(OFFLOAD_SUBDIR);
@@ -38,31 +37,43 @@ async fn directory(root: &Path, create: bool) -> io::Result<PathBuf> {
 
 // Only a fully written file may acquire a stable ID. Dropping the future
 // removes the staging file, also when the actor cancels post-processing.
-pub(super) async fn save(root: &Path, id: ToolInvocationId, content: &str) -> io::Result<()> {
-    if content.len() > MAX_SAVED {
-        return Err(io::Error::other("output exceeds storage limit"));
-    }
+pub(super) async fn save(root: &Path, id: ToolInvocationId, result: &ToolResult) -> io::Result<()> {
     let dir = directory(root, true).await?;
     let path = dir.join(format!("{id}.txt"));
     let (file, temp) = tempfile::NamedTempFile::new_in(dir)?.into_parts();
     let mut file = fs::File::from_std(file);
-    file.write_all(content.as_bytes()).await?;
+    result.write_full_output(&mut file).await?;
     file.flush().await?;
     drop(file);
     match temp.persist_noclobber(&path) {
         Ok(_) => Ok(()),
         Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {
-            let meta = fs::symlink_metadata(&path).await?;
-            if meta.is_file()
-                && meta.len() == content.len() as u64
-                && fs::read(path).await? == content.as_bytes()
-            {
+            if fs::symlink_metadata(&path).await?.is_file() && identical(&path, &e.path).await? {
                 Ok(())
             } else {
                 Err(e.error)
             }
         }
         Err(e) => Err(e.error),
+    }
+}
+
+async fn identical(first: &Path, second: &Path) -> io::Result<bool> {
+    let mut a = fs::File::open(first).await?;
+    let mut b = fs::File::open(second).await?;
+    if a.metadata().await?.len() != b.metadata().await?.len() {
+        return Ok(false);
+    }
+    let (mut left, mut right) = ([0; 8192], [0; 8192]);
+    loop {
+        let n = a.read(&mut left).await?;
+        if n == 0 {
+            return Ok(true);
+        }
+        b.read_exact(&mut right[..n]).await?;
+        if left[..n] != right[..n] {
+            return Ok(false);
+        }
     }
 }
 
@@ -166,10 +177,8 @@ impl AgentTool for ReadOutput {
         }
         tokio::select! {
             biased;
-            _ = cancel.cancelled() => Ok(ToolResult{outcome: ToolOutcome::Cancelled, content: "Read cancelled".into()}),
-            page = self.page(id.into(), offset, limit) => Ok(ToolResult{
-                outcome: ToolOutcome::ExecSuccess, content: page.map_err(|e| ToolError::Message(format!("Cannot read saved output: {e}")))?,
-            }),
+            _ = cancel.cancelled() => Ok(ToolResult::new(ToolOutcome::Cancelled, "Read cancelled".into())),
+            page = self.page(id.into(), offset, limit) => Ok(ToolResult::new(ToolOutcome::ExecSuccess, page.map_err(|e| ToolError::Message(format!("Cannot read saved output: {e}")))?)),
         }
     }
 }
@@ -178,6 +187,15 @@ impl AgentTool for ReadOutput {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    async fn save(root: &Path, id: ToolInvocationId, text: &str) -> io::Result<()> {
+        super::save(
+            root,
+            id,
+            &ToolResult::new(ToolOutcome::ExecSuccess, text.into()),
+        )
+        .await
+    }
 
     fn args(id: ToolInvocationId, offset: u64, limit: u64) -> ToolInput {
         json!({"output_id": id,"offset":offset,"limit":limit})

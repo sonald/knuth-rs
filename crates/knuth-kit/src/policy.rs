@@ -170,10 +170,10 @@ impl PolicyEngineTrait for DefaultPolicyEngine {
         progress: Option<&knuth_agent::ToolProgress>,
     ) -> ToolResult {
         let Some(tool) = self.tool_registry.get(tool_call.name.as_str()) else {
-            return ToolResult {
-                outcome: ToolOutcome::Error,
-                content: ToolError::InvalidTool(tool_call.name.clone()).to_string(),
-            };
+            return ToolResult::new(
+                ToolOutcome::Error,
+                ToolError::InvalidTool(tool_call.name.clone()).to_string(),
+            );
         };
 
         let capabilities = tool.description().capabilities;
@@ -187,25 +187,19 @@ impl PolicyEngineTrait for DefaultPolicyEngine {
             .await
         {
             Decision::Deny { reason } => {
-                return ToolResult {
-                    outcome: ToolOutcome::PolicyDenied,
-                    content: reason,
-                };
+                return ToolResult::new(ToolOutcome::PolicyDenied, reason);
             }
             // The user may have switched to read-only while a request
             // awaited approval. An old grant cannot override that change.
             Decision::Allow if changes && self.read_only() => {
-                return ToolResult {
-                    outcome: ToolOutcome::PolicyDenied,
-                    content: "read-only mode".into(),
-                };
+                return ToolResult::new(ToolOutcome::PolicyDenied, "read-only mode".into());
             }
             Decision::Allow if !cancel.is_cancelled() => {}
             Decision::Cancelled | Decision::Allow => {
-                return ToolResult {
-                    outcome: ToolOutcome::Cancelled,
-                    content: "Cancelled before tool execution".into(),
-                };
+                return ToolResult::new(
+                    ToolOutcome::Cancelled,
+                    "Cancelled before tool execution".into(),
+                );
             }
         }
 
@@ -216,10 +210,7 @@ impl PolicyEngineTrait for DefaultPolicyEngine {
 
         match result {
             Ok(result) => result,
-            Err(error) => ToolResult {
-                outcome: ToolOutcome::Error,
-                content: error.to_string(),
-            },
+            Err(error) => ToolResult::new(ToolOutcome::Error, error.to_string()),
         }
     }
 }
@@ -829,10 +820,7 @@ mod tests {
                 _: CancellationToken,
             ) -> Result<ToolResult, ToolError> {
                 self.called.store(true, Ordering::Relaxed);
-                Ok(ToolResult {
-                    outcome: ToolOutcome::ExecSuccess,
-                    content: String::new(),
-                })
+                Ok(ToolResult::new(ToolOutcome::ExecSuccess, String::new()))
             }
         }
 

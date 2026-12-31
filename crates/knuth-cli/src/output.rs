@@ -43,37 +43,36 @@ const CONCISE_PREVIEW_LINES: usize = 5;
 const CONCISE_LINE_CHARS: usize = 120;
 
 /// A pre-policy start event must never imply that a command was allowed.
-pub fn waits_for_receipt(ask: bool, name: &str) -> bool {
-    name == "bash" || (ask && name == "python_exec")
-}
-
-pub fn receipt_summary(
-    ask: bool,
-    id: knuth_core::ids::ToolInvocationId,
-    name: &str,
-    outcome: &knuth_core::ToolOutcome,
-    content: &str,
-) -> Option<String> {
-    if ask && name == "python_exec" {
-        return Some(format!("{} {}", id.short(), content));
-    }
-    knuth_agent::committed_tool_summary(id, name, outcome, content)
+pub fn waits_for_receipt(name: &str) -> bool {
+    matches!(name, "bash" | "python_exec")
 }
 
 // The matching committed ToolResultReceived carries the outcome and message.
-pub fn redundant_tool_error(ask: bool, details: &Option<Value>) -> bool {
+pub fn redundant_tool_error(details: &Option<Value>) -> bool {
     details.as_ref().is_some_and(|d| {
         d["phase"] == "after_tool_use"
-            && d["tool_name"].as_str().is_some_and(|name| {
-                waits_for_receipt(ask, name) || knuth_agent::is_file_mutation(name)
-            })
+            && d["tool_name"]
+                .as_str()
+                .is_some_and(|name| waits_for_receipt(name) || knuth_agent::is_file_mutation(name))
     })
 }
 
-pub fn bash_label(id: knuth_core::ids::ToolInvocationId, arguments: &Map<String, Value>) -> String {
-    let command = string_arg(arguments, "command").unwrap_or_default();
+pub fn command_label(
+    name: &str,
+    id: knuth_core::ids::ToolInvocationId,
+    arguments: &Map<String, Value>,
+) -> String {
+    let command = string_arg(
+        arguments,
+        if name == "python_exec" {
+            "code"
+        } else {
+            "command"
+        },
+    )
+    .unwrap_or_default();
     format!(
-        "bash {} · {}",
+        "{name} {} · {}",
         id.short(),
         preview_line(command, CONCISE_ARG_CHARS)
     )

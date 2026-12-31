@@ -69,10 +69,7 @@ impl AgentTool for ReadFileTool {
         })? as usize;
 
         let raw = tokio::select! {
-            _ = cancel_token.cancelled() => return Ok(ToolResult {
-                outcome: ToolOutcome::Cancelled,
-                content: "File read cancelled".to_string(),
-            }),
+            _ = cancel_token.cancelled() => return Ok(ToolResult::new(ToolOutcome::Cancelled, "File read cancelled".to_string())),
             result = fs::read(workspace.join(path)) => result.map_err(|error| ToolError::Message(error.to_string()))?,
         };
         let version = file_version(&raw);
@@ -97,21 +94,21 @@ impl AgentTool for ReadFileTool {
             let line_number = offset + index;
             let line_bytes = line.len();
             if line_bytes > MAX_READ_BYTES {
-                return Ok(ToolResult {
-                    outcome: ToolOutcome::Error,
-                    content: format!(
+                return Ok(ToolResult::new(
+                    ToolOutcome::Error,
+                    format!(
                         "Line {line_number} is {line_bytes} bytes, exceeding read_file max of {MAX_READ_BYTES} bytes; no content returned"
                     ),
-                });
+                ));
             }
             bytes += line_bytes;
             if bytes > MAX_READ_BYTES {
-                return Ok(ToolResult {
-                    outcome: ToolOutcome::Error,
-                    content: format!(
+                return Ok(ToolResult::new(
+                    ToolOutcome::Error,
+                    format!(
                         "Requested content exceeds read_file max of {MAX_READ_BYTES} bytes ({bytes} bytes needed); no content returned"
                     ),
-                });
+                ));
             }
             rendered.push(format!(
                 "{line_number:4}: {}",
@@ -120,20 +117,20 @@ impl AgentTool for ReadFileTool {
         }
 
         if rendered.is_empty() && !(lines.is_empty() && offset == 1) {
-            return Ok(ToolResult {
-                outcome: ToolOutcome::Error,
-                content: format!(
+            return Ok(ToolResult::new(
+                ToolOutcome::Error,
+                format!(
                     "No content found in the specified range (file has {} total lines)",
                     lines.len()
                 ),
-            });
+            ));
         }
 
         let end_line = offset - 1 + rendered.len();
         let start_line = offset.min(end_line);
-        Ok(ToolResult {
-            outcome: ToolOutcome::ExecSuccess,
-            content: format!(
+        Ok(ToolResult::new(
+            ToolOutcome::ExecSuccess,
+            format!(
                 "File({}) - Lines {start_line}-{end_line} of {} total:\nVersion: {version}\nEncoding: {} ({endings}, final newline: {})\n{}",
                 path.escape_debug(),
                 lines.len(),
@@ -141,7 +138,7 @@ impl AgentTool for ReadFileTool {
                 content.ends_with('\n'),
                 rendered.join("\n")
             ),
-        })
+        ))
     }
 }
 
@@ -154,10 +151,7 @@ struct FileMutation {
 }
 
 fn cancelled() -> ToolResult {
-    ToolResult {
-        outcome: ToolOutcome::Cancelled,
-        content: "File modification cancelled".into(),
-    }
+    ToolResult::new(ToolOutcome::Cancelled, "File modification cancelled".into())
 }
 
 #[async_trait]
@@ -366,10 +360,10 @@ fn save(
             "Write failed, file may have changed: {error}. Use read_file before retrying."
         ))
     })?;
-    Ok(ToolResult {
-        outcome: ToolOutcome::ExecSuccess,
-        content: diff::receipt(action, &path.to_string_lossy(), &version, before, after),
-    })
+    Ok(ToolResult::new(
+        ToolOutcome::ExecSuccess,
+        diff::receipt(action, &path.to_string_lossy(), &version, before, after),
+    ))
 }
 
 pub struct EditFileTool {}

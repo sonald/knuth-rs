@@ -160,7 +160,13 @@ impl HookRegistry {
             };
 
             if let Some(modified) = result.modified {
-                view.result = modified;
+                // A hook may redact the preview. Never pass stale, unredacted
+                // backing data into a later offload hook.
+                view.result = if modified.is_preview() && modified.content != view.result.content {
+                    ToolResult::new(modified.outcome, modified.content)
+                } else {
+                    modified
+                };
             }
 
             if let Some(additional_content) = result.additional_content {
@@ -355,10 +361,10 @@ mod tests {
             current: &ToolResultView,
         ) -> Result<AfterToolUseResult, HookError> {
             Ok(AfterToolUseResult {
-                modified: Some(ToolResult {
-                    outcome: current.result.outcome.clone(),
-                    content: format!("{}{}", self.prefix, current.result.content),
-                }),
+                modified: Some(ToolResult::new(
+                    current.result.outcome.clone(),
+                    format!("{}{}", self.prefix, current.result.content),
+                )),
                 additional_content: None,
             })
         }
@@ -505,10 +511,7 @@ mod tests {
             .after_tool_use(
                 &ctx(CancellationToken::new()),
                 bash_call("printf hi"),
-                ToolResult {
-                    outcome: ToolOutcome::ExecSuccess,
-                    content: "ok".into(),
-                },
+                ToolResult::new(ToolOutcome::ExecSuccess, "ok".into()),
             )
             .await
             .unwrap();
@@ -538,10 +541,7 @@ mod tests {
             .after_tool_use(
                 &ctx(CancellationToken::new()),
                 bash_call("printf hi"),
-                ToolResult {
-                    outcome: ToolOutcome::ExecSuccess,
-                    content: "ok".into(),
-                },
+                ToolResult::new(ToolOutcome::ExecSuccess, "ok".into()),
             )
             .await
             .unwrap();

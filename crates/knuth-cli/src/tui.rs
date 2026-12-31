@@ -944,7 +944,7 @@ enum ToolRow {
         label: String,
         arguments: Map<String, Value>,
     },
-    Bash {
+    Command {
         id: ToolInvocationId,
         label: String,
         started: Instant,
@@ -1022,7 +1022,7 @@ impl App {
                     );
                     if let Some(turn) = &mut self.turn {
                         for row in &mut turn.tools {
-                            if let ToolRow::Bash {
+                            if let ToolRow::Command {
                                 id: row_id,
                                 started,
                                 ..
@@ -1290,14 +1290,14 @@ impl App {
                     if let Some(turn) = &mut self.turn {
                         let started = Instant::now();
                         let id = *invocation_id;
-                        if tool_name == "bash" {
-                            turn.tools.push(ToolRow::Bash {
+                        if crate::output::waits_for_receipt(tool_name) {
+                            turn.tools.push(ToolRow::Command {
                                 id,
                                 started,
-                                label: crate::output::bash_label(id, arguments),
+                                label: crate::output::command_label(tool_name, id, arguments),
                                 snapshot: String::new(),
                             });
-                        } else if !crate::output::waits_for_receipt(self.ask, tool_name) {
+                        } else {
                             let label =
                                 format_tool_running(OutputStyle::Concise, tool_name, arguments);
                             turn.tools.push(ToolRow::Other {
@@ -1319,7 +1319,7 @@ impl App {
                     let row = self.turn.as_mut().and_then(|turn| {
                         turn.finished += 1;
                         let index = turn.tools.iter().position(|row| match row {
-                            ToolRow::Other { id, .. } | ToolRow::Bash { id, .. } => {
+                            ToolRow::Other { id, .. } | ToolRow::Command { id, .. } => {
                                 id == invocation_id
                             }
                         })?;
@@ -1327,7 +1327,7 @@ impl App {
                     });
                     let mut args = Map::new();
                     let elapsed = match row {
-                        Some(ToolRow::Bash {
+                        Some(ToolRow::Command {
                             started, snapshot, ..
                         }) if !snapshot.is_empty() => Some(started.elapsed()),
                         Some(ToolRow::Other {
@@ -1349,8 +1349,7 @@ impl App {
                         .unwrap_or_default();
                     // Keep the shared, bounded receipt for file mutations and commands.
                     // Only the durable outcome can show a successful change.
-                    if let Some(summary) = crate::output::receipt_summary(
-                        self.ask,
+                    if let Some(summary) = knuth_agent::committed_tool_summary(
                         *invocation_id,
                         tool_name,
                         outcome,
@@ -1391,7 +1390,7 @@ impl App {
                     }
                 }
                 AgentEvent::ErrorOccurred { message, details } => {
-                    if crate::output::redundant_tool_error(self.ask, details) {
+                    if crate::output::redundant_tool_error(details) {
                         return;
                     }
                     if let Some(details) = details
@@ -1472,7 +1471,7 @@ impl App {
                     && !turn.cancel_requested
                 {
                     for tool in &mut turn.tools {
-                        if let ToolRow::Bash {
+                        if let ToolRow::Command {
                             id,
                             snapshot: current,
                             ..

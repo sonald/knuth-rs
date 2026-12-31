@@ -90,7 +90,7 @@ impl AfterToolUseHook for OutputOffloadHook {
                 .saturating_sub(knuth_agent::TOOL_ERROR_PREFIX.len());
         }
         let budget = config.max_bytes;
-        if content.len() <= budget {
+        if !current.result.is_preview() && content.len() <= budget {
             return Ok(AfterToolUseResult::pass_through());
         }
 
@@ -102,7 +102,7 @@ impl AfterToolUseHook for OutputOffloadHook {
                 ToolOutcome::ExecSuccess | ToolOutcome::Error
             );
         let saved = match ctx.invocation_id.filter(|_| save) {
-            Some(id) => match output_store::save(&ctx.session_dir, id, content).await {
+            Some(id) => match output_store::save(&ctx.session_dir, id, &current.result).await {
                 Ok(()) => Some(id),
                 Err(e) => {
                     warn!(%id, %e, "could not preserve tool output");
@@ -121,10 +121,7 @@ impl AfterToolUseHook for OutputOffloadHook {
         .unwrap_or_else(|| excerpt(name, content, &config, saved));
         debug_assert!(text.len() <= budget);
         Ok(AfterToolUseResult {
-            modified: Some(ToolResult {
-                outcome: current.result.outcome.clone(),
-                content: text,
-            }),
+            modified: Some(ToolResult::new(current.result.outcome.clone(), text)),
             additional_content: None,
         })
     }
@@ -198,8 +195,34 @@ fn excerpt(name: &str, text: &str, cfg: &OffloadConfig, saved: Option<ToolInvoca
     if remaining < 2 {
         return format!("{header}{note}");
     }
+    if matches!(name, "bash" | "python_exec")
+        && let Some((out, err)) = body
+            .strip_prefix("stdout:\n")
+            .and_then(|s| s.split_once("\nstderr:\n"))
+        && let Some(bytes) = remaining.checked_sub("\nstdout:\n\nstderr:\n".len())
+    {
+        // Preserve both streams even if one huge line precedes the actual error.
+        let err_bytes = err
+            .len()
+            .min((bytes / 2).max(bytes.saturating_sub(out.len())));
+        let out = stream_excerpt(out, cfg, bytes - err_bytes);
+        let err = stream_excerpt(err, cfg, err_bytes);
+        return format!("{header}{note}\nstdout:\n{out}\nstderr:\n{err}");
+    }
     let (head, tail) = ends(body, cfg, remaining - 2);
     format!("{header}{head}\n{note}\n{tail}")
+}
+
+fn stream_excerpt(text: &str, cfg: &OffloadConfig, budget: usize) -> String {
+    if text.len() <= budget {
+        return text.to_owned();
+    }
+    let gap = "\n…\n";
+    if budget < gap.len() {
+        return String::new();
+    }
+    let (head, tail) = ends(text, cfg, budget - gap.len());
+    format!("{head}{gap}{tail}")
 }
 
 fn ends<'a>(body: &'a str, cfg: &OffloadConfig, bytes: usize) -> (&'a str, &'a str) {
@@ -276,7 +299,7 @@ mod tests {
                 arguments: Map::new(),
                 thought_signature: None,
             },
-            result: ToolResult { outcome, content },
+            result: ToolResult::new(outcome, content),
         }
     }
 
@@ -520,6 +543,69 @@ mod tests {
             tokio::fs::read_to_string(offload_file).await.unwrap(),
             content
         );
+    }
+
+    #[tokio::test]
+    async fn spooled_commands_keep_both_streams_and_retrieve_the_middle_on_success_and_error() {
+        use knuth_agent::{AgentTool, BashTool, PythonTool};
+        let dir = TempDir::new();
+        let hook = OutputOffloadHook::new(OffloadConfig::default());
+        for (tool, key) in [
+            (&BashTool {} as &dyn AgentTool, "command"),
+            (&PythonTool {}, "code"),
+        ] {
+            for code in [0, 17] {
+                let id = ToolInvocationId::new();
+                let ctx = test_context(dir.path().into(), Some(id));
+                let mut view = test_view(ToolOutcome::Error, String::new());
+                view.tool_call.name = tool.schema().name.clone();
+                let script = if key == "code" {
+                    format!(
+                        "import sys\nfor f, s in [(sys.stdout,'out'),(sys.stderr,'err')]: print(s+'-head'+'a'*70000+'MIDDLE'+'b'*70000+s+'-tail',file=f,end='')\nsys.exit({code})"
+                    )
+                } else {
+                    format!(
+                        r#"body() {{ printf "%s-head" "$1"; head -c 70000 /dev/zero | tr '\0' a; printf MIDDLE; head -c 70000 /dev/zero | tr '\0' b; printf "%s-tail" "$1"; }}; body out; body err >&2; exit {code}"#
+                    )
+                };
+                view.result = tool
+                    .execute(
+                        Map::from_iter([(key.to_owned(), script.into())]),
+                        CancellationToken::new(),
+                    )
+                    .await
+                    .unwrap();
+                assert!(view.result.is_preview());
+                let result = hook.transform(&ctx, &view).await.unwrap().modified.unwrap();
+                assert_eq!(result.outcome.is_success(), code == 0);
+                assert!(!result.is_preview() && result.content.len() <= 4000);
+                for needle in [
+                    "out-head",
+                    "out-tail",
+                    "err-head",
+                    "err-tail",
+                    &format!("exit status: {code}"),
+                    &id.to_string(),
+                ] {
+                    assert!(result.content.contains(needle), "{needle}");
+                }
+                assert!(!result.content.contains("MIDDLE"));
+                let full =
+                    std::fs::read_to_string(dir.path().join("offload").join(format!("{id}.txt")))
+                        .unwrap();
+                assert_eq!(full.matches("MIDDLE").count(), 2);
+                assert!(!full.contains("truncated"));
+                assert_eq!(
+                    hook.transform(&ctx, &view)
+                        .await
+                        .unwrap()
+                        .modified
+                        .unwrap()
+                        .content,
+                    result.content
+                );
+            }
+        }
     }
 
     #[test]

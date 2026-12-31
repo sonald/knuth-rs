@@ -161,10 +161,7 @@ mod tests {
                 arguments,
                 thought_signature: None,
             },
-            result: ToolResult {
-                outcome: ToolOutcome::ExecSuccess,
-                content: "ok".into(),
-            },
+            result: ToolResult::new(ToolOutcome::ExecSuccess, "ok".into()),
         }
     }
 

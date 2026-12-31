@@ -35,7 +35,20 @@ bitflags! {
 #[derive(Debug, Clone)]
 pub struct ToolResult {
     pub outcome: ToolOutcome,
+    /// Inline text, or a bounded preview when the full result is spooled.
     pub content: String,
+    pub(super) capture: Option<Arc<super::output::Capture>>,
+}
+
+impl ToolResult {
+    /// Construct an ordinary inline result, including replacements from hooks.
+    pub fn new(outcome: ToolOutcome, content: String) -> Self {
+        Self {
+            outcome,
+            content,
+            capture: None,
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]

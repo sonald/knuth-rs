@@ -1128,10 +1128,10 @@ impl AgentActor {
                 .commit_invocation_result(
                     key,
                     proposed,
-                    ToolResult {
-                        outcome: ToolOutcome::Cancelled,
-                        content: "Tool pre processing cancelled".to_string(),
-                    },
+                    ToolResult::new(
+                        ToolOutcome::Cancelled,
+                        "Tool pre processing cancelled".to_string(),
+                    ),
                     ctx,
                 )
                 .await;
@@ -1144,13 +1144,13 @@ impl AgentActor {
                     .commit_invocation_result(
                         key,
                         proposed,
-                        ToolResult {
-                            outcome: match e {
+                        ToolResult::new(
+                            match e {
                                 HookError::Cancelled => ToolOutcome::Cancelled,
                                 _ => ToolOutcome::Error,
                             },
-                            content: e.to_string(),
-                        },
+                            e.to_string(),
+                        ),
                         ctx,
                     )
                     .await;
@@ -1162,10 +1162,7 @@ impl AgentActor {
                 .commit_invocation_result(
                     key,
                     proposed.clone(),
-                    ToolResult {
-                        outcome: ToolOutcome::PolicyDenied,
-                        content: reason,
-                    },
+                    ToolResult::new(ToolOutcome::PolicyDenied, reason),
                     ctx,
                 )
                 .await;
@@ -1253,26 +1250,20 @@ impl AgentActor {
 
         let (result, additional_content) = if cancel.is_cancelled() {
             (
-                ToolResult {
-                    outcome: ToolOutcome::Cancelled,
-                    content: if effective.name == "bash" {
+                ToolResult::new(
+                    ToolOutcome::Cancelled,
+                    if matches!(effective.name.as_str(), "bash" | "python_exec") {
                         "Command cancelled. Side effects may have occurred.".into()
                     } else {
                         "Tool post processing cancelled".into()
                     },
-                },
+                ),
                 vec![],
             )
         } else {
             match data {
                 Ok(data) => (data.modified, data.additional_hints),
-                Err(e) => (
-                    ToolResult {
-                        outcome: ToolOutcome::Error,
-                        content: e.to_string(),
-                    },
-                    vec![],
-                ),
+                Err(e) => (ToolResult::new(ToolOutcome::Error, e.to_string()), vec![]),
             }
         };
 
@@ -1823,17 +1814,14 @@ mod tests {
             _ctx: &PolicyContext,
         ) -> ToolResult {
             let Some(tool) = self.registry.get(tool_call.name.as_str()) else {
-                return ToolResult {
-                    outcome: ToolOutcome::Error,
-                    content: ToolError::InvalidTool(tool_call.name.clone()).to_string(),
-                };
+                return ToolResult::new(
+                    ToolOutcome::Error,
+                    ToolError::InvalidTool(tool_call.name.clone()).to_string(),
+                );
             };
             match tool.execute(tool_call.arguments.clone(), cancel).await {
                 Ok(result) => result,
-                Err(error) => ToolResult {
-                    outcome: ToolOutcome::Error,
-                    content: error.to_string(),
-                },
+                Err(error) => ToolResult::new(ToolOutcome::Error, error.to_string()),
             }
         }
     }
@@ -1852,10 +1840,7 @@ mod tests {
             _cancel: CancellationToken,
             _ctx: &PolicyContext,
         ) -> ToolResult {
-            ToolResult {
-                outcome: ToolOutcome::PolicyDenied,
-                content: "denied".to_string(),
-            }
+            ToolResult::new(ToolOutcome::PolicyDenied, "denied".to_string())
         }
     }
 
@@ -1884,10 +1869,10 @@ mod tests {
             _ctx: &PolicyContext,
         ) -> ToolResult {
             self.executed.lock().unwrap().push(tool_call.name.clone());
-            ToolResult {
-                outcome: ToolOutcome::ExecSuccess,
-                content: serde_json::to_string(&tool_call.arguments).unwrap(),
-            }
+            ToolResult::new(
+                ToolOutcome::ExecSuccess,
+                serde_json::to_string(&tool_call.arguments).unwrap(),
+            )
         }
     }
 
@@ -1992,10 +1977,10 @@ mod tests {
             current: &ToolResultView,
         ) -> Result<AfterToolUseResult, HookError> {
             Ok(AfterToolUseResult {
-                modified: Some(ToolResult {
-                    outcome: current.result.outcome.clone(),
-                    content: format!("{}:{}", current.tool_call.name, current.result.content),
-                }),
+                modified: Some(ToolResult::new(
+                    current.result.outcome.clone(),
+                    format!("{}:{}", current.tool_call.name, current.result.content),
+                )),
                 additional_content: None,
             })
         }
@@ -2018,10 +2003,10 @@ mod tests {
             current: &ToolResultView,
         ) -> Result<AfterToolUseResult, HookError> {
             Ok(AfterToolUseResult {
-                modified: Some(ToolResult {
-                    outcome: current.result.outcome.clone(),
-                    content: format!("{}{}", self.prefix, current.result.content),
-                }),
+                modified: Some(ToolResult::new(
+                    current.result.outcome.clone(),
+                    format!("{}{}", self.prefix, current.result.content),
+                )),
                 additional_content: None,
             })
         }
@@ -2390,10 +2375,7 @@ mod tests {
             .handle()
             .send(AgentActorMessage::ToolFinished {
                 key,
-                result: ToolResult {
-                    outcome: ToolOutcome::Error,
-                    content: "stale result".to_string(),
-                },
+                result: ToolResult::new(ToolOutcome::Error, "stale result".to_string()),
             })
             .await
             .unwrap();
@@ -2402,10 +2384,7 @@ mod tests {
             .send(AgentActorMessage::ToolResultFinalized {
                 key,
                 data: Ok(AfterToolUseData {
-                    modified: ToolResult {
-                        outcome: ToolOutcome::Error,
-                        content: "stale finalized".to_string(),
-                    },
+                    modified: ToolResult::new(ToolOutcome::Error, "stale finalized".to_string()),
                     additional_hints: vec![],
                 }),
             })

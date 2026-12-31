@@ -1,10 +1,9 @@
-use std::time::Duration;
-
+use super::command::{self, Program};
 use ai::Tool;
 use async_trait::async_trait;
+#[cfg(test)]
 use knuth_core::ToolOutcome;
 use once_cell::sync::Lazy;
-use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 use crate::{ToolCapabilities, ToolDescription, ToolError};
@@ -41,44 +40,16 @@ impl AgentTool for PythonTool {
         workspace: &std::path::Path,
         input: ToolInput,
         cancel_token: CancellationToken,
-        _progress: Option<&crate::ToolProgress>,
+        progress: Option<&crate::ToolProgress>,
     ) -> Result<ToolResult, ToolError> {
         let code = required_string(&input, "code")?;
 
-        let mut command = Command::new("python3");
-        command
-            .current_dir(workspace)
-            .stdin(std::process::Stdio::null())
-            .env_remove("OSC7577_TOKEN");
-        let output = tokio::select! {
-            _ = cancel_token.cancelled() => {
-                return Ok(ToolResult {
-                    outcome: ToolOutcome::Cancelled,
-                    content: "Python execution cancelled".to_string(),
-                })
-            },
-            _ = tokio::time::sleep(Duration::from_secs(30)) => return Err(ToolError::TimeoutError(Duration::from_secs(30))),
-            result = command.kill_on_drop(true).arg("-c").arg(code).output() => {
-                result.map_err(|error| ToolError::Message(error.to_string()))?
+        command::run(Program::Python, workspace, code, cancel_token, |text| {
+            if let Some(progress) = progress {
+                progress.report(text);
             }
-        };
-
-        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-
-        let outcome = if output.status.success() {
-            ToolOutcome::ExecSuccess
-        } else {
-            ToolOutcome::Error
-        };
-
-        Ok(ToolResult {
-            outcome,
-            content: format!(
-                "Python exited with {}.\nstdout:\n{}\nstderr:\n{}",
-                output.status, stdout, stderr
-            ),
         })
+        .await
     }
 }
 

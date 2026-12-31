@@ -3,6 +3,8 @@
 mod content;
 mod history;
 #[cfg(unix)]
+mod output;
+#[cfg(unix)]
 mod tool_cancel;
 
 use serde_json::{Value, json};

@@ -150,10 +150,9 @@ impl App {
         let mut lines: Vec<Line> = Vec::new();
         if let Some(turn) = &self.turn {
             // Requested precedes permission checks. Only a snapshot confirms execution.
-            let visible = turn
-                .tools
-                .iter()
-                .filter(|row| !matches!(row, ToolRow::Bash {snapshot, ..} if snapshot.is_empty()));
+            let visible = turn.tools.iter().filter(
+                |row| !matches!(row, ToolRow::Command {snapshot, ..} if snapshot.is_empty()),
+            );
             let count = visible.clone().count();
             let elapsed = turn.started.elapsed();
             let frame = SPINNER[(elapsed.as_millis() / 80) as usize % SPINNER.len()];
@@ -199,7 +198,7 @@ impl App {
                         )
                         .cyan(),
                     ]),
-                    ToolRow::Bash {
+                    ToolRow::Command {
                         label,
                         started,
                         snapshot,

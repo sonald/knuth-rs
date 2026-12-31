@@ -1,4 +1,4 @@
-use super::output::Output;
+use super::output::Pipe;
 use crate::{ToolError, ToolResult};
 use knuth_core::ToolOutcome;
 #[cfg(unix)]
@@ -77,13 +77,19 @@ impl Drop for Process {
 }
 
 fn cancelled() -> ToolResult {
-    ToolResult {
-        outcome: ToolOutcome::Cancelled,
-        content: "Command cancelled. Side effects may have occurred.".into(),
-    }
+    ToolResult::new(
+        ToolOutcome::Cancelled,
+        "Command cancelled. Side effects may have occurred.".into(),
+    )
+}
+
+pub(super) enum Program {
+    Bash,
+    Python,
 }
 
 pub(super) async fn run(
+    program: Program,
     workspace: &std::path::Path,
     command: &str,
     cancel: CancellationToken,
@@ -92,7 +98,12 @@ pub(super) async fn run(
     if cancel.is_cancelled() {
         return Ok(cancelled());
     }
-    let mut cmd = Command::new("bash");
+    let (binary, label, timeout) = match program {
+        Program::Bash => ("bash", "Command", None),
+        Program::Python => ("python3", "Python", Some(Duration::from_secs(30))),
+    };
+    let deadline = timeout.map(|limit| Instant::now() + limit);
+    let mut cmd = Command::new(binary);
     cmd.current_dir(workspace)
         .env_remove("OSC7577_TOKEN")
         .arg("-c")
@@ -107,7 +118,7 @@ pub(super) async fn run(
     let mut process = Process(cmd.spawn().map_err(io_error)?);
     let mut stdout = process.0.stdout.take().unwrap();
     let mut stderr = process.0.stderr.take().unwrap();
-    let (mut out, mut err) = (Output::default(), Output::default());
+    let (mut out, mut err) = (Pipe::default(), Pipe::default());
     let (mut a, mut b) = ([0; 8192], [0; 8192]);
     let (mut out_open, mut err_open) = (true, true);
     // First tick confirms a real spawn even for silent commands. Refresh an
@@ -125,6 +136,10 @@ pub(super) async fn run(
         }
         tokio::select! {
             _ = cancel.cancelled() => continue,
+            _ = time::sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => {
+                process.stop().await.map_err(io_error)?;
+                return Err(ToolError::TimeoutError(timeout.unwrap()));
+            }
             result = process.0.wait(), if !out_open && !err_open => break result.map_err(io_error)?,
             _ = time::sleep_until(drain_until.unwrap_or_else(Instant::now)), if drain_until.is_some() => {
                 break process.0.wait().await.map_err(io_error)?;
@@ -132,13 +147,13 @@ pub(super) async fn run(
             count = stdout.read(&mut a), if out_open => {
                 let n = count.map_err(io_error)?;
                 out_open = n != 0;
-                out.push(&a[..n]);
+                out.push(&a[..n]).await;
                 dirty |= out_open;
             }
             count = stderr.read(&mut b), if err_open => {
                 let n = count.map_err(io_error)?;
                 err_open = n != 0;
-                err.push(&b[..n]);
+                err.push(&b[..n]).await;
                 dirty |= err_open;
             }
             _ = tick.tick() => {
@@ -146,7 +161,7 @@ pub(super) async fn run(
                     drain_until = Some(Instant::now() + Duration::from_millis(500));
                 }
                 if dirty || Instant::now() >= refresh {
-                    preview(format!("stdout: {}\nstderr: {}", out.preview(), err.preview()));
+                    preview(format!("stdout: {}\nstderr: {}", out.output.preview(), err.output.preview()));
                     dirty = false;
                     refresh = Instant::now() + Duration::from_secs(1);
                 }
@@ -158,18 +173,21 @@ pub(super) async fn run(
     } else {
         ""
     };
-    Ok(ToolResult {
-        outcome: if status.success() {
+    Ok(ToolResult::collected(
+        if status.success() {
             ToolOutcome::ExecSuccess
         } else {
             ToolOutcome::Error
         },
-        content: format!(
-            "Command exited with {status}.{incomplete}\nstdout:\n{}\nstderr:\n{}",
-            out.summary(),
-            err.summary()
-        ),
-    })
+        vec![
+            (
+                format!("{label} exited with {status}.{incomplete}\nstdout:\n"),
+                out.output,
+            ),
+            ("\nstderr:\n".to_string(), err.output),
+        ],
+        !out_open && !err_open,
+    ))
 }
 
 #[cfg(test)]
@@ -187,6 +205,7 @@ mod tests {
         let result = timeout(
             Duration::from_secs(10),
             run(
+                Program::Bash,
                 std::path::Path::new("."),
                 command,
                 CancellationToken::new(),
@@ -197,7 +216,21 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(result.outcome, ToolOutcome::Error);
-        assert!(result.content.len() < 4000);
+        assert!(result.is_preview() && result.content.len() < 140_000);
+        let mut saved = tokio::fs::File::from_std(tempfile::tempfile().unwrap());
+        result.write_full_output(&mut saved).await.unwrap();
+        use tokio::io::AsyncSeekExt;
+        saved.rewind().await.unwrap();
+        let mut full = String::new();
+        saved.read_to_string(&mut full).await.unwrap();
+        assert_eq!(
+            full,
+            format!(
+                "Command exited with exit status: 17.\nstdout:\nout-first{}out-last\nstderr:\nerr-first{}err-last",
+                "a".repeat(2_000_000),
+                "b".repeat(2_000_000)
+            )
+        );
         assert_eq!(result.content.matches("truncated").count(), 2);
         for needle in [
             "out-first",
@@ -222,6 +255,7 @@ mod tests {
         let result = timeout(
             Duration::from_secs(4),
             run(
+                Program::Bash,
                 std::path::Path::new("."),
                 &command,
                 CancellationToken::new(),
@@ -273,15 +307,21 @@ mod tests {
         let mut leader = None;
         let result = timeout(
             Duration::from_secs(4),
-            run(std::path::Path::new("."), &command, token.clone(), |text| {
-                if text.contains("ready") {
-                    let pid: String = text.chars().filter(char::is_ascii_digit).collect();
-                    if let Ok(id) = pid.parse::<i32>() {
-                        leader = Pid::from_raw(id);
-                        token.cancel();
+            run(
+                Program::Bash,
+                std::path::Path::new("."),
+                &command,
+                token.clone(),
+                |text| {
+                    if text.contains("ready") {
+                        let pid: String = text.chars().filter(char::is_ascii_digit).collect();
+                        if let Ok(id) = pid.parse::<i32>() {
+                            leader = Pid::from_raw(id);
+                            token.cancel();
+                        }
                     }
-                }
-            }),
+                },
+            ),
         )
         .await
         .unwrap()
@@ -297,6 +337,7 @@ mod tests {
         let result = timeout(
             Duration::from_secs(2),
             run(
+                Program::Bash,
                 std::path::Path::new("."),
                 "sleep 3 & printf complete",
                 CancellationToken::new(),
