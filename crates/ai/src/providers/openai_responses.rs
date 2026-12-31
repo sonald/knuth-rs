@@ -1035,8 +1035,12 @@ pub(crate) fn serialize_tools(tools: &[Tool]) -> Vec<Value> {
     tools
         .iter()
         .map(|t| {
+            // Responses can normalize an omitted strict flag by making every
+            // property required. Some calls must omit fields (e.g. a new
+            // file must have no expected_version, even an empty string).
             json!({
                 "type": "function",
+                "strict": false,
                 "name": t.name,
                 "description": t.description,
                 "parameters": t.parameters,
@@ -1274,6 +1278,35 @@ mod tests {
         let input = body["input"].as_array().unwrap();
         assert_eq!(input[0]["role"], "system");
         assert_eq!(input[0]["content"][0]["type"], "input_text");
+    }
+
+    #[test]
+    fn responses_keeps_creation_and_overwrite_arguments_distinct() {
+        let model = mk_model();
+        let parameters = json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "content": {"type": "string"},
+                "overwrite": {"type": "boolean"},
+                "expected_version": {"type": "string"}
+            },
+            "required": ["path", "content"],
+            "additionalProperties": false
+        });
+        let ctx = Context {
+            tools: Some(vec![Tool {
+                name: "write_file".into(),
+                description: "Omit expected_version for creation".into(),
+                parameters: parameters.clone(),
+            }]),
+            ..Context::default()
+        };
+        let body =
+            build_request_body(&model, &ctx, &Default::default(), &resolve_compat(&model)).unwrap();
+        let tool = &body["tools"][0];
+        assert_eq!(tool["strict"], false);
+        assert_eq!(tool["parameters"], parameters);
     }
 
     #[test]

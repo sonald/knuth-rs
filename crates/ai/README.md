@@ -49,6 +49,10 @@ live API availability. OpenAI/Codex reasoning maps and Anthropic adaptive thinki
 covered by request-capture tests. Tiered pricing, input limits and mid-conversation effort
 updates remain unimplemented; see the [catalog update record](MODEL_CATALOG.md).
 
+Responses function tools explicitly send `strict: false` so the API keeps optional
+arguments optional. For instance, creating a file must omit `expected_version`.
+Tool batch validation and file version checks still run locally.
+
 ### HTTPS
 
 The HTTP client validates server certificates using both WebPKI and the native trust
