@@ -49,6 +49,12 @@ live API availability. OpenAI/Codex reasoning maps and Anthropic adaptive thinki
 covered by request-capture tests. Tiered pricing, input limits and mid-conversation effort
 updates remain unimplemented; see the [catalog update record](MODEL_CATALOG.md).
 
+### HTTPS
+
+The HTTP client validates server certificates using both WebPKI and the native trust
+store. On Linux, a managed proxy's CA can be supplied through the system trust
+store or the process's `SSL_CERT_FILE` PEM bundle. Hostname verification stays enabled.
+
 ### Tests
 
 ```
