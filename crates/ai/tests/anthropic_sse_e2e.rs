@@ -492,6 +492,11 @@ async fn tool_batches_require_complete_objects_and_an_unambiguous_terminal() {
     let unknown = text.replace("\"text\"", "\"future_block\"");
     let prefix = delta(r#"{"x":"a"#);
     let suffix = delta("c\"}");
+    let cut = format!("{start}{prefix}");
+    let limit = reason("max_tokens");
+    let later_cut = cut
+        .replace("\"index\":0", "\"index\":1")
+        .replace("\"id\":\"a\"", "\"id\":\"b\"");
     let broken = format!("{start}{prefix}data: !\n\n{suffix}{close}{end}{stop}");
     let mut bytes = broken.as_bytes().to_vec();
     bytes[broken.find('!').unwrap()] = 0xff;
@@ -502,6 +507,15 @@ async fn tool_batches_require_complete_objects_and_an_unambiguous_terminal() {
     let ctx = user_ctx("test");
     for (wire, expected) in [
         (format!("{valid}{end}{stop}"), StopReason::ToolUse),
+        (format!("{cut}{limit}{usage}{stop}"), StopReason::Length),
+        (
+            format!("{valid}{later_cut}{limit}{usage}{stop}"),
+            StopReason::Length,
+        ),
+        (format!("{cut}{limit}"), StopReason::Error),
+        (format!("{cut}{limit}{close}{stop}"), StopReason::Error),
+        (format!("{cut}{limit}{end}{stop}"), StopReason::Error),
+        (format!("{cut}{close}{limit}{stop}"), StopReason::Error),
         (
             format!("{start}{prefix}data:\n\n{suffix}{close}{end}{stop}"),
             StopReason::Error,
@@ -614,6 +628,9 @@ async fn tool_batches_require_complete_objects_and_an_unambiguous_terminal() {
             match event {
                 AssistantMessageEvent::Done { message, .. } => {
                     assert_ne!(expected, StopReason::Error);
+                    if expected == StopReason::Length {
+                        assert!(message.content.is_empty(), "no partial batch may run");
+                    }
                     if wire.starts_with(second.as_bytes()) {
                         assert_eq!(message.content.len(), 2);
                         assert!(

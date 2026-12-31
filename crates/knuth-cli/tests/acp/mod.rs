@@ -282,6 +282,67 @@ impl Model {
 }
 
 #[tokio::test]
+async fn truncated_arguments_report_usage_without_dispatching_or_retrying() {
+    let (home, listener) = crate::fixture().await;
+    let mut editor = Editor::start(home.path(), &listener, "ask").await;
+    let sid = editor.create(2, home.path()).await;
+    editor.prompt(3, &sid, "create unfinished.txt", "one").await;
+    editor.result(3).await;
+    let mut model = Model::next(&listener).await;
+    model
+        .event(
+            "content_block_start",
+            json!({"index":0,"content_block":{
+                "type":"tool_use","name":"write_file","id":"draft","input":{}
+            }}),
+        )
+        .await;
+    model.event("content_block_delta", json!({"index":0,"delta":{
+        "type":"input_json_delta","partial_json":r#"{"path":"unfinished.txt","content":"abc"#
+    }})).await;
+    model.event("message_delta", json!({"delta":{"stop_reason":"max_tokens"},
+        "usage":{"cache_read_input_tokens":50000,"cache_creation_input_tokens":500,"output_tokens":64}
+    })).await;
+    model.event("message_stop", json!({})).await;
+    assert_eq!(editor.state(&sid, "idle").await["stopReason"], "max_tokens");
+    assert!(
+        editor
+            .seen
+            .iter()
+            .map(update)
+            .any(|u| u["sessionUpdate"] == "usage_update" && u["used"] == 50573)
+    );
+    assert!(
+        !editor
+            .seen
+            .iter()
+            .any(|m| m["method"] == "session/request_permission")
+    );
+    editor.eof().await;
+
+    let mut editor = Editor::start(home.path(), &listener, "ask").await;
+    editor
+        .request(
+            2,
+            "session/resume",
+            json!({"sessionId":sid, "cwd":home.path()}),
+        )
+        .await;
+    editor.result(2).await;
+    editor.prompt(3, &sid, "new question", "two").await;
+    editor.result(3).await;
+    let mut model = Model::next(&listener).await;
+    let input = model.body["messages"].to_string();
+    assert!(input.contains("new question") && !input.contains("unfinished.txt"));
+    assert!(!input.contains("tool_use"));
+    model.text("ok").await;
+    model.finish().await;
+    assert_eq!(editor.state(&sid, "idle").await["stopReason"], "end_turn");
+    assert!(!home.path().join("unfinished.txt").exists());
+    editor.eof().await;
+}
+
+#[tokio::test]
 async fn truncated_reply_is_visible_to_editors_and_fails_chat_even_if_the_next_line_succeeds() {
     let (home, listener) = crate::fixture().await;
     let partial = async || {

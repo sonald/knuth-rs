@@ -402,6 +402,12 @@ struct ResponseState {
 }
 
 impl ResponseState {
+    fn has_open_tool(&self) -> bool {
+        self.blocks
+            .values()
+            .any(|b| matches!(b, Block::Collecting { .. }))
+    }
+
     fn observe_usage(&mut self, usage: &mut Usage, snapshot: &Value) {
         update_usage(usage, snapshot);
         // A later message_delta may report only output_tokens.
@@ -576,14 +582,10 @@ fn handle_sse(
                 .pointer("/delta/stop_reason")
                 .filter(|v| !v.is_null())
             {
-                if state
-                    .blocks
-                    .values()
-                    .any(|b| matches!(b, Block::Collecting { .. }))
-                {
+                let reason = raw.as_str().ok_or("invalid stop reason")?;
+                if reason != "max_tokens" && state.has_open_tool() {
                     return Err("stop reason before tool block closed");
                 }
-                let reason = raw.as_str().ok_or("invalid stop reason")?;
                 if reason == "schema_enforcement_failed" {
                     return Err("schema_enforcement_failed");
                 }
@@ -613,10 +615,15 @@ fn handle_sse(
                 });
                 return Ok(false);
             }
-            let has_tool = state
-                .blocks
-                .values()
-                .any(|b| matches!(b, Block::ClosedTool));
+            // Sonnet can hit the output limit mid-argument without sending
+            // content_block_stop. Only message_stop confirms this terminal.
+            let truncated =
+                state.stop_reason.as_deref() == Some("max_tokens") && state.has_open_tool();
+            let has_tool = truncated
+                || state
+                    .blocks
+                    .values()
+                    .any(|b| matches!(b, Block::ClosedTool));
             // ensure_block may leave temporary empty text slots during
             // out-of-order delivery. Never publish a placeholder as real text.
             for (position, (&idx, block)) in state.blocks.iter().enumerate() {
@@ -632,12 +639,21 @@ fn handle_sse(
                     Block::InvalidOther if has_tool => {
                         return Err("invalid non-tool block in tool batch");
                     }
-                    Block::Collecting { .. } => return Err("unfinished tool block"),
-                    Block::ClosedTool if state.stop_reason.as_deref() != Some("tool_use") => {
+                    Block::Collecting { .. } if !truncated => return Err("unfinished tool block"),
+                    Block::ClosedTool
+                        if !truncated && state.stop_reason.as_deref() != Some("tool_use") =>
+                    {
                         return Err("tool batch requires a tool_use stop reason");
                     }
                     _ => {}
                 }
+            }
+            if truncated {
+                // The harness dispatches calls from the terminal message.
+                // Discard the entire batch, including closed siblings.
+                partial
+                    .content
+                    .retain(|c| !matches!(c, ContentBlock::ToolCall(_)));
             }
             let reason = match partial.stop_reason {
                 StopReason::ToolUse => DoneReason::ToolUse,
