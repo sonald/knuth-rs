@@ -20,6 +20,7 @@ const NEW_MODELS: &[&str] = &[
     "claude-fable-5-1",
     "claude-opus-5-5",
     "claude-sonnet-5-5",
+    "claude-sonnet-5-6",
     "claude-haiku-5-5",
 ];
 
@@ -202,7 +203,7 @@ async fn legacy_models_keep_budget_thinking_and_explicit_disabled() {
 
 #[tokio::test]
 async fn invalid_thinking_and_effort_fail_before_http() {
-    for id in &NEW_MODELS[..3] {
+    for &id in NEW_MODELS.iter().filter(|&&id| id != "claude-haiku-5-5") {
         rejected(id, json!({"thinking":{"type":"disabled"}}), None).await;
         rejected(id, json!({"reasoning_effort":"off"}), None).await;
     }

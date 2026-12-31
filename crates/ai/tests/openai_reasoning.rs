@@ -265,6 +265,7 @@ async fn native_catalog_minimal_is_rejected_when_explicitly_unsupported() {
         "gpt-5.6-sol",
         "gpt-5.6-terra",
         "gpt-6-astra",
+        "gpt-6.2-sol",
     ] {
         let mut model = ai::get_model(&"openai".into(), id).unwrap();
         model.base_url = "http://127.0.0.1:1".into();

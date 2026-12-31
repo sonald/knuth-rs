@@ -141,3 +141,9 @@ cargo test -p ai --features all-providers --test models_catalog
 固定上游提交更新为 [babe30a7](https://github.com/earendil-works/pi/commit/babe30a7e6c185346c85859da30b58183e5964f0)，目录 revision 为 `sha256-7fe1b41feaf43a7aad4bc832e6b306c7ced56e6d41bbc724b74e91eeacff6edf`。新增 `openai` 和 `openai-codex` 的 `gpt-6-luna`、`gpt-6-sol`、`gpt-6.1-sol`，其余目录条目不变。
 
 [OpenAI 官方模型目录](https://developers.openai.com/api/docs/models)也列出 `gpt-6.1-terra`，但此固定上游目录没有对应聊天模型，暂未加入。官方列出的旗舰模型上下文窗口为 1.05M；上游目录的上下文额度更保守（直接 API 为 272000，Codex 的 6.1 Sol 为 500000），本次沿用上游值。目录记录不代表账号拥有访问权限或真实请求已验证，分档费用仍不参与 Rust 的费用计算。
+
+## 2026-12-31 直连模型
+
+按 [pi v1.12.0 的固定目录](https://github.com/earendil-works/pi/blob/145f6b3a1f9239e82e587ad60a17290227ae1b55/nix/model-catalog.json) 重新生成所选 20 项。新增 `openai/gpt-6.2-sol` 和 `anthropic/claude-sonnet-5-6`，可直接用作 `KNUTH_MODEL`，无需自定义地址。原有条目中只有 `openai-codex` 的 GPT-6 Astra、Luna、Sol 和 6.1 Sol 增加 `supportsMidConvoEffort` 元数据，运行时仍不消费该字段。
+
+[OpenAI](https://developers.openai.com/api/docs/models/gpt-6.2-sol) 和 [Anthropic](https://platform.claude.com/docs/en/about-claude/pricing) 的标准短上下文价格均为每百万输入 2 美元、输出 10 美元。Sol 的目录窗口沿用上游的 272,000，超过此输入量的分档价格未计入 Rust 费用估算。账号权限和实际费用以服务商为准。

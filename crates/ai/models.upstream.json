@@ -1,7 +1,7 @@
 {
   "repository": "https://github.com/earendil-works/pi",
-  "commit": "babe30a7e6c185346c85859da30b58183e5964f0",
-  "revision": "sha256-7fe1b41feaf43a7aad4bc832e6b306c7ced56e6d41bbc724b74e91eeacff6edf",
+  "commit": "145f6b3a1f9239e82e587ad60a17290227ae1b55",
+  "revision": "sha256-de187325a7394a89bff69c34d682687ecd9ecdf1d10719aabaf873b92c43a7ca",
   "models": {
     "openai": [
       "gpt-5.6-luna",
@@ -10,7 +10,8 @@
       "gpt-6-astra",
       "gpt-6-luna",
       "gpt-6-sol",
-      "gpt-6.1-sol"
+      "gpt-6.1-sol",
+      "gpt-6.2-sol"
     ],
     "openai-codex": [
       "gpt-5.6-luna",
@@ -25,6 +26,7 @@
       "claude-fable-5-1",
       "claude-opus-5-5",
       "claude-sonnet-5-5",
+      "claude-sonnet-5-6",
       "claude-haiku-5-5"
     ]
   }
