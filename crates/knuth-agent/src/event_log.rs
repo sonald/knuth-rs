@@ -21,6 +21,9 @@ use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 use tracing::debug;
 
+/// Reserved when budgeting failed tool results for the model.
+pub const TOOL_ERROR_PREFIX: &str = "Tool call failed with details: \n";
+
 /// Append-only session log.
 ///
 /// Owns the three things that must stay in sync on every durable event:
@@ -425,7 +428,7 @@ impl ConversationState {
                 // (e.g. Anthropic's tool_result.is_error).
                 let is_error = !outcome.is_success();
                 let result_text = if is_error {
-                    format!("Tool call failed with details: \n{}", content)
+                    format!("{TOOL_ERROR_PREFIX}{content}")
                 } else {
                     content.clone()
                 };

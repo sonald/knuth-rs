@@ -247,8 +247,8 @@ async fn build_session(
     let skill_list = interactive.then(|| tui::describe_skills(&skills));
     let mut policy_engine =
         DefaultPolicyEngine::with_skills(user_settings.base.policy_mode.clone(), skills);
-    let client = skill_list
-        .map(|list| tui::Client::new(&mut policy_engine, &user_settings.base.policy_mode, list));
+    let approvals = (interactive && matches!(user_settings.base.policy_mode, PolicyMode::Ask))
+        .then(|| policy_engine.command_approvals());
 
     let session_id = match mode {
         SessionMode::Resume { id, .. } => id,
@@ -266,6 +266,14 @@ async fn build_session(
     let config = user_settings
         .base
         .agent_config(workspace.clone(), session_dir, policy_engine);
+    let client = skill_list.map(|list| {
+        tui::Client::new(
+            config.policy_engine.as_ref(),
+            &user_settings.base.policy_mode,
+            list,
+            approvals,
+        )
+    });
     let mut session = match mode {
         SessionMode::Resume {
             interactive: true, ..

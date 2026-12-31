@@ -3,10 +3,7 @@ use super::{CommandApproval, Receiver, UserSettings};
 use crate::output::preview_line;
 use knuth_agent::{SessionUsage, policy::PolicyEngineTrait};
 use knuth_core::ids::SessionId;
-use knuth_kit::{
-    policy::{DefaultPolicyEngine, PolicyMode},
-    skill::SkillSet,
-};
+use knuth_kit::{policy::PolicyMode, skill::SkillSet};
 
 pub(super) const COMMANDS: &[(&str, &str)] = &[
     ("/help", "Show commands and shortcuts"),
@@ -28,7 +25,12 @@ pub struct Client {
 }
 
 impl Client {
-    pub(crate) fn new(engine: &mut DefaultPolicyEngine, mode: &PolicyMode, skills: String) -> Self {
+    pub(crate) fn new(
+        engine: &dyn PolicyEngineTrait,
+        mode: &PolicyMode,
+        skills: String,
+        approvals: Option<Receiver<CommandApproval>>,
+    ) -> Self {
         let tools = engine.schemas();
         let mut tool_list = format!(
             "Registered tools ({}) · subject to {} policy\n",
@@ -44,7 +46,7 @@ impl Client {
             ));
         }
         Self {
-            approvals: matches!(mode, PolicyMode::Ask).then(|| engine.command_approvals()),
+            approvals,
             tools: tool_list,
             skills,
         }

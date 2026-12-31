@@ -62,6 +62,12 @@ SDK 使用 `PolicyContext::default()` 构造上下文，Actor 填入调用身份
 
 [恢复检查](../crates/knuth-agent/src/event_log/recovery.rs) 可在未启动 Session 时读取证据。区分未提出、已提出未请求、已请求但结果未知和已有有效回执。已有结果直接使用，缺结果时外部操作可能已经成功，禁止据此重试。12B 对缺必要回执或矛盾证据阻止恢复。历史进度、能否打开、是否调度旧输入、是否授权执行分别判断。新 Actor 空闲或 `SessionEnded(Success)` 均不证明前一轮完成，未结束 Turn 也不一律阻塞。
 
+## 工具输出
+
+默认配置在所有客户端使用同一个 [OutputOffloadHook](../crates/knuth-kit/src/hooks/tool_offload.rs)。`hooks.output_offload.max_bytes` 默认 4,000，含提示和模型错误前缀，按 UTF-8 边界和配置的首尾行数截取。极小预算可能只够固定错误前缀或部分提示。已提交的回执决定历史和模型上下文，重放不重新执行或读取归档。
+
+超限的成功和失败结果在当前会话 `offload/<调用 UUID>.txt` 内保存，单条最多 16 MiB。先写临时文件，完整写入后再发布，写入失败保留原结论并标明全文不可用。取消和拒绝不归档。模型可调用只读工具 [read_output](../crates/knuth-kit/src/hooks/output_store.rs)，传提示中的 `output_id` 并按 `next_offset` 继续，offset 和 limit 均按字节计，不能指定路径。归档随会话目录保留，可能含敏感信息。
+
 ## F2 只读代码探索
 
 [默认注册表](../crates/knuth-agent/src/tools/tools.rs)将[三个工具](../crates/knuth-agent/src/tools/explore.rs)声明为 READ_FILE。ReadOnly 与 AcceptEdits 均可探索，无需开放命令执行。沿用 read_file 的路径基准（会话工作目录，允许绝对路径），不提供文件沙箱。

@@ -373,7 +373,7 @@ fn tool_call(
 ) -> (s::ToolCallUpdate, Option<s::DiffChange>) {
     use s::ToolKind::*;
     let kind = match name {
-        "read_file" | "skill" => Read,
+        "read_file" | "read_output" | "skill" => Read,
         "grep" | "glob" | "list_dir" => Search,
         "write_file" | "edit_file" => Edit,
         "bash" | "python_exec" => Execute,

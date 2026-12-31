@@ -57,9 +57,13 @@ impl Settings {
         &self,
         workspace: PathBuf,
         session_dir: PathBuf,
-        policy: DefaultPolicyEngine,
+        mut policy: DefaultPolicyEngine,
     ) -> AgentConfig {
         let offload: OffloadConfig = self.hook_config("output_offload");
+        policy.register(Arc::new(crate::hooks::ReadOutput::new(
+            session_dir.clone(),
+            offload.max_bytes,
+        )));
         let mut hooks = HookRegistry::new();
         hooks.register(Hook::AfterToolUse(Arc::new(ToolCountHook::new(20))));
         hooks.register(Hook::AfterToolUse(Arc::new(RepeatedToolCallWarning::new(

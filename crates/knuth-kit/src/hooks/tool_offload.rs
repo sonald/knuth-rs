@@ -1,13 +1,13 @@
+use super::output_store;
 use async_trait::async_trait;
 use knuth_agent::{
     ToolResult,
     hooks::{AfterToolUseHook, AfterToolUseResult, HookContext, HookError, ToolResultView},
 };
+use knuth_core::ids::ToolInvocationId;
 use knuth_core::{ToolOutcome, ids::HookId};
 use serde::Deserialize;
-use tracing::{debug, warn};
-
-const OFFLOAD_SUBDIR: &str = "offload";
+use tracing::warn;
 
 // ── 算法选择（预留 LLMSummary）───────────────────────────
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
@@ -83,179 +83,155 @@ impl AfterToolUseHook for OutputOffloadHook {
         current: &ToolResultView,
     ) -> Result<AfterToolUseResult, HookError> {
         let content = &current.result.content;
-
-        // 1) 只截断成功输出
-        if current.result.outcome != ToolOutcome::ExecSuccess {
+        let mut config = self.config.clone();
+        if !current.result.outcome.is_success() {
+            config.max_bytes = config
+                .max_bytes
+                .saturating_sub(knuth_agent::TOOL_ERROR_PREFIX.len());
+        }
+        let budget = config.max_bytes;
+        if content.len() <= budget {
             return Ok(AfterToolUseResult::pass_through());
         }
 
-        // 2) 未超阈值，跳过
-        if content.len() <= self.config.max_bytes {
-            return Ok(AfterToolUseResult::pass_through());
-        }
-
-        // 3) 幂等：磁盘上已有 offload 文件 → 跳过
-        if let Some(invocation_id) = ctx.invocation_id {
-            let offload_path = ctx
-                .session_dir
-                .join(OFFLOAD_SUBDIR)
-                .join(format!("{invocation_id}.txt"));
-            if offload_path.exists() {
-                debug!(
-                    invocation_id = %invocation_id,
-                    "offload file already exists, skipping"
-                );
-                return Ok(AfterToolUseResult::pass_through());
-            }
-        }
-
-        // 4) 持久化原始输出
-        let saved_path = self.save_original(ctx, content).await;
-
-        // 5) 执行截断
-        // Keep the file identity and version outside the truncatable body,
-        // even under Tail. The digest covers bytes the model may never see.
-        let header_end = match current.tool_call.name.as_str() {
-            "read_file" => content.match_indices('\n').nth(2),
-            name if knuth_agent::is_file_mutation(name) => content.match_indices('\n').nth(1),
-            _ => None,
+        let name = current.tool_call.name.as_str();
+        // Never publish an interrupted result or recursively store a lookup error.
+        let save = name != "read_output"
+            && matches!(
+                current.result.outcome,
+                ToolOutcome::ExecSuccess | ToolOutcome::Error
+            );
+        let saved = match ctx.invocation_id.filter(|_| save) {
+            Some(id) => match output_store::save(&ctx.session_dir, id, content).await {
+                Ok(()) => Some(id),
+                Err(e) => {
+                    warn!(%id, %e, "could not preserve tool output");
+                    None
+                }
+            },
+            None => None,
         };
-        let truncated = if let Some((end, _)) = header_end
-            && content
-                .lines()
-                .nth(1)
-                .is_some_and(|s| s.starts_with("Version: sha256:"))
+        let text = if matches!(name, "list_dir" | "glob" | "grep")
+            && current.result.outcome.is_success()
         {
-            let (header, body) = content.split_at(end + 1);
-            let mut config = self.config.clone();
-            config.max_bytes = config.max_bytes.saturating_sub(header.len());
-            format!("{header}{}", truncate(body, &config, saved_path.as_deref()))
+            page(content, budget, saved)
         } else {
-            truncate(content, &self.config, saved_path.as_deref())
-        };
-
-        debug!(
-            tool = current.tool_call.name,
-            original_len = content.len(),
-            truncated_len = truncated.len(),
-            "truncated tool output"
-        );
-
+            None
+        }
+        .unwrap_or_else(|| excerpt(name, content, &config, saved));
+        debug_assert!(text.len() <= budget);
         Ok(AfterToolUseResult {
             modified: Some(ToolResult {
                 outcome: current.result.outcome.clone(),
-                content: truncated,
+                content: text,
             }),
             additional_content: None,
         })
     }
 }
 
-impl OutputOffloadHook {
-    /// 保存原始输出到 `<session_dir>/offload/<invocation_id>.txt`。
-    /// 失败不阻塞截断，仅 warn。
-    async fn save_original(&self, ctx: &HookContext, content: &str) -> Option<String> {
-        let invocation_id = ctx.invocation_id?;
-        let dir = ctx.session_dir.join(OFFLOAD_SUBDIR);
-
-        if let Err(e) = tokio::fs::create_dir_all(&dir).await {
-            warn!("failed to create offload dir {}: {e}", dir.display());
-            return None;
-        }
-
-        let path = dir.join(format!("{invocation_id}.txt"));
-        match tokio::fs::write(&path, content).await {
-            Ok(()) => {
-                debug!("saved original output to {}", path.display());
-                Some(path.display().to_string())
-            }
-            Err(e) => {
-                warn!("failed to save original output to {}: {e}", path.display());
-                None
-            }
-        }
+// A saved page keeps its original cursor. Never split a path or emit partial JSON.
+fn page(content: &str, budget: usize, saved: Option<ToolInvocationId>) -> Option<String> {
+    let mut page: serde_json::Value = serde_json::from_str(content).ok()?;
+    let rows = page.get_mut("results")?.as_array_mut()?;
+    rows.clear();
+    page["incomplete"] = "page truncated".into();
+    if let Some(id) = saved {
+        page["read_output"] = serde_json::json!({"output_id":id});
+    }
+    let result = page.to_string();
+    if result.len() <= budget {
+        Some(result)
+    } else {
+        let marker = r#"{"incomplete":"page truncated"}"#;
+        (marker.len() <= budget).then(|| marker.into())
     }
 }
 
-// ── 核心截断函数（纯函数，易于单测）─────────────────────
-fn truncate(content: &str, config: &OffloadConfig, saved_path: Option<&str>) -> String {
-    let lines: Vec<&str> = content.lines().collect();
-    let total_lines = lines.len();
-    let original_chars = content.len();
-
-    let min_keepable = match config.strategy {
-        TruncationStrategy::HeadTail => config.head_lines + config.tail_lines,
-        TruncationStrategy::Head => config.head_lines,
-        TruncationStrategy::Tail => config.tail_lines,
+fn excerpt(name: &str, text: &str, cfg: &OffloadConfig, saved: Option<ToolInvocationId>) -> String {
+    let budget = cfg.max_bytes;
+    let note = match saved {
+        Some(id) => format!("[truncated; read_output output_id={id}]"),
+        None => "[truncated; full output unavailable]".to_string(),
     };
-
-    // 行数不够分（超长单行等），fallback 到字符级截断
-    if total_lines <= min_keepable {
-        return char_level_truncate(content, config.max_bytes, saved_path);
-    }
-
-    let (head_part, tail_part, omitted_lines) = match config.strategy {
-        TruncationStrategy::HeadTail => {
-            let head = lines[..config.head_lines].join("\n");
-            let tail = lines[total_lines - config.tail_lines..].join("\n");
-            let omitted = total_lines - config.head_lines - config.tail_lines;
-            (Some(head), Some(tail), omitted)
-        }
-        TruncationStrategy::Head => {
-            let head = lines[..config.head_lines].join("\n");
-            (Some(head), None, total_lines - config.head_lines)
-        }
-        TruncationStrategy::Tail => {
-            let tail = lines[total_lines - config.tail_lines..].join("\n");
-            (None, Some(tail), total_lines - config.tail_lines)
-        }
+    let note = if note.len() <= budget {
+        &note
+    } else {
+        "[truncated]"
     };
-
-    let saved_note = saved_path
-        .map(|p| format!(" Full output saved to: {p}"))
-        .unwrap_or_default();
-    let marker = format!(
-        "\n... [truncated: {omitted_lines} lines omitted, \
-         original: {total_lines} lines / {original_chars} chars.{saved_note}] ...\n"
-    );
-
-    match (head_part, tail_part) {
-        (Some(h), Some(t)) => format!("{h}{marker}{t}"),
-        (Some(h), None) => format!("{h}{marker}"),
-        (None, Some(t)) => format!("{marker}{t}"),
-        (None, None) => unreachable!(),
+    if note.len() >= budget {
+        return note[..budget].to_string();
     }
-}
-
-/// 字符级 fallback：行数不多但单行超长
-fn char_level_truncate(content: &str, max_bytes: usize, saved_path: Option<&str>) -> String {
-    let half = max_bytes / 2;
-    let head_end = content.floor_char_boundary(half);
-    let tail_start = content.ceil_char_boundary(content.len().saturating_sub(half));
-
-    // 头尾重叠或截掉太少时，直接保留前 max_bytes 个字节
-    if head_end >= tail_start {
-        let end = content.floor_char_boundary(max_bytes);
-        let omitted = content.len() - end;
-        let saved_note = saved_path
-            .map(|p| format!(" Full output saved to: {p}"))
+    let lines = if name == "read_file" {
+        3
+    } else if knuth_agent::is_file_mutation(name) {
+        2
+    } else {
+        0
+    };
+    let mut header = "";
+    if lines > 0
+        && text
+            .lines()
+            .nth(1)
+            .is_some_and(|s| s.starts_with("Version: sha256:"))
+    {
+        if let Some((end, _)) = text.match_indices('\n').nth(lines - 1) {
+            header = &text[..=end];
+        }
+    } else if matches!(name, "bash" | "python_exec")
+        && (text.starts_with("Command exited with ") || text.starts_with("Python exited with "))
+    {
+        header = text.split_inclusive('\n').next().unwrap_or_default();
+    }
+    let body = &text[header.len()..];
+    let available = budget - note.len();
+    // Keep the version even when the path alone is too long for the budget.
+    if header.len() > available {
+        header = header
+            .split_inclusive('\n')
+            .nth(1)
+            .filter(|s| s.starts_with("Version: sha256:") && s.len() <= available)
             .unwrap_or_default();
-        return format!(
-            "{}\n... [truncated: {omitted} bytes omitted from end.{saved_note}] ...",
-            &content[..end]
-        );
     }
-
-    let head = &content[..head_end];
-    let tail = &content[tail_start..];
-    let omitted = content.len() - head.len() - tail.len();
-
-    let saved_note = saved_path
-        .map(|p| format!(" Full output saved to: {p}"))
-        .unwrap_or_default();
-    format!("{head}\n... [truncated: {omitted} bytes removed from middle.{saved_note}] ...\n{tail}")
+    let remaining = available - header.len();
+    if remaining < 2 {
+        return format!("{header}{note}");
+    }
+    let (head, tail) = ends(body, cfg, remaining - 2);
+    format!("{header}{head}\n{note}\n{tail}")
 }
 
+fn ends<'a>(body: &'a str, cfg: &OffloadConfig, bytes: usize) -> (&'a str, &'a str) {
+    use TruncationStrategy::*;
+    let front = if cfg.strategy == Tail {
+        0
+    } else {
+        cfg.head_lines
+    };
+    let back = if cfg.strategy == Head {
+        0
+    } else {
+        cfg.tail_lines
+    };
+    let head_max = body
+        .split_inclusive('\n')
+        .take(front)
+        .map(str::len)
+        .sum::<usize>();
+    let tail_max = body
+        .split_inclusive('\n')
+        .rev()
+        .take(back)
+        .map(str::len)
+        .sum::<usize>();
+    let mut head = head_max.min(if back > 0 { bytes / 2 } else { bytes });
+    let tail = tail_max.min(bytes - head);
+    head = head_max.min(bytes - tail);
+    let start = body.floor_char_boundary(head);
+    let end = body.ceil_char_boundary(body.len().saturating_sub(tail).max(start));
+    (&body[..start], &body[end..])
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -377,6 +353,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn output_budget_includes_the_marker_and_covers_failed_commands() {
+        let dir = TempDir::new();
+        let hook = OutputOffloadHook::new(OffloadConfig::default());
+        for outcome in [ToolOutcome::ExecSuccess, ToolOutcome::Error] {
+            let id = ToolInvocationId::new();
+            let ctx = test_context(dir.path().to_owned(), Some(id));
+            let text = format!("{}MIDDLE{}", "a".repeat(5000), "b".repeat(5000));
+            let view = test_view(outcome.clone(), text.clone());
+            let output = hook.transform(&ctx, &view).await.unwrap().modified.unwrap();
+            assert_eq!(output.outcome, outcome);
+            let prefix = if outcome.is_success() {
+                0
+            } else {
+                knuth_agent::TOOL_ERROR_PREFIX.len()
+            };
+            assert!(output.content.len() + prefix <= 4000);
+            assert!(output.content.contains(&id.to_string()));
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("offload").join(format!("{id}.txt")))
+                    .unwrap(),
+                text
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn short_output_not_truncated() {
         let hook = OutputOffloadHook::new(OffloadConfig {
             max_bytes: 100,
@@ -391,149 +393,90 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn error_output_not_truncated() {
+    async fn strategies_bound_utf8_lines_and_tiny_budgets() {
+        use TruncationStrategy::*;
+        let dir = TempDir::new();
+        let ctx = test_context(dir.path().into(), None);
+        let long = format!(
+            "first\nsecond\nthird\n{}\nlast-but-one\nlast",
+            "中文".repeat(2000)
+        );
+        for strategy in [HeadTail, Head, Tail] {
+            for max_bytes in [0, 1, 10, 50, 100, 4000] {
+                let config = OffloadConfig {
+                    max_bytes,
+                    strategy,
+                    head_lines: 2,
+                    tail_lines: 2,
+                    ..Default::default()
+                };
+                let hook = OutputOffloadHook::new(config.clone());
+                let view = test_view(ToolOutcome::Error, long.clone());
+                let result = hook.transform(&ctx, &view).await.unwrap().modified.unwrap();
+                assert_eq!(result.outcome, ToolOutcome::Error);
+                assert!(result.content.len() <= max_bytes);
+                if max_bytes >= 100 {
+                    assert_eq!(result.content.contains("first\nsecond"), strategy != Tail);
+                    assert_eq!(
+                        result.content.contains("last-but-one\nlast"),
+                        strategy != Head
+                    );
+                    assert!(!result.content.contains("third"));
+                    assert!(result.content.contains("unavailable"));
+                }
+                for body in [
+                    "中文".repeat(8000),
+                    "很长的一行".repeat(300).repeat(200) + &"\n".repeat(300),
+                ] {
+                    let text = excerpt("bash", &body, &config, None);
+                    assert!(text.len() <= max_bytes);
+                    if max_bytes >= 100 && !body.contains('\n') {
+                        assert_eq!(text.starts_with('中'), strategy != Tail);
+                        assert_eq!(text.ends_with('文'), strategy != Head);
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn disk_failure_does_not_change_outcome_or_claim_an_archive() {
+        let dir = TempDir::new();
+        std::fs::write(dir.path().join("offload"), "blocked").unwrap();
+        let ctx = test_context(dir.path().into(), Some(ToolInvocationId::new()));
+        let hook = OutputOffloadHook::new(OffloadConfig::default());
+        let view = test_view(ToolOutcome::ExecSuccess, "a".repeat(8000));
+        let r = hook.transform(&ctx, &view).await.unwrap().modified.unwrap();
+        assert!(r.outcome.is_success() && r.content.contains("unavailable"));
+        assert!(!r.content.contains("output_id"));
+    }
+
+    #[tokio::test]
+    async fn saved_page_always_stays_json() {
+        let dir = TempDir::new();
+        let id = ToolInvocationId::new();
+        let ctx = test_context(dir.path().into(), Some(id));
+        let content = serde_json::json!({"next_offset":2,"incomplete":null,"skipped":0,"results":[{"path":"长".repeat(400)}]}).to_string();
+        let mut view = test_view(ToolOutcome::ExecSuccess, content.clone());
+        view.tool_call.name = "grep".into();
         let hook = OutputOffloadHook::new(OffloadConfig {
-            max_bytes: 10,
+            max_bytes: 256,
             ..Default::default()
         });
-        let temp_dir = TempDir::new();
-        let ctx = test_context(temp_dir.path().to_path_buf(), None);
-        let long_error = "a".repeat(100);
-        let view = test_view(ToolOutcome::Error, long_error);
-
-        let res = hook.transform(&ctx, &view).await.unwrap();
-        assert!(res.modified.is_none());
-    }
-
-    #[tokio::test]
-    async fn head_tail_truncation() {
-        let config = OffloadConfig {
-            max_bytes: 50,
-            strategy: TruncationStrategy::HeadTail,
-            head_lines: 2,
-            tail_lines: 2,
-            ..Default::default()
-        };
-        let hook = OutputOffloadHook::new(config);
-        let temp_dir = TempDir::new();
-        let ctx = test_context(temp_dir.path().to_path_buf(), None);
-
-        let lines: Vec<String> = (1..=10).map(|i| format!("line {i}")).collect();
-        let content = lines.join("\n");
-        let view = test_view(ToolOutcome::ExecSuccess, content);
-
-        let res = hook.transform(&ctx, &view).await.unwrap();
-        assert!(res.modified.is_some());
-        let modified = res.modified.unwrap().content;
-
-        assert!(modified.starts_with("line 1\nline 2"));
-        assert!(modified.ends_with("line 9\nline 10"));
-        assert!(modified.contains("[truncated: 6 lines omitted"));
-    }
-
-    #[tokio::test]
-    async fn head_only_strategy() {
-        let config = OffloadConfig {
-            max_bytes: 50,
-            strategy: TruncationStrategy::Head,
-            head_lines: 3,
-            tail_lines: 0,
-            ..Default::default()
-        };
-        let hook = OutputOffloadHook::new(config);
-        let temp_dir = TempDir::new();
-        let ctx = test_context(temp_dir.path().to_path_buf(), None);
-
-        let lines: Vec<String> = (1..=10).map(|i| format!("line {i}")).collect();
-        let content = lines.join("\n");
-        let view = test_view(ToolOutcome::ExecSuccess, content);
-
-        let res = hook.transform(&ctx, &view).await.unwrap();
-        let modified = res.modified.unwrap().content;
-
-        assert!(modified.starts_with("line 1\nline 2\nline 3"));
-        assert!(!modified.contains("line 10"));
-        assert!(modified.contains("[truncated: 7 lines omitted"));
-    }
-
-    #[tokio::test]
-    async fn tail_only_strategy() {
-        let config = OffloadConfig {
-            max_bytes: 50,
-            strategy: TruncationStrategy::Tail,
-            head_lines: 0,
-            tail_lines: 3,
-            ..Default::default()
-        };
-        let hook = OutputOffloadHook::new(config);
-        let temp_dir = TempDir::new();
-        let ctx = test_context(temp_dir.path().to_path_buf(), None);
-
-        let lines: Vec<String> = (1..=10).map(|i| format!("line {i}")).collect();
-        let content = lines.join("\n");
-        let view = test_view(ToolOutcome::ExecSuccess, content);
-
-        let res = hook.transform(&ctx, &view).await.unwrap();
-        let modified = res.modified.unwrap().content;
-
-        assert!(!modified.contains("line 1\n"));
-        assert!(modified.ends_with("line 8\nline 9\nline 10"));
-        assert!(modified.contains("[truncated: 7 lines omitted"));
-    }
-
-    #[tokio::test]
-    async fn char_level_fallback() {
-        let config = OffloadConfig {
-            max_bytes: 20,
-            strategy: TruncationStrategy::HeadTail,
-            head_lines: 2,
-            tail_lines: 2,
-            ..Default::default()
-        };
-        let hook = OutputOffloadHook::new(config);
-        let temp_dir = TempDir::new();
-        let ctx = test_context(temp_dir.path().to_path_buf(), None);
-
-        // Only 1 line, but 100 chars
-        let content = "abcdefghijklmnopqrstuvwxyz".repeat(4);
-        let view = test_view(ToolOutcome::ExecSuccess, content);
-
-        let res = hook.transform(&ctx, &view).await.unwrap();
-        let modified = res.modified.unwrap().content;
-
-        assert!(modified.contains("bytes removed from middle"));
-    }
-
-    #[tokio::test]
-    async fn char_level_overlap_protection() {
-        // content only slightly over max_bytes — head and tail would overlap
-        // max_bytes=98, half=49, head_end=49, tail_start=ceil(100-49)=51
-        // 49 < 51 so no overlap yet. Need half > content.len() - half.
-        // max_bytes=102 > content.len()=100, so half=51, head_end=51, tail_start=ceil(100-51)=49
-        // 51 >= 49 → overlap!
-        let _ = OffloadConfig {
-            max_bytes: 102,
-            strategy: TruncationStrategy::HeadTail,
-            head_lines: 5,
-            tail_lines: 5,
-            ..Default::default()
-        };
-
-        // Only use truncate() directly to test the edge case
-        // (transform would skip since content.len() <= max_bytes)
-        let content = "x".repeat(100);
-        let result = char_level_truncate(&content, 102, None);
-
-        // Should hit the overlap guard and truncate from the end
-        assert!(result.contains("bytes omitted from end"));
-        // Should not be excessively long
-        assert!(result.len() <= content.len() + 80);
+        let r = hook.transform(&ctx, &view).await.unwrap().modified.unwrap();
+        let row: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+        assert_eq!(row["read_output"]["output_id"], id.to_string());
+        assert_eq!(row["next_offset"], 2);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("offload").join(format!("{id}.txt"))).unwrap(),
+            content
+        );
     }
 
     #[tokio::test]
     async fn save_original_and_idempotency_via_disk() {
         let config = OffloadConfig {
-            max_bytes: 20,
+            max_bytes: 100,
             strategy: TruncationStrategy::HeadTail,
             head_lines: 1,
             tail_lines: 1,
@@ -544,8 +487,8 @@ mod tests {
         let invocation_id = ToolInvocationId::new();
         let ctx = test_context(temp_dir.path().to_path_buf(), Some(invocation_id));
 
-        let content = "line 1\nline 2\nline 3\nline 4\nline 5\n";
-        let view = test_view(ToolOutcome::ExecSuccess, content.into());
+        let content = "line 1\nline 2\nline 3\nline 4\nline 5\n".repeat(20);
+        let view = test_view(ToolOutcome::ExecSuccess, content.clone());
 
         // First call: should truncate and save
         let res1 = hook.transform(&ctx, &view).await.unwrap();
@@ -553,15 +496,30 @@ mod tests {
 
         let offload_file = temp_dir
             .path()
-            .join(OFFLOAD_SUBDIR)
+            .join(output_store::OFFLOAD_SUBDIR)
             .join(format!("{invocation_id}.txt"));
         assert!(offload_file.exists());
         let saved_content = tokio::fs::read_to_string(&offload_file).await.unwrap();
         assert_eq!(saved_content, content);
 
-        // Second call with same invocation_id: should skip (idempotent)
+        // Retried processing must not leak the full body or replace a prior archive.
         let res2 = hook.transform(&ctx, &view).await.unwrap();
-        assert!(res2.modified.is_none());
+        assert_eq!(
+            res1.modified.unwrap().content,
+            res2.modified.unwrap().content
+        );
+        let changed = test_view(ToolOutcome::ExecSuccess, "different".repeat(100));
+        let out = hook
+            .transform(&ctx, &changed)
+            .await
+            .unwrap()
+            .modified
+            .unwrap();
+        assert!(out.content.contains("unavailable"));
+        assert_eq!(
+            tokio::fs::read_to_string(offload_file).await.unwrap(),
+            content
+        );
     }
 
     #[test]

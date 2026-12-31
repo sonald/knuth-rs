@@ -8,7 +8,7 @@ use super::{
 };
 use agent_client_protocol::{Error, Result, v2::Responder};
 use futures::{FutureExt, StreamExt, future::BoxFuture, stream::FuturesUnordered};
-use knuth_agent::{AgentSession, policy::PolicyEngineTrait};
+use knuth_agent::AgentSession;
 use knuth_core::{
     AgentEvent, AgentSubscription, SessionEvent,
     ids::{MessageId, ToolInvocationId, TurnId},
@@ -291,19 +291,24 @@ impl Session {
         let skills = SkillSet::discover(&cwd);
         let names = skills.names().into_iter().map(str::to_owned).collect();
         let mut policy = DefaultPolicyEngine::with_skills(settings.policy_mode.clone(), skills);
-        let mut tools: Vec<_> = policy.schemas().into_iter().map(|tool| tool.name).collect();
-        tools.sort();
-        let catalog = Catalog {
-            model: format!("{}/{}", settings.model.provider.0, settings.model.id),
-            tools,
-            skills: names,
-        };
         let approvals = policy.tool_approvals();
         let access = policy.workspace_access(WorkspaceAccess {
             additional_directories,
             read_only: read_only.unwrap_or_default(),
         });
         let config = settings.agent_config(cwd.clone(), dir.clone(), policy);
+        let mut tools: Vec<_> = config
+            .policy_engine
+            .schemas()
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect();
+        tools.sort();
+        let catalog = Catalog {
+            model: format!("{}/{}", settings.model.provider.0, settings.model.id),
+            tools,
+            skills: names,
+        };
         let mut projection = Projection::default();
         let (mut agent, events) = match setup {
             Setup::New(..) => {
