@@ -95,6 +95,18 @@ mod tests {
     use crate::types::{KnownApi, ModelCost, Usage};
 
     #[test]
+    fn sol_context_window_is_not_the_short_input_price_threshold() {
+        let sol = get_model(&"openai".into(), "gpt-6.2-sol").unwrap();
+        assert_eq!(sol.context_window, 1_050_000);
+        assert_eq!(sol.max_tokens, 128_000);
+        let listed = list_models()
+            .into_iter()
+            .find(|model| model.provider == sol.provider && model.id == sol.id)
+            .unwrap();
+        assert_eq!(listed.context_window, sol.context_window);
+    }
+
+    #[test]
     fn long_writes_are_bounded_and_respect_custom_prices() {
         let mut sol = get_model(&"openai".into(), "gpt-6.2-sol").unwrap();
         let mut usage = Usage {

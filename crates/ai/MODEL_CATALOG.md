@@ -148,4 +148,6 @@ cargo test -p ai --features all-providers --test models_catalog
 
 按 [pi v1.12.0 的固定目录](https://github.com/earendil-works/pi/blob/145f6b3a1f9239e82e587ad60a17290227ae1b55/nix/model-catalog.json) 重新生成所选 20 项。新增 `openai/gpt-6.2-sol` 和 `anthropic/claude-sonnet-5-6`，可直接用作 `KNUTH_MODEL`，无需自定义地址。原有条目中只有 `openai-codex` 的 GPT-6 Astra、Luna、Sol 和 6.1 Sol 增加 `supportsMidConvoEffort` 元数据，运行时仍不消费该字段。
 
-[OpenAI](https://developers.openai.com/api/docs/models/gpt-6.2-sol) 和 [Anthropic](https://platform.claude.com/docs/en/about-claude/pricing) 的标准短上下文价格均为每百万输入 2 美元、输出 10 美元。Sol 的目录窗口沿用上游的 272,000，超过此输入量的分档价格未计入 Rust 费用估算。账号权限和实际费用以服务商为准。
+[OpenAI](https://developers.openai.com/api/docs/models/gpt-6.2-sol) 和 [Anthropic](https://platform.claude.com/docs/en/about-claude/pricing) 的标准短上下文价格均为每百万输入 2 美元、输出 10 美元。Sol 输入超过 272,000 的分档价格未计入 Rust 费用估算。账号权限和实际费用以服务商为准。
+
+实测直连 Sol 接受 295,489 个输入 token。内置 `openai/gpt-6.2-sol` 加载时将上游的 272,000 修正为官方总窗口 1,050,000，让 ACP 和终端按实际容量显示用量。官方单次输入上限 922,000，输出上限 128,000。保留固定目录原文和自定义窗口。

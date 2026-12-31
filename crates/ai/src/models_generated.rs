@@ -64,6 +64,13 @@ pub static BUILTIN_MODELS: Lazy<Vec<Model>> = Lazy::new(|| {
 fn convert(r: RawModel) -> Model {
     use crate::types::{Api, InputModality, ModelCost, ModelThinkingLevel, Provider};
 
+    // The pinned direct Sol entry uses the short-input pricing cutoff as its
+    // window. Report the actual combined limit without rewriting custom models.
+    let context_window = match (r.provider.as_str(), r.id.as_str(), r.context_window) {
+        ("openai", "gpt-6.2-sol", 272_000) => 1_050_000,
+        _ => r.context_window,
+    };
+
     let input = r
         .input
         .into_iter()
@@ -107,7 +114,7 @@ fn convert(r: RawModel) -> Model {
             cache_read: r.cost.cache_read,
             cache_write: r.cost.cache_write,
         },
-        context_window: r.context_window,
+        context_window,
         max_tokens: r.max_tokens,
         headers: r.headers,
         compat: r.compat,
