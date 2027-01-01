@@ -512,6 +512,21 @@ impl ConversationState {
                 // An unconfirmed turn after process loss is not a cancellation.
                 self.active_prompt = None;
             }
+            AgentEvent::ErrorOccurred {
+                details: Some(details),
+                ..
+            } if details["phase"] == "project_instructions"
+                && self
+                    .active_prompt
+                    .is_some_and(|(id, _)| details["turn_id"] == serde_json::json!(id)) =>
+            {
+                // Failed preparation has no ModelStepStarted. Classify it before
+                // AgentTurnEnded applies the default cancellation handling.
+                self.stop_prompt(
+                    RebuildReason::Failed,
+                    "[Previous request failed while loading project instructions. Do not retry it or undo completed work. Check tool results before continuing.]",
+                );
+            }
             AgentEvent::ModelStepStarted { context, .. } => {
                 self.start_step(context.as_ref(), event.timestamp.timestamp_millis());
             }

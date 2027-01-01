@@ -766,10 +766,21 @@ impl AgentActor {
             // Capture required instructions after any asynchronous reminders.
             // A failed scan must not silently dispatch with stale guidance.
             let instructions = if let Some(project) = hooks.project.clone() {
-                tokio::task::spawn_blocking(move || project.scan(&hook_ctx.workspace, &directories))
+                // A slow read can finish on the worker after cancellation. Its
+                // result must not delay the end of the turn or leak into a later one.
+                let scan = async move {
+                    tokio::task::spawn_blocking(move || {
+                        project.scan(&hook_ctx.workspace, &directories)
+                    })
                     .await
                     .map_err(|e| format!("AGENTS.md scan failed: {e}"))
                     .and_then(|r| r)
+                };
+                hook_ctx
+                    .cancel
+                    .run_until_cancelled(scan)
+                    .await
+                    .unwrap_or_else(|| Ok(Default::default()))
             } else {
                 Ok(Default::default())
             };
@@ -840,7 +851,10 @@ impl AgentActor {
             self.log
                 .commit(AgentEvent::ErrorOccurred {
                     message,
-                    details: None,
+                    details: Some(serde_json::json!({
+                        "phase": "project_instructions",
+                        "turn_id": turn_id,
+                    })),
                 })
                 .await?;
             return self.end_turn(turn_id, ctx).await;
@@ -1043,13 +1057,16 @@ impl AgentActor {
                         if matches!(data.permission, ToolCallDecision::Allow)
                             && !hook_ctx.cancel.is_cancelled() =>
                     {
-                        PreparedTarget::prepare(
-                            Arc::clone(project),
-                            seen,
-                            hook_ctx.workspace,
-                            &data.tool_call,
-                        )
-                        .await
+                        hook_ctx
+                            .cancel
+                            .run_until_cancelled(PreparedTarget::prepare(
+                                Arc::clone(project),
+                                seen,
+                                hook_ctx.workspace,
+                                &data.tool_call,
+                            ))
+                            .await
+                            .unwrap_or_default()
                     }
                     _ => PreparedTarget::default(),
                 };

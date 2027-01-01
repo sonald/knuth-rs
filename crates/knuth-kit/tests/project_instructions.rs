@@ -523,3 +523,141 @@ async fn repeated_cross_directory_reads_keep_exact_prefix_and_constant_probe_cou
         probes.iter().sum::<usize>()
     );
 }
+
+#[tokio::test]
+async fn cancelled_approval_replays_committed_rules_without_probing_or_retrying() {
+    let _lock = SERIAL.lock().await;
+    let tmp = project();
+    let root = tmp.path();
+    let id = SessionId::new();
+    let capture = Capture::default();
+    let mut policy = DefaultPolicyEngine::with_default_tools(PolicyMode::Ask);
+    let mut approvals = policy.tool_approvals();
+    let mut session = open(id, config(root, &capture, policy), false).await;
+    set_faux_responses(vec![reply(vec![write("new/file", "cancelled")])]);
+    let sub = session.subscribe(None).await.unwrap();
+    session
+        .submit_input("CANCEL-ME".into(), vec![])
+        .await
+        .unwrap();
+    let pending = timeout(WAIT, approvals.recv()).await.unwrap().unwrap();
+    session.cancel_current_turn().await.unwrap();
+    let events = finish(sub).await;
+    let mut results = events
+        .iter()
+        .filter(|e| matches!(e, ToolResultReceived { .. }));
+    assert!(matches!(results.next(), Some(ToolResultReceived {
+        outcome: ToolOutcome::Cancelled, invocation_id, ..
+    }) if *invocation_id == pending.key().invocation_id));
+    assert!(results.next().is_none());
+    assert!(!pending.respond(true));
+    session.close().await.unwrap();
+
+    fs::write(root.join("AGENTS.md"), "ROOT-AFTER-REOPEN").unwrap();
+    capture.probes.lock().unwrap().clear();
+    let mut session = open(id, standard(root, &capture), true).await;
+    let replay = finish(session.subscribe(Some(1)).await.unwrap()).await;
+    assert!(
+        replay
+            .iter()
+            .any(|e| matches!(e, ModelStepStarted {context:Some(c), ..}
+        if c.instructions[""].as_deref() == Some("ruleROOT")))
+    );
+    assert!(capture.probes.lock().unwrap().is_empty());
+    assert_eq!(capture.requests.lock().unwrap().len(), 1);
+    let next = turn(&mut session, vec![]).await;
+    session.close().await.unwrap();
+    assert!(!root.join("new").exists());
+    assert!(!next.iter().any(|e| matches!(e, ToolCallProposed { .. })));
+    let requests = capture.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let body = text(&requests[1]);
+    assert!(!body.contains("CANCEL-ME") && !body.contains("ruleROOT"));
+    assert!(body.contains("ROOT-AFTER-REOPEN") && body.contains("Previous request cancelled"));
+}
+
+#[tokio::test]
+async fn unreadable_rules_after_tools_fail_the_turn_without_dispatching_stale_context() {
+    let _lock = SERIAL.lock().await;
+    let tmp = project();
+    let root = tmp.path();
+    let id = SessionId::new();
+    let capture = Capture::default();
+    let mut session = open(id, standard(root, &capture), false).await;
+    fs::write(root.join("crates/ai/AGENTS.md"), [255]).unwrap();
+    let events = turn(&mut session, vec![read("crates/ai/settings")]).await;
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, ErrorOccurred { message, .. }
+        if message.contains("AGENTS.md")))
+    );
+    assert_eq!(capture.requests.lock().unwrap().len(), 1);
+    session.close().await.unwrap();
+    fs::write(root.join("crates/ai/AGENTS.md"), "repaired").unwrap();
+    let mut session = open(id, standard(root, &capture), true).await;
+    let next = turn(&mut session, vec![read("crates/ai/settings")]).await;
+    session.close().await.unwrap();
+    let first = next
+        .iter()
+        .find_map(|e| match e {
+            ModelStepStarted {
+                context: Some(c), ..
+            } => c.prefix,
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(first.rebuild.unwrap().reason, RebuildReason::Failed);
+    let requests = capture.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert!(text(&requests[1]).contains("Do not retry"));
+    assert!(text(&requests[2]).contains("repaired"));
+}
+
+#[tokio::test]
+async fn cancelling_a_slow_scan_admits_no_step_or_stale_rules() {
+    struct Slow {
+        started: tokio::sync::Notify,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+    impl ProjectInstructionHook for Slow {
+        fn scan(&self, _: &Path, _: &[PathBuf]) -> Result<ProjectInstructions, String> {
+            self.started.notify_one();
+            self.release.lock().unwrap().recv_timeout(WAIT).unwrap();
+            Ok([(String::new(), Some("NOT-COMMITTED".to_owned()))].into())
+        }
+    }
+    let _lock = SERIAL.lock().await;
+    let tmp = project();
+    let root = tmp.path();
+    let id = SessionId::new();
+    let capture = Capture::default();
+    let mut cfg = standard(root, &capture);
+    let (release, rx) = std::sync::mpsc::channel();
+    let slow = Arc::new(Slow {
+        started: Default::default(),
+        release: Mutex::new(rx),
+    });
+    Arc::get_mut(&mut cfg.hooks)
+        .unwrap()
+        .set_project_instructions(slow.clone());
+    let mut session = open(id, cfg, false).await;
+    let sub = session.subscribe(None).await.unwrap();
+    session.submit_input("UNSENT".into(), vec![]).await.unwrap();
+    timeout(WAIT, slow.started.notified()).await.unwrap();
+    session.cancel_current_turn().await.unwrap();
+    let events = timeout(Duration::from_secs(3), finish(sub)).await.unwrap();
+    assert!(!events.iter().any(|e| matches!(e, ModelStepStarted { .. })));
+    assert!(capture.requests.lock().unwrap().is_empty());
+    release.send(()).unwrap();
+    session.close().await.unwrap();
+    let mut session = open(id, standard(root, &capture), true).await;
+    turn(&mut session, vec![]).await;
+    session.close().await.unwrap();
+    let requests = capture.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let body = text(&requests[0]);
+    assert!(
+        body.contains("ruleROOT") && !body.contains("NOT-COMMITTED") && !body.contains("UNSENT")
+    );
+}
