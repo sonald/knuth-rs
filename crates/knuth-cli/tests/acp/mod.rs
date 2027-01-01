@@ -318,6 +318,12 @@ async fn truncated_arguments_report_usage_without_dispatching_or_retrying() {
             .iter()
             .any(|m| m["method"] == "session/request_permission")
     );
+    editor.prompt(4, &sid, "/usage", "truncated-usage").await;
+    editor.result(4).await;
+    editor.state(&sid, "idle").await;
+    let text = json!(editor.seen).to_string();
+    assert!(text.contains("Input cache hit rate 98.99% · 50000/50509 tokens · 509 misses"));
+    assert!(text.contains("Harness prefix retention N/A"));
     editor.eof().await;
 
     let mut editor = Editor::start(home.path(), &listener, "ask").await;

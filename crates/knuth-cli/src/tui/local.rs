@@ -12,7 +12,10 @@ pub(super) const COMMANDS: &[(&str, &str)] = &[
     ("/last", "Inspect the last tool result"),
     ("/clear", "Clear screen, keep context"),
     ("/dequeue", "Edit the last message queued in this run"),
-    ("/usage", "Reported session tokens and cache usage"),
+    (
+        "/usage",
+        "Tokens, input cache hit rate and prefix retention",
+    ),
     ("/tools", "List registered tools"),
     ("/skills", "List available skills"),
     ("/exit", "Close this session (also /quit)"),
@@ -89,20 +92,5 @@ pub(super) fn status(
 }
 
 pub(super) fn usage(tokens: SessionUsage) -> String {
-    if tokens.reported == 0 {
-        return format!(
-            "Session tokens unavailable · {} finished steps\n",
-            tokens.steps
-        );
-    }
-    format!(
-        "Session tokens  {} · reported for {}/{} finished steps\nInput  {} · Output  {} · Cache read  {} · Cache write  {}\n",
-        tokens.total,
-        tokens.reported,
-        tokens.steps,
-        tokens.input,
-        tokens.output,
-        tokens.cache_read,
-        tokens.cache_write
-    )
+    format!("{}\n", knuth_kit::session_usage(tokens))
 }

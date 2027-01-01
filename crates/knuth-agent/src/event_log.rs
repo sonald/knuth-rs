@@ -260,12 +260,40 @@ impl EventLog {
     }
 }
 
+/// Logical prefix comparisons at dispatch, independent of provider usage.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PrefixUsage {
+    pub comparisons: u64,
+    pub intact: u64,
+    pub previous_messages: u64,
+    pub retained_messages: u64,
+    pub last_rebuild: Option<ContextRebuild>,
+}
+
+impl PrefixUsage {
+    fn observe(&mut self, prefix: knuth_core::ContextPrefix) {
+        self.comparisons += 1;
+        let previous = prefix.previous_messages as u64;
+        self.previous_messages = self.previous_messages.saturating_add(previous);
+        let retained = if let Some(rebuild) = prefix.rebuild {
+            self.last_rebuild = Some(rebuild);
+            previous.min(rebuild.from as u64)
+        } else {
+            self.intact += 1;
+            previous
+        };
+        self.retained_messages = self.retained_messages.saturating_add(retained);
+    }
+}
+
 /// Cumulative provider-reported tokens, not a context-window or billing estimate.
 /// A provider can omit usage, including when a stream fails.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct SessionUsage {
     pub steps: u64,
     pub reported: u64,
+    pub with_input: u64,
+    pub prefix: PrefixUsage,
     pub input: u64,
     pub output: u64,
     pub cache_read: u64,
@@ -274,7 +302,28 @@ pub struct SessionUsage {
 }
 
 impl SessionUsage {
+    pub fn input_tokens(&self) -> u128 {
+        u128::from(self.input) + u128::from(self.cache_read) + u128::from(self.cache_write)
+    }
+
+    /// Token-weighted across completed steps. Writes are misses.
+    pub fn cache_hit_rate(&self) -> Option<f64> {
+        let input = self.input_tokens();
+        if input == 0 {
+            return None;
+        }
+        Some(self.cache_read as f64 / input as f64)
+    }
+
     pub fn observe(&mut self, event: &AgentEvent) {
+        if let AgentEvent::ModelStepStarted {
+            context: Some(context),
+            ..
+        } = event
+            && let Some(prefix) = context.prefix
+        {
+            self.prefix.observe(prefix);
+        }
         let AgentEvent::ModelStepEnded {
             assistant_message, ..
         } = event
@@ -286,6 +335,9 @@ impl SessionUsage {
             return;
         };
         let usage = &message.usage;
+        if usage.input != 0 || usage.cache_read != 0 || usage.cache_write != 0 {
+            self.with_input += 1;
+        }
         let total = if usage.total_tokens != 0 {
             usage.total_tokens
         } else {
@@ -648,6 +700,8 @@ mod tests {
             SessionUsage {
                 steps: 3,
                 reported: 2,
+                with_input: 2,
+                prefix: PrefixUsage::default(),
                 input: 16,
                 output: 12,
                 cache_read: 8,
@@ -655,6 +709,8 @@ mod tests {
                 total: 40
             }
         );
+        assert_eq!(visible.input_tokens(), 28);
+        assert_eq!(visible.cache_hit_rate(), Some(8.0 / 28.0));
         assert_eq!(log.usage(), visible);
         assert_eq!(log.replay_candidate().await.unwrap().usage, visible);
     }

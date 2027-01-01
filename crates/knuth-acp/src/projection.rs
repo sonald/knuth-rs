@@ -124,6 +124,7 @@ impl Projection {
         use AgentEvent::*;
         let mut outgoing = Vec::new();
         self.next_seq = stored.stream_seq + 1;
+        self.usage.observe(&stored.event);
         if !matches!(
             stored.event,
             SessionStarted { .. } | SessionEnded { .. } | SystemPromptSet { .. }
@@ -171,7 +172,6 @@ impl Projection {
                 reason,
             } => {
                 self.partial.clear();
-                self.usage.observe(&stored.event);
                 self.context_tokens = None;
                 self.reason = Some(match reason {
                     ModelStepEndReason::Length => s::StopReason::MaxTokens,

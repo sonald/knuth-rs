@@ -25,7 +25,7 @@ const COMMANDS: &[(Local, &str, &str)] = &[
     (
         Local::Usage,
         "usage",
-        "Show reported session tokens and cache usage",
+        "Show tokens, input cache hit rate and prefix retention",
     ),
 ];
 
@@ -90,20 +90,7 @@ impl Catalog {
                 self.skills.len(),
                 self.skills.join(", ")
             ),
-            Local::Usage if usage.reported == 0 => format!(
-                "Session tokens unavailable · {} finished steps",
-                usage.steps
-            ),
-            Local::Usage => format!(
-                "Session tokens {} · reported for {}/{} finished steps\n\nInput {} · Output {} · Cache read {} · Cache write {}",
-                usage.total,
-                usage.reported,
-                usage.steps,
-                usage.input,
-                usage.output,
-                usage.cache_read,
-                usage.cache_write,
-            ),
+            Local::Usage => knuth_kit::session_usage(usage),
         }
     }
 }

@@ -37,16 +37,31 @@ async fn tool_use_without_a_call_reports_failure_and_keeps_metering() {
     editor.prompt(4, &sid, "/usage", "usage").await;
     editor.result(4).await;
     editor.state(&sid, "idle").await;
-    assert!(json!(editor.seen).to_string().contains("Session tokens 30"));
+    let usage = json!(editor.seen).to_string();
+    assert!(usage.contains("Session tokens 30"));
+    assert!(usage.contains("Input cache hit rate 0.00%"));
+    assert!(usage.contains("Harness prefix retention 100.00%"));
+    assert!(usage.contains("1/1 intact prefixes"));
     editor.prompt(5, &sid, "review", "review").await;
     editor.result(5).await;
     let mut model = Model::next(&listener).await;
     let body = model.body["messages"].to_string();
-    assert!(!body.contains("PRIVATE-READ") && !body.contains("cancelled"));
+    assert!(
+        !body.contains("PRIVATE-READ") && !body.contains("cancelled") && !body.contains("/usage")
+    );
     assert!(body.contains("failed after tool use") && body.contains("evidence"));
     model.text("reviewed").await;
     model.finish().await;
     assert_eq!(editor.state(&sid, "idle").await["stopReason"], "end_turn");
+    editor.seen.clear();
+    editor.prompt(6, &sid, "/usage", "after-review").await;
+    editor.result(6).await;
+    editor.state(&sid, "idle").await;
+    let usage = json!(editor.seen).to_string();
+    assert!(usage.contains("Harness prefix retention 25.00%"));
+    assert!(usage.contains("1/2 intact prefixes"));
+    assert!(usage.contains("Last rebuild from message 0 (zero-based) · failed request"));
+    assert!(!usage.contains("PRIVATE-READ"));
     editor.eof().await;
 }
 

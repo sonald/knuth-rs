@@ -99,10 +99,25 @@ async fn full_context_prefix_survives_100_tool_steps_user_turns_and_reopen() {
     turn(&mut session, "second").await;
     session.close().await.unwrap();
     let mut session = open(true).await.unwrap();
+    let usage = session.usage_at_open;
+    assert_eq!(usage.steps, 102);
+    assert_eq!(usage.cache_hit_rate(), None);
+    assert_eq!(usage.prefix.comparisons, 101);
+    assert_eq!(usage.prefix.intact, 101);
+    assert_eq!(usage.prefix.previous_messages, 101 * 101);
+    assert_eq!(
+        usage.prefix.retained_messages,
+        usage.prefix.previous_messages
+    );
     turn(&mut session, "third").await;
     session.close().await.unwrap();
     ai::unregister_api_providers(API);
     clear_faux_responses();
+    let mut log = EventLog::new(Box::new(store(path, id, true).await));
+    log.recover().await.unwrap();
+    assert_eq!(log.usage().prefix.intact, 102);
+    assert_eq!(log.usage().prefix.comparisons, 102);
+    assert_eq!(log.usage().prefix.retained_messages, 102 * 102);
     let requests = requests.lock().unwrap();
     assert_eq!(requests.len(), 103);
     assert_eq!(requests[0].system_prompt.as_deref(), Some("stable"));
