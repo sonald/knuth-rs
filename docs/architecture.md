@@ -22,6 +22,10 @@
 
 项目指令通过单独的必需 Hook 通道提供。每个 `ModelStepStarted.context.instructions` 只提交发生变化的工作区相对目录及其 AGENTS.md 正文，根用空串，显式 null 撤销该目录，未检查的目录保持原状态。空增量省略字段，保留旧哈希。每个 ConversationState 从事件派生版本摘要和消息下标，更新或删除只遮蔽原指令槽，记录最早受影响的前缀。指令独立于本轮提醒，重放从不扫描文件。已生效指令含来源说明合计最多 128 KiB，超限或必需读取失败时终止本轮并报告，避免发送残缺指令。
 
+CLI 和 ACP 通过 Settings 共用 [AgentsMd](../crates/knuth-kit/src/hooks/instructions.rs)。Step 在普通异步 Hook 后读取根和上一批工具最终目标的祖先并集，提交的快照用于本次请求。只保留一批目录，不遍历曾访问过的目录。新增、更新、删除在检查对应链时生效。读文件取父目录，列目录、glob、grep 取显式搜索入口，不跟踪每个匹配项。
+
+内置 edit_file、write_file 按 Invocation 检查 BeforeToolUse 改写后的实际路径。与产生调用的 Step 所见不符时只提交该项未执行回执，不发执行请求，等整批结果配齐再由模型重新决策。通过预检后仍走实时 Policy。审批后在共享修改锁内、创建父目录或写入前再次检查目标路径和整条规则链。外部进程仍可能在检查后改变文件系统。独立使用 SDK 时需要注册项目 Hook，定制 Policy 必须向文件工具传递 `PolicyContext.write_check`。
+
 CLI 和 ACP 的 `/usage` 共用 [SessionUsage](../crates/knuth-agent/src/event_log.rs) 和[展示逻辑](../crates/knuth-kit/src/usage.rs)，区分两个指标。
 
 - **输入缓存命中率**按已提交的 `ModelStepEnded` 累计供应商上报值，计算 `Σ cache_read / Σ (input + cache_read + cache_write)`。单列未命中 token 和缺少有效输入数据的步骤。没有有效输入时显示 N/A。

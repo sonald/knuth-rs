@@ -123,9 +123,9 @@ async fn cancelled_waiter_and_cancelled_holder_do_not_write() {
             entered.send(()).unwrap();
             futures::executor::block_on(token.cancelled());
             if edit {
-                EditFileTool::apply(Path::new("."), &args, token)
+                EditFileTool::apply(Path::new("."), &args, token, None)
             } else {
-                WriteFileTool::apply(Path::new("."), &args, token)
+                WriteFileTool::apply(Path::new("."), &args, token, None)
             }
         }));
         ready.await.unwrap();

@@ -1,3 +1,5 @@
+mod instructions;
+pub use instructions::AgentsMd;
 mod common;
 mod output_store;
 mod tool_offload;

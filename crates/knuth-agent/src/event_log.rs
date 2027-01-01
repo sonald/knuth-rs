@@ -2,6 +2,7 @@ mod context;
 mod diff;
 mod instructions;
 pub use diff::diff_excerpt;
+pub(crate) use instructions::ActiveInstructions;
 pub(crate) mod execution;
 mod recovery;
 mod step_tools;
@@ -466,7 +467,7 @@ pub(crate) struct ConversationState {
     system_prompt: Option<Arc<str>>,
     active_prompt: Option<(TurnId, usize)>,
     model_notes: BTreeMap<usize, Replacement>,
-    instructions: instructions::ActiveInstructions,
+    pub(crate) instructions: ActiveInstructions,
     last_input: Option<usize>,
     last_reminder: Option<usize>,
     turn_reminders: Vec<usize>,

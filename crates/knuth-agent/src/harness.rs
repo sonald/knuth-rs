@@ -14,7 +14,7 @@ use crate::hooks::{
 };
 use crate::{
     Actor, ActorContext, ActorRuntime, AgentStepRunner, AskError, EventLog, spawn_actor,
-    tools::policy::{PolicyContext, PolicyEngineTrait},
+    tools::policy::{PolicyContext, PolicyEngineTrait, PreparedTarget},
 };
 use ai::{
     AssistantMessage, ContentBlock, ImageContent, Model, StreamOptions, ToolCall, UserContent,
@@ -151,6 +151,7 @@ pub enum AgentActorMessage {
         assistant_message: Option<AssistantMessage>,
     },
     ToolInputPrepared {
+        target: PreparedTarget,
         key: ToolInvocationKey,
         data: Result<BeforeToolUseData, HookError>,
     },
@@ -292,6 +293,8 @@ pub(crate) struct AgentActor {
     // through the live policy engine, including approvals and cancellation.
     tools: Vec<ai::Tool>,
     tools_sha256: String,
+    // Effective targets of the current tool batch only. Never a history walk.
+    instruction_dirs: Vec<PathBuf>,
 
     log: EventLog,
 
@@ -352,8 +355,11 @@ impl Actor for AgentActor {
                 }
             }
 
-            AgentActorMessage::ToolInputPrepared { key, data } => {
-                if let Err(e) = self.handle_tool_input_prepared(key, data, ctx).await {
+            AgentActorMessage::ToolInputPrepared { key, data, target } => {
+                if let Err(e) = self
+                    .handle_tool_input_prepared(key, data, target, ctx)
+                    .await
+                {
                     let _ = self.handle_session_error(e).await;
                     return ControlFlow::Break(());
                 }
@@ -440,6 +446,7 @@ impl AgentActor {
         Self {
             id,
             tools,
+            instruction_dirs: Vec::new(),
             tools_sha256: format!("{:x}", Sha256::digest(encoded)),
             config,
             log,
@@ -737,6 +744,7 @@ impl AgentActor {
         ctx: &mut ActorContext<AgentActorMessage>,
     ) -> Result<(), AgentSessionError> {
         let context = self.assemble_context();
+        let directories = self.instruction_dirs.clone();
         let hooks = Arc::clone(&self.config.hooks);
         let cancel = ctx.shutdown.child_token();
         let hook_ctx = self.hook_context(None, cancel.clone());
@@ -758,7 +766,7 @@ impl AgentActor {
             // Capture required instructions after any asynchronous reminders.
             // A failed scan must not silently dispatch with stale guidance.
             let instructions = if let Some(project) = hooks.project.clone() {
-                tokio::task::spawn_blocking(move || project.scan(&hook_ctx.workspace, &[]))
+                tokio::task::spawn_blocking(move || project.scan(&hook_ctx.workspace, &directories))
                     .await
                     .map_err(|e| format!("AGENTS.md scan failed: {e}"))
                     .and_then(|r| r)
@@ -847,6 +855,7 @@ impl AgentActor {
                 context: Some(stamp),
             })
             .await?;
+        self.instruction_dirs.clear();
         if changed {
             context.messages = self.log.conversation().model_messages();
         } else if appended {
@@ -911,6 +920,7 @@ impl AgentActor {
         self.log
             .commit(AgentEvent::AgentTurnEnded { turn_id })
             .await?;
+        self.instruction_dirs.clear();
         self.turn = TurnState::Idle;
         Ok(())
     }
@@ -1020,13 +1030,35 @@ impl AgentActor {
             let hook_ctx = self.hook_context(Some(*invocation_id), pending.cancel.clone());
 
             let hooks = Arc::clone(&self.config.hooks);
+            // No new model step can be admitted until every invocation settles.
+            // Pin the exact instruction index of the step proposing these calls.
+            let seen = self.log.conversation().instructions.clone();
             let proposed = proposed.clone();
             let mailbox = mailbox.clone();
 
             tokio::spawn(async move {
                 let result = hooks.before_tool_use(&hook_ctx, proposed).await;
+                let target = match (&result, &hooks.project) {
+                    (Ok(data), Some(project))
+                        if matches!(data.permission, ToolCallDecision::Allow)
+                            && !hook_ctx.cancel.is_cancelled() =>
+                    {
+                        PreparedTarget::prepare(
+                            Arc::clone(project),
+                            seen,
+                            hook_ctx.workspace,
+                            &data.tool_call,
+                        )
+                        .await
+                    }
+                    _ => PreparedTarget::default(),
+                };
                 let _ = mailbox
-                    .send(AgentActorMessage::ToolInputPrepared { key, data: result })
+                    .send(AgentActorMessage::ToolInputPrepared {
+                        key,
+                        data: result,
+                        target,
+                    })
                     .await;
             });
         }
@@ -1201,6 +1233,7 @@ impl AgentActor {
         &mut self,
         key: ToolInvocationKey,
         data: Result<BeforeToolUseData, HookError>,
+        target: PreparedTarget,
         ctx: &mut ActorContext<AgentActorMessage>,
     ) -> Result<(), AgentSessionError> {
         let Some((state, cancel)) = self.running_invocation(&key) else {
@@ -1260,6 +1293,26 @@ impl AgentActor {
                 .await;
         }
 
+        let cancel = cancel.clone();
+        if let Some(dir) = target.directory {
+            self.instruction_dirs.push(dir);
+        }
+        let write_check = match target.write.transpose() {
+            Ok(check) => check,
+            Err(reason) => {
+                return self
+                    .commit_invocation_result(
+                        key,
+                        data.tool_call,
+                        ToolResult::new(
+                            ToolOutcome::Error,
+                            format!("Write not executed: {reason}"),
+                        ),
+                        ctx,
+                    )
+                    .await;
+            }
+        };
         if !data.additional_hints.is_empty() {
             self.append_additional_hints(data.additional_hints);
         }
@@ -1271,7 +1324,6 @@ impl AgentActor {
         };
 
         let prepared_call = data.tool_call;
-        let cancel = cancel.clone();
 
         self.log
             .commit(AgentEvent::ToolExecutionRequested {
@@ -1301,6 +1353,7 @@ impl AgentActor {
         let policy_engine = Arc::clone(&self.config.policy_engine);
         let mut policy_context = self.config.policy_context.clone();
         policy_context.invocation = Some(key);
+        policy_context.write_check = write_check;
         policy_context.workspace = Some(self.config.workspace.clone());
 
         tokio::spawn(async move {
@@ -1858,7 +1911,7 @@ mod tests {
         ToolCallDecision, ToolResultView,
     };
     use crate::test_support::faux_lock;
-    use crate::tools::policy::{PolicyContext, PolicyEngineTrait};
+    use crate::tools::policy::{PolicyContext, PolicyEngineTrait, PreparedTarget};
     use crate::{AgentToolRegistry, ToolError, ToolResult};
     use ai::providers::faux::{
         clear_faux_responses, faux_assistant_message, faux_text, faux_tool_call, set_faux_responses,
@@ -2336,6 +2389,7 @@ mod tests {
             .handle()
             .send(AgentActorMessage::ToolInputPrepared {
                 key,
+                target: PreparedTarget::default(),
                 data: Ok(BeforeToolUseData {
                     tool_call: dummy_tool_call(),
                     permission: ToolCallDecision::Allow,

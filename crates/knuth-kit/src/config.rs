@@ -65,6 +65,7 @@ impl Settings {
             offload.max_bytes,
         )));
         let mut hooks = HookRegistry::new();
+        hooks.set_project_instructions(Arc::new(crate::hooks::AgentsMd));
         hooks.register(Hook::AfterToolUse(Arc::new(ToolCountHook::new(20))));
         hooks.register(Hook::AfterToolUse(Arc::new(RepeatedToolCallWarning::new(
             3,

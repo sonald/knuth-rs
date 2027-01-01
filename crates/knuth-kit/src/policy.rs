@@ -3,7 +3,7 @@ use async_trait::async_trait;
 use knuth_agent::ToolInvocationKey;
 use knuth_agent::{
     AgentTool, AgentToolRegistry, ToolCapabilities, ToolError, ToolResult,
-    policy::{PolicyContext, PolicyEngineTrait},
+    policy::{PolicyContext, PolicyEngineTrait, resolve_target},
 };
 use knuth_core::ToolOutcome;
 use std::path::{Path, PathBuf};
@@ -110,34 +110,6 @@ pub struct WorkspaceAccess {
     pub additional_directories: Vec<PathBuf>,
 }
 
-// Resolve existing symlinks, including parent directories of a new file.
-// An unresolved parent traversal or dangling symlink is never considered
-// proof that a target is inside the workspace.
-fn resolve_target(cwd: &Path, path: &str) -> Option<PathBuf> {
-    let mut path = cwd.join(path);
-    let mut missing = Vec::new();
-    loop {
-        match path.canonicalize() {
-            Ok(mut resolved) => {
-                for name in missing.into_iter().rev() {
-                    resolved.push(name);
-                }
-                return Some(resolved);
-            }
-            Err(e)
-                if e.kind() == std::io::ErrorKind::NotFound
-                    && path
-                        .symlink_metadata()
-                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
-            {
-                missing.push(path.file_name()?.to_owned());
-                path.pop();
-            }
-            Err(_) => return None,
-        }
-    }
-}
-
 pub struct DefaultPolicyEngine {
     tool_registry: AgentToolRegistry,
     policy_mode: PolicyMode,
@@ -201,9 +173,18 @@ impl PolicyEngineTrait for DefaultPolicyEngine {
         }
 
         let workspace = ctx.workspace.as_deref().unwrap_or(Path::new("."));
-        let result = tool
-            .execute_in(workspace, tool_call.arguments.clone(), cancel, progress)
-            .await;
+        let result = if let Some(check) = &ctx.write_check {
+            tool.execute_checked_write(
+                workspace,
+                tool_call.arguments.clone(),
+                cancel,
+                check.clone(),
+            )
+            .await
+        } else {
+            tool.execute_in(workspace, tool_call.arguments.clone(), cancel, progress)
+                .await
+        };
 
         match result {
             Ok(result) => result,
@@ -513,6 +494,7 @@ mod tests {
         use knuth_core::ids::{Generation, StepId, ToolInvocationId, TurnId};
         PolicyContext {
             workspace: Some(root.canonicalize().unwrap()),
+            write_check: None,
             invocation: Some(ToolInvocationKey {
                 turn_id: TurnId::new(),
                 step_id: StepId::new(),
@@ -652,6 +634,7 @@ mod tests {
         let mut engine = DefaultPolicyEngine::with_default_tools("ask".parse().unwrap());
         let ctx = PolicyContext {
             workspace: None,
+            write_check: None,
             invocation: Some(ToolInvocationKey {
                 turn_id: TurnId::new(),
                 step_id: StepId::new(),

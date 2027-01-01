@@ -16,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{ToolCapabilities, ToolDescription, ToolError};
 
+use super::policy::WriteCheck;
 use super::{AgentTool, ToolInput, ToolResult, required_string, required_string_allow_empty};
 
 mod diff;
@@ -157,10 +158,13 @@ impl AgentTool for ReadFileTool {
 
 // The default registry supplies one lock for both mutations. Keep the standalone
 // tool constructors usable without introducing a process-wide lock.
+type ApplyMutation =
+    fn(&Path, &ToolInput, &CancellationToken, Option<&WriteCheck>) -> Result<ToolResult, ToolError>;
+
 struct FileMutation {
     tool: &'static dyn AgentTool,
     lock: Arc<Mutex<()>>,
-    apply: fn(&Path, &ToolInput, &CancellationToken) -> Result<ToolResult, ToolError>,
+    apply: ApplyMutation,
 }
 
 fn cancelled() -> ToolResult {
@@ -192,10 +196,32 @@ impl AgentTool for FileMutation {
         cancel: CancellationToken,
         _progress: Option<&crate::ToolProgress>,
     ) -> Result<ToolResult, ToolError> {
+        self.mutate(workspace, input, cancel, None).await
+    }
+
+    async fn execute_checked_write(
+        &self,
+        workspace: &Path,
+        input: ToolInput,
+        cancel: CancellationToken,
+        check: WriteCheck,
+    ) -> Result<ToolResult, ToolError> {
+        self.mutate(workspace, input, cancel, Some(check)).await
+    }
+}
+
+impl FileMutation {
+    async fn mutate(
+        &self,
+        workspace: &Path,
+        input: ToolInput,
+        cancel: CancellationToken,
+        check: Option<WriteCheck>,
+    ) -> Result<ToolResult, ToolError> {
         let workspace = workspace.to_owned();
         let apply = self.apply;
         run_mutation(self.lock.clone(), cancel, move |token| {
-            apply(&workspace, &input, token)
+            apply(&workspace, &input, token, check.as_ref())
         })
         .await
     }
@@ -279,6 +305,7 @@ impl WriteFileTool {
         workspace: &Path,
         input: &ToolInput,
         cancel: &CancellationToken,
+        check: Option<&WriteCheck>,
     ) -> Result<ToolResult, ToolError> {
         let path = &workspace.join(required_string(input, "path")?);
         let content = required_string_allow_empty(input, "content")?;
@@ -286,21 +313,30 @@ impl WriteFileTool {
         if flag(input, "overwrite")? {
             let (original, encoding) = checked_text(path, input)?;
             let bytes = encode_text(content, encoding)?;
-            return save(path, &bytes, Some(&original), content, "Wrote", cancel);
+            return save(
+                path,
+                &bytes,
+                Some(&original),
+                content,
+                "Wrote",
+                cancel,
+                check,
+            );
         }
         if input.contains_key("expected_version") {
             return Err(conflict(
                 "expected_version requires explicit overwrite=true",
             ));
         }
-        if let Some(parent) = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-        {
-            std::fs::create_dir_all(parent)
-                .map_err(|error| ToolError::Message(error.to_string()))?;
-        }
-        save(path, content.as_bytes(), None, content, "Created", cancel)
+        save(
+            path,
+            content.as_bytes(),
+            None,
+            content,
+            "Created",
+            cancel,
+            check,
+        )
     }
 }
 
@@ -349,11 +385,30 @@ fn save(
     after: &str,
     action: &str,
     cancel: &CancellationToken,
+    check: Option<&WriteCheck>,
 ) -> Result<ToolResult, ToolError> {
     let create = before.is_none();
     let version = file_version(bytes);
     if cancel.is_cancelled() {
         return Ok(cancelled());
+    }
+    // Under the shared mutation lock, after approval, validation and encoding.
+    // Even creating a parent directory is a side effect.
+    if let Some(check) = check {
+        check.verify(path)?;
+    }
+    if cancel.is_cancelled() {
+        return Ok(cancelled());
+    }
+    if create
+        && let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent).map_err(|error| ToolError::Message(error.to_string()))?;
+        if cancel.is_cancelled() {
+            return Ok(cancelled());
+        }
     }
     // Never recreate a missing overwrite target, even if removed after validation.
     let mut file = std::fs::OpenOptions::new()
@@ -430,6 +485,7 @@ impl EditFileTool {
         workspace: &Path,
         input: &ToolInput,
         cancel: &CancellationToken,
+        check: Option<&WriteCheck>,
     ) -> Result<ToolResult, ToolError> {
         let path = &workspace.join(required_string(input, "path")?);
         let (text, encoding) = checked_text(path, input)?;
@@ -486,7 +542,15 @@ impl EditFileTool {
         }
         edited.push_str(&text[cursor..]);
         let encoded = encode_text(&edited, encoding)?;
-        save(path, &encoded, Some(&text), &edited, "Edited", cancel)
+        save(
+            path,
+            &encoded,
+            Some(&text),
+            &edited,
+            "Edited",
+            cancel,
+            check,
+        )
     }
 }
 

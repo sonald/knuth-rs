@@ -198,6 +198,19 @@ pub trait AgentTool: Send + Sync {
         self.execute_with_progress(input, cancel, progress).await
     }
 
+    /// Only a mutation implementation holding its own lock can honor this.
+    async fn execute_checked_write(
+        &self,
+        _workspace: &std::path::Path,
+        _input: ToolInput,
+        _cancel: CancellationToken,
+        _check: super::policy::WriteCheck,
+    ) -> Result<ToolResult, ToolError> {
+        Err(ToolError::Message(
+            "Write not executed: tool does not support checking project instructions".into(),
+        ))
+    }
+
     fn description(&self) -> ToolDescription;
 }
 

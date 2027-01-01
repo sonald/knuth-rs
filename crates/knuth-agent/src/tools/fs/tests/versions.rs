@@ -36,8 +36,8 @@ async fn mistyped_versions_do_not_imply_that_the_file_changed() {
         "path": path, "expected_version": copied, "overwrite": true, "content": "passed"
     }));
     for result in [
-        EditFileTool::apply(Path::new("."), &edit, &cancel),
-        WriteFileTool::apply(Path::new("."), &overwrite, &cancel),
+        EditFileTool::apply(Path::new("."), &edit, &cancel, None),
+        WriteFileTool::apply(Path::new("."), &overwrite, &cancel, None),
     ] {
         let message = result.unwrap_err().to_string();
         assert!(!message.contains("content changed"), "{message}");
@@ -61,7 +61,7 @@ async fn stale_or_missing_versions_never_change_even_unique_matches() {
             args.insert("expected_version".into(), value.into());
         }
         assert!(
-            EditFileTool::apply(Path::new("."), &args, &cancel)
+            EditFileTool::apply(Path::new("."), &args, &cancel, None)
                 .unwrap_err()
                 .to_string()
                 .contains("read_file")
@@ -83,7 +83,7 @@ async fn stale_or_missing_versions_never_change_even_unique_matches() {
         assert_eq!(path.metadata().unwrap().modified().unwrap(), mtime);
         args["edits"][0]["replace_all"] = all.into();
         assert!(
-            EditFileTool::apply(Path::new("."), &args, &cancel)
+            EditFileTool::apply(Path::new("."), &args, &cancel, None)
                 .unwrap_err()
                 .to_string()
                 .contains("expected_version does not match the current file")
@@ -104,6 +104,7 @@ async fn edits_validate_all_ranges_on_the_original_before_writing() {
             Path::new("."),
             &input(json!({"path":path,"expected_version":version,"edits":edits})),
             &CancellationToken::new(),
+            None,
         )
     };
     let first = json!({"old_string":"中文","new_string":"30"});
@@ -149,7 +150,14 @@ async fn create_race_and_explicit_overwrite_require_distinct_intent() {
     let original = if a.is_ok() { "A\nmore" } else { "B\nmore" };
     let version = read_version(&path).await;
     assert!(a.or(b).unwrap().content.contains(&version));
-    let save = |args| WriteFileTool::apply(Path::new("."), &input(args), &CancellationToken::new());
+    let save = |args| {
+        WriteFileTool::apply(
+            Path::new("."),
+            &input(args),
+            &CancellationToken::new(),
+            None,
+        )
+    };
     for args in [
         json!({"path":path,"content":""}),
         json!({"path":path,"content":"","expected_version":version}),
