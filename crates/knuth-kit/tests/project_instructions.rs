@@ -661,3 +661,50 @@ async fn cancelling_a_slow_scan_admits_no_step_or_stale_rules() {
         body.contains("ruleROOT") && !body.contains("NOT-COMMITTED") && !body.contains("UNSENT")
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn loops_in_one_workspace_do_not_share_seen_versions_or_trust_an_alias() {
+    use std::os::unix::fs::symlink;
+
+    let _lock = SERIAL.lock().await;
+    let tmp = project();
+    let root = tmp.path();
+    let alias = root.join("alias");
+    symlink("crates/knuth-cli", &alias).unwrap();
+    let capture = Capture::default();
+    let separate_store = |name| {
+        let mut cfg = standard(root, &capture);
+        cfg.session_dir = root.join(name);
+        fs::create_dir(&cfg.session_dir).unwrap();
+        cfg
+    };
+    let mut first = open(SessionId::new(), separate_store("session-a"), false).await;
+    let mut second = open(SessionId::new(), separate_store("session-b"), false).await;
+    turn(
+        &mut first,
+        vec![read("alias/settings"), read("crates/ai/settings")],
+    )
+    .await;
+    let attempt = || reply(vec![write("alias/output", "data")]);
+
+    // The other loop has seen both scopes. Neither may authorize this loop.
+    turn(&mut second, vec![attempt()]).await;
+    assert!(!root.join("crates/knuth-cli/output").exists());
+    fs::remove_file(&alias).unwrap();
+    symlink("crates/ai", &alias).unwrap();
+    turn(&mut second, vec![attempt()]).await;
+    assert!(!root.join("crates/ai/output").exists());
+    turn(&mut second, vec![attempt()]).await;
+    assert_eq!(fs::read(root.join("crates/ai/output")).unwrap(), b"data");
+    first.close().await.unwrap();
+    second.close().await.unwrap();
+
+    let req = capture.requests.lock().unwrap();
+    assert_eq!(req.len(), 9);
+    assert!(text(&req[2]).contains("ruleAI") && text(&req[2]).contains("ruleCLI"));
+    assert!(!text(&req[3]).contains("ruleAI") && !text(&req[3]).contains("ruleCLI"));
+    assert!(!text(&req[4]).contains("ruleAI") && text(&req[4]).contains("ruleCLI"));
+    assert_eq!(text(&req[6]).matches("ruleAI").count(), 1);
+    assert_eq!(text(&req[6]).matches("Write not executed").count(), 2);
+}

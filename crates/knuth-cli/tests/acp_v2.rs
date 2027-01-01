@@ -530,17 +530,21 @@ async fn acp_v2_peer_permission_error_cannot_impersonate_transport_closure() {
 async fn acp_v2_process_loss_mid_step_retains_only_committed_input_and_recovers() {
     let (home, listener) = fixture().await;
     let dir = home.path();
+    let rules = dir.join("AGENTS.md");
+    std::fs::write(&rules, "BEFORE-CRASH").unwrap();
     let mut editor = Editor::start(dir, &listener, "ask").await;
     let sid = editor.create(2, dir).await;
     editor.prompt(3, &sid, "inspect", "once").await;
     let receipt = editor.result(3).await;
     let mut model = Model::next(&listener).await;
+    assert!(model.body["messages"].to_string().contains("BEFORE-CRASH"));
     model.text("uncommitted").await;
     editor
         .until(|m| update(m)["sessionUpdate"] == "agent_message_chunk")
         .await;
     editor.kill().await;
     model.expect_disconnect().await;
+    std::fs::write(&rules, "AFTER-CRASH").unwrap();
     let mut editor = Editor::start(dir, &listener, "ask").await;
     let replay = json!({"sessionId":sid, "cwd":dir,"replayFrom":{"type":"start"}});
     editor.request(2, "session/resume", replay).await;
@@ -561,6 +565,8 @@ async fn acp_v2_process_loss_mid_step_retains_only_committed_input_and_recovers(
     assert!(
         body.contains("inspect") && body.contains("follow up") && !body.contains("uncommitted")
     );
+    assert!(!body.contains("BEFORE-CRASH"));
+    assert_eq!(body.matches("AFTER-CRASH").count(), 1);
     model.text("recovered").await;
     model.finish().await;
     assert_eq!(editor.state(&sid, "idle").await["stopReason"], "end_turn");

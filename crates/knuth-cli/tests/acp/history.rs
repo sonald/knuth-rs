@@ -407,3 +407,103 @@ async fn acp_v2_list_pages_preserve_the_workspace_and_session_ids() {
     assert!(expected.is_empty());
     editor.eof().await;
 }
+
+#[tokio::test]
+async fn project_instructions_survive_editor_pipe_editor_and_gate_before_approval() {
+    use std::{fs, process::Stdio};
+    use tokio::io::AsyncWriteExt;
+
+    let (home, listener) = fixture().await;
+    let dir = home.path();
+    let target = dir.join("src/result");
+    fs::create_dir(dir.join("src")).unwrap();
+    fs::write(dir.join("AGENTS.md"), "ROOT-GUIDANCE").unwrap();
+    fs::write(dir.join("src/AGENTS.md"), "SRC-GUIDANCE").unwrap();
+    let mut editor = Editor::start(dir, &listener, "ask").await;
+    let sid = editor.create(2, dir).await;
+    editor.prompt(3, &sid, "create a file", "first").await;
+    editor.result(3).await;
+    let model = Model::next(&listener).await;
+    let initial = model.body["messages"].to_string();
+    assert_eq!(initial.matches("ROOT-GUIDANCE").count(), 1);
+    assert!(!initial.contains("SRC-GUIDANCE"));
+    model
+        .tools(&[("write_file", json!({"path":"src/result","content":"stale"}))])
+        .await;
+    let mut model = Model::next(&listener).await;
+    let body = model.body["messages"].to_string();
+    assert_eq!(body.matches("SRC-GUIDANCE").count(), 1);
+    assert!(body.contains("Write not executed") && !target.exists());
+    model.text("awaiting a new decision").await;
+    model.finish().await;
+    assert_eq!(editor.state(&sid, "idle").await["stopReason"], "end_turn");
+    assert!(
+        !editor
+            .seen
+            .iter()
+            .any(|m| m["method"] == "session/request_permission")
+    );
+    editor.close(4, &sid).await;
+    editor.eof().await;
+
+    let mut chat = super::cli(dir, &listener, "accept-edits")
+        .args(["chat", "--resume", sid.as_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    chat.stdin
+        .take()
+        .unwrap()
+        .write_all(b"reconsider\n")
+        .await
+        .unwrap();
+    let model = Model::next(&listener).await;
+    let body = model.body["messages"].to_string();
+    assert_eq!(body.matches("ROOT-GUIDANCE").count(), 1);
+    assert_eq!(body.matches("SRC-GUIDANCE").count(), 1);
+    assert!(body.contains("Write not executed") && !target.exists());
+    model
+        .tools(&[(
+            "write_file",
+            json!({"path":"src/result","content":"replanned"}),
+        )])
+        .await;
+    let mut model = Model::next(&listener).await;
+    assert_eq!(fs::read(&target).unwrap(), b"replanned");
+    model.text("created from terminal").await;
+    model.finish().await;
+    let out = tokio::time::timeout(super::WAIT, chat.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+
+    fs::write(dir.join("AGENTS.md"), "UPDATED-ROOT").unwrap();
+    let mut editor = Editor::start(dir, &listener, "ask").await;
+    editor
+        .request(
+            2,
+            "session/resume",
+            json!({
+                "sessionId": sid, "cwd": dir, "replayFrom": {"type":"start"}
+            }),
+        )
+        .await;
+    editor.result(2).await;
+    let history = json!(editor.seen).to_string();
+    assert!(history.contains("created from terminal"));
+    assert!(!history.contains("SRC-GUIDANCE") && !history.contains("ROOT-GUIDANCE"));
+    editor.prompt(3, &sid, "review the file", "review").await;
+    editor.result(3).await;
+    let mut model = Model::next(&listener).await;
+    let body = model.body["messages"].to_string();
+    assert_eq!(body.matches("UPDATED-ROOT").count(), 1);
+    assert_eq!(body.matches("SRC-GUIDANCE").count(), 1);
+    assert!(!body.contains("ROOT-GUIDANCE"));
+    model.text("reviewed").await;
+    model.finish().await;
+    assert_eq!(editor.state(&sid, "idle").await["stopReason"], "end_turn");
+    editor.eof().await;
+}
