@@ -15,6 +15,8 @@ pub struct PolicyContext {
 
 #[async_trait]
 pub trait PolicyEngineTrait: Send + Sync {
+    /// Model declarations are snapshotted once per open. Reopen the session
+    /// to refresh them. All authorizations must be checked during execution.
     fn schemas(&self) -> Vec<Tool>;
     async fn execute(
         &self,

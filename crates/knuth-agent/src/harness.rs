@@ -132,9 +132,6 @@ impl ToolProgress {
 
 pub enum AgentActorMessage {
     Command(AgentCommand),
-    /// A domain event reported by the model step identified by the `Uuid`.
-    /// Committed to the log verbatim; never drives the state machine.
-    Step(StepId, AgentEvent),
     /// Streaming progress from a model step. Fanned out to subscribers and
     /// then dropped; never persisted and never drives the state machine.
     Live(LiveEvent),
@@ -290,6 +287,9 @@ impl TurnState {
 pub(crate) struct AgentActor {
     id: SessionId,
     config: AgentConfig,
+    // Only the model-facing declarations are frozen. Execution always goes
+    // through the live policy engine, including approvals and cancellation.
+    tools: Vec<ai::Tool>,
 
     log: EventLog,
 
@@ -314,13 +314,6 @@ impl Actor for AgentActor {
                 debug!("Handling command: {}", command);
                 if let Err(e) = self.handle_command(command, ctx).await {
                     let _ = self.handle_session_error(e).await;
-                    return ControlFlow::Break(());
-                }
-            }
-
-            AgentActorMessage::Step(_, event) => {
-                if let Err(e) = self.log.commit(event).await {
-                    let _ = self.handle_session_error(e.into()).await;
                     return ControlFlow::Break(());
                 }
             }
@@ -441,6 +434,7 @@ impl AgentActor {
     fn with_log(id: SessionId, config: AgentConfig, log: EventLog) -> Self {
         Self {
             id,
+            tools: config.policy_engine.schemas(),
             config,
             log,
             generation: Generation::new(),
@@ -727,7 +721,7 @@ impl AgentActor {
         ai::Context {
             system_prompt: Some(self.log.system_prompt().to_string()),
             messages: self.log.conversation().model_messages(),
-            tools: Some(self.config.policy_engine.schemas()),
+            tools: Some(self.tools.clone()),
         }
     }
 
@@ -802,7 +796,11 @@ impl AgentActor {
             ));
         };
 
-        debug!("current conversation state: \n{}", self.log.conversation());
+        // A SetSystemPrompt command can commit while the async hooks run.
+        // Discard both the obsolete snapshot and anything derived from it.
+        if context.system_prompt.as_deref() != Some(self.log.system_prompt()) {
+            return self.prepare_context(turn_id, ctx).await;
+        }
 
         let (step_id, generation) = self.next_step_id();
 
@@ -820,6 +818,10 @@ impl AgentActor {
                 .provider_extras
                 .insert("rebuilt_history".into(), true.into());
         }
+        // A failed append must never leave a running, unrecorded request.
+        self.log
+            .commit(AgentEvent::ModelStepStarted { step_id })
+            .await?;
         let step = AgentStepRunner::new(
             step_id,
             generation,
@@ -2667,14 +2669,7 @@ mod tests {
             progress.report("中".repeat(500));
         }
         assert_eq!(tx.capacity(), 2);
-        let control = || {
-            AgentActorMessage::Step(
-                key.step_id,
-                AgentEvent::ModelStepStarted {
-                    step_id: key.step_id,
-                },
-            )
-        };
+        let control = || AgentActorMessage::Command(AgentCommand::Cancel {});
         assert!(tx.try_send(control()).is_ok());
         assert!(tx.try_send(control()).is_ok());
         progress.report("full".into());

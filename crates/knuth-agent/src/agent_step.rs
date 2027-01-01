@@ -6,7 +6,7 @@ use ai::{AssistantMessage, DoneReason, Model, StreamOptions, stream};
 use async_trait::async_trait;
 use futures::StreamExt;
 use knuth_core::{
-    AgentEvent, LiveEvent, ModelStepEndReason,
+    LiveEvent, ModelStepEndReason,
     ids::{Generation, StepId},
 };
 use tokio::sync::mpsc;
@@ -50,16 +50,10 @@ impl Actor for AgentStepActor {
     type Message = AgentStepActorMessage;
 
     async fn on_start(&mut self, ctx: &mut ActorContext<Self::Message>) {
-        let _ = self
-            .emit(AgentEvent::ModelStepStarted {
-                step_id: self.step_id,
-            })
-            .await;
-
         let Some(tx) = ctx.upgrade() else { return };
 
         let shutdown = ctx.shutdown.clone();
-        let context = self.context.clone();
+        let context = std::mem::take(&mut self.context);
         let model = self.model.clone();
         let mut options = self.options.clone();
         // Providers can still be waiting for HTTP headers or the next SSE
@@ -193,13 +187,6 @@ impl AgentStepActor {
             step_reason: ModelStepEndReason::Success,
             assistant_message: None,
         }
-    }
-
-    pub async fn emit(&mut self, event: AgentEvent) -> Result<(), AgentStepError> {
-        self.store_tx
-            .send(AgentActorMessage::Step(self.step_id, event))
-            .await
-            .map_err(|e| AgentStepError::EventSendError(e.to_string()))
     }
 
     /// Reports streaming progress. Routed through the actor mailbox like
@@ -538,7 +525,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn start_step_emits_started_and_ended_with_length_reason() {
+    async fn runner_emits_live_events_then_finishes_with_length_reason() {
         let _guard = crate::test_support::faux_lock().await;
         clear_faux_responses();
         let (tx, mut rx) = mpsc::channel(16);
@@ -548,8 +535,9 @@ mod tests {
         );
         set_faux_responses(vec![message]);
 
+        let expected_step_id = StepId::new();
         let runner = AgentStepRunner::new(
-            StepId::new(),
+            expected_step_id,
             Generation::new(),
             mk_model(),
             StreamOptions::default(),
@@ -576,29 +564,11 @@ mod tests {
         }
         clear_faux_responses();
 
-        let expected_step_id = match messages.first().expect("expected actor messages") {
-            AgentActorMessage::Step(
-                step_id,
-                AgentEvent::ModelStepStarted {
-                    step_id: event_step_id,
-                },
-            ) => {
-                assert_eq!(step_id, event_step_id);
-                *step_id
-            }
-            _ => panic!("first message should be ModelStepStarted"),
-        };
         // step_id stays readable after the actor has exited.
         assert_eq!(runner.step_id(), expected_step_id);
 
         for message in &messages {
             match message {
-                AgentActorMessage::Step(step_id, event) => {
-                    assert_eq!(*step_id, expected_step_id);
-                    if let AgentEvent::ModelStepStarted { step_id } = event {
-                        assert_eq!(*step_id, expected_step_id);
-                    }
-                }
                 AgentActorMessage::Live(event) => {
                     assert_eq!(event.step_id(), expected_step_id);
                 }
@@ -619,16 +589,6 @@ mod tests {
                 }
             }
         }
-
-        let lifecycle = messages
-            .iter()
-            .filter_map(|message| match message {
-                AgentActorMessage::Step(_, AgentEvent::ModelStepStarted { .. }) => Some("started"),
-                AgentActorMessage::StepFinished { .. } => Some("finished"),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(lifecycle, ["started", "finished"]);
 
         let live_events = messages
             .iter()

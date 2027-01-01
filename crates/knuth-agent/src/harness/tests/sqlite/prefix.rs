@@ -112,3 +112,94 @@ async fn full_context_prefix_survives_100_tool_steps_user_turns_and_reopen() {
         assert_prefix(&pair[0], &pair[1]);
     }
 }
+
+#[tokio::test]
+async fn changed_prompt_discards_prepared_context_and_failed_step_commit_blocks_dispatch() {
+    let mut actor = AgentActor::with_log(
+        SessionId::new(),
+        test_config(passthrough_engine()),
+        failing_event_log(|e| matches!(e, AgentEvent::ModelStepStarted { .. })),
+    );
+    let (tx, mut mailbox) = tokio::sync::mpsc::channel(8);
+    let mut ctx = crate::actor::test_context_with_mailbox(&tx);
+    actor
+        .accept_input("first".into(), vec![], UserMessageIntent::Normal)
+        .await
+        .unwrap();
+    actor.try_dispatch_next_input(&mut ctx).await.unwrap();
+    let prepared = mailbox.recv().await.unwrap();
+    actor
+        .log
+        .commit(AgentEvent::SystemPromptSet {
+            prompt: "changed".into(),
+        })
+        .await
+        .unwrap();
+    assert!(actor.handle(prepared, &mut ctx).await.is_continue());
+    assert!(matches!(actor.turn, TurnState::PreparingContext { .. }));
+    let refreshed = mailbox.recv().await.unwrap();
+    assert!(
+        matches!(&refreshed, AgentActorMessage::ContextPrepared {context, ..}
+        if context.system_prompt.as_deref() == Some("changed"))
+    );
+    assert!(actor.handle(refreshed, &mut ctx).await.is_break());
+    assert!(!matches!(actor.turn, TurnState::Streaming { .. }));
+}
+
+#[tokio::test]
+async fn declarations_are_frozen_but_policy_decisions_are_live() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    #[derive(Default)]
+    struct Policy(AtomicBool);
+
+    #[async_trait]
+    impl PolicyEngineTrait for Policy {
+        fn schemas(&self) -> Vec<ai::Tool> {
+            if self.0.load(SeqCst) {
+                vec![]
+            } else {
+                default_tool_registry().schemas()
+            }
+        }
+
+        async fn execute(
+            &self,
+            _: &ToolCall,
+            _: CancellationToken,
+            _: &PolicyContext,
+        ) -> ToolResult {
+            let outcome = if self.0.load(SeqCst) {
+                ToolOutcome::PolicyDenied
+            } else {
+                ToolOutcome::ExecSuccess
+            };
+            ToolResult::new(outcome, "checked".into())
+        }
+    }
+
+    let _guard = faux_lock().await;
+    let policy = Arc::new(Policy::default());
+    let mut actor = AgentActor::new(SessionId::new(), test_config(policy.clone()));
+    let initial = actor.assemble_context();
+    assert!(!initial.tools.as_ref().unwrap().is_empty());
+    policy.0.store(true, SeqCst);
+    assert_prefix(&initial, &actor.assemble_context());
+    set_faux_responses(vec![
+        faux_assistant_message(vec![faux_tool_call("bash", Map::new())]),
+        faux_assistant_message(vec![faux_text("done")]),
+    ]);
+    let mut events = actor.log.subscribe(64);
+    let mut session = AgentSession::spawn_initialized(actor, "test".into(), String::new()).await;
+    session.submit_input("run".into(), vec![]).await.unwrap();
+    let mut result = None;
+    loop {
+        match next_durable_event(&mut events).await {
+            AgentEvent::ToolResultReceived { outcome, .. } => result = Some(outcome),
+            AgentEvent::AgentTurnEnded { .. } => break,
+            _ => {}
+        }
+    }
+    session.close().await.unwrap();
+    clear_faux_responses();
+    assert_eq!(result, Some(ToolOutcome::PolicyDenied));
+}
