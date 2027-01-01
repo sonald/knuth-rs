@@ -614,6 +614,7 @@ async fn sqlite_crash_recovery() {
     }
 }
 
+mod prefix;
 mod step_tools;
 
 // Record the current scheduling behavior. A failed turn doesn't establish that
