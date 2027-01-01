@@ -1,5 +1,6 @@
 mod context;
 mod diff;
+mod instructions;
 pub use diff::diff_excerpt;
 pub(crate) mod execution;
 mod recovery;
@@ -465,6 +466,7 @@ pub(crate) struct ConversationState {
     system_prompt: Option<Arc<str>>,
     active_prompt: Option<(TurnId, usize)>,
     model_notes: BTreeMap<usize, Replacement>,
+    instructions: instructions::ActiveInstructions,
     last_input: Option<usize>,
     last_reminder: Option<usize>,
     turn_reminders: Vec<usize>,
@@ -745,6 +747,10 @@ mod tests {
         assert_eq!(
             live.conversation.rebuilt_history(),
             replay.conversation.rebuilt_history()
+        );
+        assert_eq!(
+            live.conversation.instructions,
+            replay.conversation.instructions
         );
         assert_eq!(live.conversation.sent, replay.conversation.sent);
         assert_eq!(live.conversation.rebuild, replay.conversation.rebuild);

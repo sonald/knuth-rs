@@ -158,3 +158,66 @@ fn legacy_step_hash_payload_roundtrips_without_synthetic_context() {
     let event: knuth_core::AgentEvent = serde_json::from_str(&legacy).unwrap();
     assert_eq!(serde_json::to_string(&event).unwrap(), legacy);
 }
+
+#[tokio::test]
+async fn scoped_instruction_versions_replay_without_reopening_the_source() {
+    let mut log = EventLog::new(Box::new(InMemoryEventStore::new()));
+    let mut previous = Vec::new();
+    for (i, (scope, body, changed, boundary)) in [
+        ("", Some("root"), true, None),
+        ("ai", Some("shared"), true, None),
+        ("cli", Some("shared"), true, None),
+        ("ai", Some("shared"), false, None),
+        ("ai", Some("edited"), true, Some(1)),
+        ("ai", None, true, Some(3)),
+        ("ai", None, false, None),
+        ("ai", Some("shared"), true, None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let state = log.conversation();
+        let mut stamp = state.step_context("tools", vec![]);
+        state
+            .plan_instructions(&mut stamp, [(scope.into(), body.map(str::to_owned))].into())
+            .unwrap();
+        assert_eq!(!stamp.instructions.is_empty(), changed);
+        assert_eq!(
+            stamp.prefix.and_then(|p| p.rebuild),
+            boundary.map(|from| ContextRebuild {
+                reason: RebuildReason::ProjectInstructions,
+                from
+            })
+        );
+        log.commit(ModelStepStarted {
+            step_id: StepId::new(),
+            context: Some(stamp),
+        })
+        .await
+        .unwrap();
+        let live = log.conversation().model_messages();
+        let first_diff = previous
+            .iter()
+            .zip(&live)
+            .position(|(a, b)| json!(a) != json!(b));
+        assert_eq!(first_diff, boundary);
+        if i >= 5 {
+            assert!(!json!(live).to_string().contains("edited"));
+            assert!(json!(log.messages()).to_string().contains("edited"));
+        }
+        log.recover().await.unwrap();
+        assert_eq!(json!(live), json!(log.conversation().model_messages()));
+        previous = live;
+    }
+    let before = json!(log.conversation().model_messages());
+    let mut stamp = log.conversation().step_context("tools", vec![]);
+    assert!(
+        log.conversation()
+            .plan_instructions(
+                &mut stamp,
+                [("".into(), Some("x".repeat(128 * 1024)))].into()
+            )
+            .is_err()
+    );
+    assert_eq!(before, json!(log.conversation().model_messages()));
+}

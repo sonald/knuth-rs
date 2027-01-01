@@ -174,6 +174,7 @@ impl ConversationState {
             tools_sha256: tools.into(),
             prefix,
             reminder: (!text.is_empty() && !repeated).then_some(text),
+            instructions: Default::default(),
         }
     }
 
@@ -184,6 +185,8 @@ impl ConversationState {
             self.sent = None;
             return;
         };
+        self.apply_instructions(&context.instructions, timestamp);
+        self.rebuild = None; // the just-committed prefix already accounts for these replacements
         if let Some(content) = &context.reminder {
             self.turn_reminders.push(self.messages.len());
             self.last_reminder = Some(self.messages.len());

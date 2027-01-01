@@ -16,6 +16,7 @@ pub struct HookRegistry {
     input_policy: Option<Arc<dyn InputPolicy>>,
     input_hooks: Vec<Arc<dyn InputHook>>,
     context_hooks: Vec<Arc<dyn ContextHook>>,
+    pub(crate) project: Option<Arc<dyn super::ProjectInstructionHook>>,
     before_tool_use_hooks: Vec<Arc<dyn BeforeToolUseHook>>,
     after_tool_use_hooks: Vec<Arc<dyn AfterToolUseHook>>,
     session_start_hooks: Vec<Arc<dyn SessionStartHook>>,
@@ -45,6 +46,11 @@ impl HookRegistry {
             Hook::SessionStart(hook) => self.session_start_hooks.push(hook),
             Hook::SessionEnd(hook) => self.session_end_hooks.push(hook),
         }
+    }
+
+    /// One resolver supplies both the model snapshot and write-time checks.
+    pub fn set_project_instructions(&mut self, hook: Arc<dyn super::ProjectInstructionHook>) {
+        self.project = Some(hook);
     }
 
     /// One policy owns both batch selection and content construction.

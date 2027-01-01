@@ -139,6 +139,7 @@ pub enum AgentActorMessage {
         turn_id: TurnId,
         context: ai::Context,
         append: Vec<String>,
+        instructions: Result<knuth_core::ProjectInstructions, String>,
     },
     /// Control signal from a step runner: the step is over. The actor derives
     /// and commits the `ModelStepEnded` domain event itself, then advances the
@@ -325,9 +326,10 @@ impl Actor for AgentActor {
                 turn_id,
                 context,
                 append,
+                instructions,
             } => {
                 if let Err(e) = self
-                    .handle_context_prepared(turn_id, context, append, ctx)
+                    .handle_context_prepared(turn_id, context, append, instructions, ctx)
                     .await
                 {
                     let _ = self.handle_session_error(e).await;
@@ -753,8 +755,19 @@ impl AgentActor {
                 .context(&hook_ctx, &context_view)
                 .await
                 .unwrap_or_default();
+            // Capture required instructions after any asynchronous reminders.
+            // A failed scan must not silently dispatch with stale guidance.
+            let instructions = if let Some(project) = hooks.project.clone() {
+                tokio::task::spawn_blocking(move || project.scan(&hook_ctx.workspace, &[]))
+                    .await
+                    .map_err(|e| format!("AGENTS.md scan failed: {e}"))
+                    .and_then(|r| r)
+            } else {
+                Ok(Default::default())
+            };
             let _ = mailbox
                 .send(AgentActorMessage::ContextPrepared {
+                    instructions,
                     turn_id,
                     context,
                     append: patch.append,
@@ -775,6 +788,7 @@ impl AgentActor {
         turn_id: TurnId,
         mut context: ai::Context,
         append: Vec<String>,
+        instructions: Result<knuth_core::ProjectInstructions, String>,
         ctx: &mut ActorContext<AgentActorMessage>,
     ) -> Result<(), AgentSessionError> {
         let cancelled = match &self.turn {
@@ -806,10 +820,24 @@ impl AgentActor {
 
         let (step_id, generation) = self.next_step_id();
 
-        let stamp = self
+        let mut stamp = self
             .log
             .conversation()
             .step_context(&self.tools_sha256, append);
+        if let Err(message) = instructions.and_then(|observed| {
+            self.log
+                .conversation()
+                .plan_instructions(&mut stamp, observed)
+        }) {
+            self.log
+                .commit(AgentEvent::ErrorOccurred {
+                    message,
+                    details: None,
+                })
+                .await?;
+            return self.end_turn(turn_id, ctx).await;
+        }
+        let changed = !stamp.instructions.is_empty();
         let appended = stamp.reminder.is_some();
         // Commit first. The very same event produces the reminder (including its
         // timestamp) here and during replay. Never re-run hooks on past steps.
@@ -819,7 +847,9 @@ impl AgentActor {
                 context: Some(stamp),
             })
             .await?;
-        if appended {
+        if changed {
+            context.messages = self.log.conversation().model_messages();
+        } else if appended {
             context.messages.push(
                 self.log
                     .messages()

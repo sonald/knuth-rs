@@ -63,6 +63,7 @@ pub fn session_usage(usage: SessionUsage) -> String {
             RebuildReason::ToolSchemas => "tool declarations changed",
             RebuildReason::SystemPrompt => "system prompt changed",
             RebuildReason::ProjectionVersion => "projection version changed",
+            RebuildReason::ProjectInstructions => "project instructions changed",
             RebuildReason::InvalidHistory => "invalid history",
             RebuildReason::Cancelled => "cancelled turn",
             RebuildReason::Failed => "failed request",

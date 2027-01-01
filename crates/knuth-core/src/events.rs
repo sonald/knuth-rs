@@ -60,6 +60,7 @@ pub enum RebuildReason {
     Failed,
     Truncated,
     InvalidHistory,
+    ProjectInstructions,
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,6 +77,11 @@ pub struct ContextPrefix {
     pub rebuild: Option<ContextRebuild>,
 }
 
+/// Workspace-relative directory (empty for the root) -> AGENTS.md body.
+/// None explicitly revokes a source. Missing keys leave other scopes alone.
+/// Sorted keys place parents before children and serialize deterministically.
+pub type ProjectInstructions = std::collections::BTreeMap<String, Option<String>>;
+
 /// Committed immediately before dispatch. The header is compared across opens
 /// without persisting a second copy of the system prompt, tools or history.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,6 +94,9 @@ pub struct StepContext {
     /// A new, explicitly durable ContextHook contribution, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reminder: Option<String>,
+    /// Only new, changed or revoked instructions. Preserve legacy event hashes.
+    #[serde(default, skip_serializing_if = "ProjectInstructions::is_empty")]
+    pub instructions: ProjectInstructions,
 }
 
 /// The durable session history.

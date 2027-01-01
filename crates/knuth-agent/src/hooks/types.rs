@@ -100,6 +100,16 @@ pub trait InputHook: Send + Sync {
     ) -> Result<InputHookResult, HookError>;
 }
 
+/// Required, scoped context. Called on a blocking worker, never during replay.
+/// Include absent files as None so deletion differs from an unvisited scope.
+pub trait ProjectInstructionHook: Send + Sync {
+    fn scan(
+        &self,
+        workspace: &std::path::Path,
+        directories: &[PathBuf],
+    ) -> Result<knuth_core::ProjectInstructions, String>;
+}
+
 pub struct ContextView<'a> {
     pub snapshot: &'a AiContext,
 }
