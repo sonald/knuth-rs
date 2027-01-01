@@ -17,7 +17,10 @@ fn turn(turn_id: TurnId, input: MessageId) -> AgentEvent {
 }
 
 fn start(step_id: StepId) -> AgentEvent {
-    ModelStepStarted { step_id }
+    ModelStepStarted {
+        step_id,
+        context: None,
+    }
 }
 
 fn end(step_id: StepId, tool: bool) -> AgentEvent {

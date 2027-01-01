@@ -1273,7 +1273,7 @@ impl App {
                         cancel_requested: false,
                     });
                 }
-                AgentEvent::ModelStepStarted { step_id } => {
+                AgentEvent::ModelStepStarted { step_id, .. } => {
                     if let Some(turn) = &mut self.turn {
                         turn.step = Some(*step_id);
                         turn.drafts.clear();
@@ -1785,7 +1785,10 @@ mod tests {
             content: serde_json::from_value(serde_json::json!("go")).unwrap(),
         }));
         let step_id = StepId::new();
-        app.on_agent_event(&durable(AgentEvent::ModelStepStarted { step_id }));
+        app.on_agent_event(&durable(AgentEvent::ModelStepStarted {
+            step_id,
+            context: None,
+        }));
         app.on_agent_event(&durable(AgentEvent::ModelStepEnded {
             step_id,
             reason: knuth_core::ModelStepEndReason::Length,
@@ -1828,7 +1831,10 @@ mod tests {
                 .map(|span| span.content().clone())
                 .collect::<String>()
         };
-        app.on_agent_event(&durable(AgentEvent::ModelStepStarted { step_id }));
+        app.on_agent_event(&durable(AgentEvent::ModelStepStarted {
+            step_id,
+            context: None,
+        }));
         app.on_agent_event(&draft);
         let live = rows(&app);
         assert!(live.contains("Preparing write_file") && live.contains("420 B args"));
@@ -1843,6 +1849,7 @@ mod tests {
         assert!(!rows(&app).contains("a.html"));
         app.on_agent_event(&durable(AgentEvent::ModelStepStarted {
             step_id: StepId::new(),
+            context: None,
         }));
         app.on_agent_event(&draft);
         assert!(!rows(&app).contains("a.html"));

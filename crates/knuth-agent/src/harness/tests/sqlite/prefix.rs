@@ -203,3 +203,116 @@ async fn declarations_are_frozen_but_policy_decisions_are_live() {
     clear_faux_responses();
     assert_eq!(result, Some(ToolOutcome::PolicyDenied));
 }
+
+#[tokio::test]
+async fn committed_reminders_survive_reopen_and_only_changed_headers_reset_the_prefix() {
+    use knuth_core::{ContextRebuild, RebuildReason};
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    #[derive(Default)]
+    struct Reminder(HookId, AtomicUsize);
+    #[async_trait]
+    impl crate::hooks::ContextHook for Reminder {
+        fn id(&self) -> HookId {
+            self.0
+        }
+        async fn transform(
+            &self,
+            _: &HookContext,
+            _: &ContextView<'_>,
+        ) -> Result<ContextPatch, HookError> {
+            let text = match self.1.fetch_add(1, SeqCst) {
+                0..=2 => "alpha",
+                3 => "beta",
+                _ => " ",
+            };
+            Ok(ContextPatch {
+                append: vec![text.to_string()],
+            })
+        }
+    }
+
+    let _guard = faux_lock().await;
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    ai::register_api_provider(Box::new(Capture(requests.clone())), Some(API.into()));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let id = SessionId::new();
+    let file = path.join("fixture");
+    std::fs::write(&file, "example").unwrap();
+    let args = serde_json::json!({"path":file});
+    set_faux_responses(vec![faux_assistant_message(vec![faux_tool_call(
+        "read_file",
+        args.as_object().unwrap().clone(),
+    )])]);
+    let hook = Arc::new(Reminder::default());
+    for (i, prompt) in ["stable", "stable", "changed", "changed"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut cfg = captured_config(path);
+        let mut hooks = HookRegistry::new();
+        hooks.register(Hook::Context(hook.clone()));
+        cfg.hooks = Arc::new(hooks);
+        if i == 3 {
+            cfg.policy_engine = Arc::new(DenyAllEngine);
+        }
+        let mut session = AgentSession::open(id, "test".into(), String::new(), cfg, i != 0)
+            .await
+            .unwrap();
+        session.set_system_prompt(prompt.into()).await.unwrap();
+        turn(&mut session, "run").await;
+        session.close().await.unwrap();
+    }
+    ai::unregister_api_providers(API);
+    clear_faux_responses();
+    let db = store(path, id, true).await;
+    let starts: Vec<_> = db
+        .range(0, 100)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| match e.event {
+            AgentEvent::ModelStepStarted { context, .. } => Some(context.unwrap()),
+            _ => None,
+        })
+        .collect();
+    let mut log = EventLog::new(Box::new(db));
+    log.recover().await.unwrap();
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 5);
+    assert_eq!(
+        hook.1.load(SeqCst),
+        requests.len(),
+        "replay must not run hooks"
+    );
+    assert_eq!(starts.len(), requests.len());
+    assert!(starts[0].prefix.is_none());
+    assert_prefix(&requests[0], &requests[1]);
+    assert_prefix(&requests[1], &requests[2]);
+    for (i, request) in requests.iter().enumerate() {
+        let text = serde_json::to_string(&request.messages).unwrap();
+        assert_eq!(text.matches("alpha").count(), 1);
+        assert_eq!(text.matches("beta").count(), usize::from(i >= 3));
+        assert_eq!(starts[i].reminder.is_some(), matches!(i, 0 | 3));
+        assert_eq!(
+            serde_json::to_vec(&request.messages).unwrap(),
+            serde_json::to_vec(&log.conversation().model_messages()[..request.messages.len()])
+                .unwrap()
+        );
+        if i > 0 {
+            let prefix = starts[i].prefix.unwrap();
+            assert_eq!(prefix.previous_messages, requests[i - 1].messages.len());
+            let reason = match i {
+                3 => Some(RebuildReason::SystemPrompt),
+                4 => Some(RebuildReason::ToolSchemas),
+                _ => None,
+            };
+            assert_eq!(
+                prefix.rebuild,
+                reason.map(|reason| ContextRebuild { reason, from: 0 })
+            );
+        }
+    }
+    assert!(requests[4].tools.as_ref().unwrap().is_empty());
+}

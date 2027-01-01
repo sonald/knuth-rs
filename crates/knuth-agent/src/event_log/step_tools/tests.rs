@@ -84,7 +84,14 @@ async fn unknown_empty_suppressed_and_expected_are_distinct() {
     ] {
         let mut log = new_log();
         let step_id = StepId::new();
-        append(&mut log, [ModelStepStarted { step_id }]).await;
+        append(
+            &mut log,
+            [ModelStepStarted {
+                step_id,
+                context: None,
+            }],
+        )
+        .await;
         log.recover().await.unwrap();
         let s = log.step_tools().step(step_id).unwrap();
         assert_eq!(s.expected_count(), None);
@@ -119,7 +126,10 @@ async fn batch_barrier_includes_direct_before_hook_receipts() {
         append(
             &mut log,
             [
-                ModelStepStarted { step_id },
+                ModelStepStarted {
+                    step_id,
+                    context: None,
+                },
                 end(step_id, ModelStepEndReason::Length, 2),
                 propose(step_id, a),
                 event.clone(),
@@ -138,7 +148,10 @@ async fn batch_barrier_includes_direct_before_hook_receipts() {
             append(
                 &mut ok,
                 [
-                    ModelStepStarted { step_id },
+                    ModelStepStarted {
+                        step_id,
+                        context: None,
+                    },
                     end(step_id, ModelStepEndReason::Length, 2),
                     propose(step_id, a),
                     propose(step_id, b),
@@ -173,7 +186,10 @@ async fn receipt_conflicts_keep_both_records_and_leave_the_next_step_alone() {
             append(
                 &mut log,
                 [
-                    ModelStepStarted { step_id },
+                    ModelStepStarted {
+                        step_id,
+                        context: None,
+                    },
                     end(step_id, ModelStepEndReason::ToolUse, 1),
                     propose(step_id, i),
                     request(step_id, i),
@@ -222,7 +238,10 @@ async fn ambiguous_or_unbound_ids_never_complete_another_call() {
         append(
             &mut log,
             [
-                ModelStepStarted { step_id },
+                ModelStepStarted {
+                    step_id,
+                    context: None,
+                },
                 end(step_id, ModelStepEndReason::ToolUse, 1),
             ],
         )
@@ -277,7 +296,10 @@ async fn recovery_reports_first_missing_position_then_prioritizes_global_diagnos
     append(
         &mut log,
         [
-            ModelStepStarted { step_id: s0 },
+            ModelStepStarted {
+                step_id: s0,
+                context: None,
+            },
             end(s0, ModelStepEndReason::Success, 2),
         ],
     )
@@ -290,7 +312,10 @@ async fn recovery_reports_first_missing_position_then_prioritizes_global_diagnos
         [
             propose(s0, b),
             result(a, PolicyDenied, "denied"),
-            ModelStepStarted { step_id: s1 },
+            ModelStepStarted {
+                step_id: s1,
+                context: None,
+            },
             end(s1, ModelStepEndReason::Length, 1),
         ],
     )
@@ -313,7 +338,10 @@ async fn conflicting_receipts_do_not_change_the_other_position() {
     append(
         &mut log,
         [
-            ModelStepStarted { step_id },
+            ModelStepStarted {
+                step_id,
+                context: None,
+            },
             end(step_id, ModelStepEndReason::ToolUse, 2),
             propose(step_id, a),
             propose(step_id, b),

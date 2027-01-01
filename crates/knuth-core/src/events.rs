@@ -50,6 +50,46 @@ pub struct ClientSubmission {
     pub original: serde_json::Value,
 }
 
+/// What invalidated an already sent logical prefix. No provider wire semantics.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RebuildReason {
+    SystemPrompt,
+    ToolSchemas,
+    ProjectionVersion,
+    Cancelled,
+    Failed,
+    Truncated,
+    InvalidHistory,
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextRebuild {
+    pub reason: RebuildReason,
+    /// Zero-based first changed message. A changed header invalidates all messages.
+    pub from: usize,
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextPrefix {
+    pub previous_messages: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rebuild: Option<ContextRebuild>,
+}
+
+/// Committed immediately before dispatch. The header is compared across opens
+/// without persisting a second copy of the system prompt, tools or history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepContext {
+    pub version: u32,
+    pub tools_sha256: String,
+    /// Absent on the first request and immediately after legacy history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<ContextPrefix>,
+    /// A new, explicitly durable ContextHook contribution, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reminder: Option<String>,
+}
+
 /// The durable session history.
 ///
 /// Every variant is appended to the event store, joins the hash chain, and is
@@ -88,6 +128,9 @@ pub enum AgentEvent {
 
     ModelStepStarted {
         step_id: StepId,
+        /// Omitted on legacy events to preserve their original hashes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context: Option<StepContext>,
     },
 
     ModelStepEnded {
@@ -231,7 +274,7 @@ impl std::fmt::Display for AgentEvent {
             AgentEvent::AgentTurnEnded { turn_id } => {
                 write!(f, "AgentTurnEnded(turn_id={})", turn_id.short())
             }
-            AgentEvent::ModelStepStarted { step_id } => {
+            AgentEvent::ModelStepStarted { step_id, .. } => {
                 write!(f, "ModelStepStarted(step_id={})", step_id.short())
             }
             AgentEvent::ModelStepEnded {

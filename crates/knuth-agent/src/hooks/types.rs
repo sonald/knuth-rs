@@ -104,29 +104,16 @@ pub struct ContextView<'a> {
     pub snapshot: &'a AiContext,
 }
 
-#[derive(Debug)]
-pub enum ContextEditData {
-    ToolResultEdit(Vec<UserContentBlock>),
-    UserMessageEdit(UserContent),
-}
-
-#[derive(Debug)]
-pub struct ContextEdit {
-    pub message_id: usize,
-    pub edit: ContextEditData,
-}
-
+/// Append-only contribution to the committed model conversation. The harness
+/// groups the nonblank strings into a single reminder and suppresses identical
+/// repeats. Return only text safe to persist and replay for the whole session.
 #[derive(Default, Debug)]
 pub struct ContextPatch {
-    pub edits: Vec<ContextEdit>,
-    pub hints: Vec<UserContent>,
+    pub append: Vec<String>,
 }
 
-/// Called before messages are submitted to the model.
-/// The context is the history of the conversation so far.
-///
-/// FIXME: this allows editting in the middle of the conversation,
-/// which invalidates the prefix cache. should I allow this?
+/// Read-only snapshot before dispatch. Hooks cannot rewrite prior messages.
+/// May run again if the system prompt changes before the step is committed.
 #[async_trait]
 pub trait ContextHook: Send + Sync {
     fn id(&self) -> HookId;

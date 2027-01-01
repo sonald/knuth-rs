@@ -301,9 +301,12 @@ mod tests {
     async fn truncated_thinking_only_reply_leaves_a_marker_without_private_content() {
         let mut log = EventLog::new(Box::new(InMemoryEventStore::new()));
         let step_id = StepId::new();
-        log.commit(AgentEvent::ModelStepStarted { step_id })
-            .await
-            .unwrap();
+        log.commit(AgentEvent::ModelStepStarted {
+            step_id,
+            context: None,
+        })
+        .await
+        .unwrap();
         log.commit(AgentEvent::ModelStepEnded {
             step_id,
             reason: ModelStepEndReason::Length,
@@ -349,7 +352,10 @@ mod tests {
                 trigger_message_ids: vec![a],
                 content: UserContent::Text("effective".into()),
             },
-            AgentEvent::ModelStepStarted { step_id },
+            AgentEvent::ModelStepStarted {
+                step_id,
+                context: None,
+            },
             accept(b, "same"),
             accept(withdrawn, "never"),
             accept(c, "same"),
@@ -405,9 +411,12 @@ mod tests {
             ModelStepEndReason::Cancelled,
         ] {
             let step_id = StepId::new();
-            log.commit(AgentEvent::ModelStepStarted { step_id })
-                .await
-                .unwrap();
+            log.commit(AgentEvent::ModelStepStarted {
+                step_id,
+                context: None,
+            })
+            .await
+            .unwrap();
             log.commit(AgentEvent::ModelStepEnded {
                 step_id,
                 reason,

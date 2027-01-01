@@ -73,7 +73,7 @@ impl PipeTurn {
                     return Ok(false);
                 }
             }
-            AgentEvent::ModelStepStarted { step_id } => {
+            AgentEvent::ModelStepStarted { step_id, .. } => {
                 // Single-loop turns are serial. Tool events keep this step ID
                 // after ModelStepEnded, until the next step starts.
                 if let Some(turn) = &mut self.running {
@@ -133,7 +133,12 @@ mod tests {
         let (old, target) = (TurnId::new(), TurnId::new());
         let (x, y) = (StepId::new(), StepId::new());
         let end = |turn_id| event(AgentEvent::AgentTurnEnded { turn_id });
-        let step = |step_id| event(AgentEvent::ModelStepStarted { step_id });
+        let step = |step_id| {
+            event(AgentEvent::ModelStepStarted {
+                step_id,
+                context: None,
+            })
+        };
         let text = |step_id| {
             SessionEvent::Live(LiveEvent::AssistantMessageTextDelta {
                 step_id,

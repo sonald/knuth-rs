@@ -181,7 +181,7 @@ impl ExecutionProgress {
                 self.unassigned_failures
                     .push((seq, f.turn_id, f.message_ids));
             }
-            ModelStepStarted { step_id } => self.start_step(seq, *step_id, tools),
+            ModelStepStarted { step_id, .. } => self.start_step(seq, *step_id, tools),
             AgentTurnEnded { turn_id } => self.end_turn(seq, *turn_id, tools),
             _ => {}
         }

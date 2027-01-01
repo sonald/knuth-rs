@@ -332,7 +332,7 @@ impl StepToolProgressIndex {
         use Issue::*;
         let seq = stored.stream_seq;
         let (id, claimed, orphan) = match &stored.event {
-            ModelStepStarted { step_id } => {
+            ModelStepStarted { step_id, .. } => {
                 let s = self.steps.entry(*step_id).or_default();
                 if s.started.is_some() || s.end.is_some() {
                     self.report(seq, Some(*step_id), None, RepeatedStart);

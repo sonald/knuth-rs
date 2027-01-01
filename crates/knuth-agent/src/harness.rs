@@ -1,6 +1,6 @@
 use async_trait::async_trait;
-use chrono::Utc;
 use knuth_core::{ToolOutcome, ids::*};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::path::PathBuf;
@@ -9,16 +9,16 @@ use std::sync::Arc;
 use crate::ToolResult;
 use crate::event_log::{DispatchFailure, ResumeTranscript};
 use crate::hooks::{
-    AfterToolUseData, BeforeToolUseData, ContextEditData, ContextPatch, ContextView, HookContext,
-    HookError, HookRegistry, ToolCallDecision,
+    AfterToolUseData, BeforeToolUseData, ContextView, HookContext, HookError, HookRegistry,
+    ToolCallDecision,
 };
 use crate::{
     Actor, ActorContext, ActorRuntime, AgentStepRunner, AskError, EventLog, spawn_actor,
     tools::policy::{PolicyContext, PolicyEngineTrait},
 };
 use ai::{
-    AssistantMessage, ContentBlock, ImageContent, Message, Model, StreamOptions, ToolCall,
-    UserContent, UserContentBlock, UserMessage, UserRole,
+    AssistantMessage, ContentBlock, ImageContent, Model, StreamOptions, ToolCall, UserContent,
+    UserContentBlock,
 };
 use knuth_core::{
     AgentEvent, AgentSubscription, ClientSubmission, EventStoreError, InMemoryEventStore,
@@ -138,7 +138,7 @@ pub enum AgentActorMessage {
     ContextPrepared {
         turn_id: TurnId,
         context: ai::Context,
-        hints: Vec<UserContent>,
+        append: Vec<String>,
     },
     /// Control signal from a step runner: the step is over. The actor derives
     /// and commits the `ModelStepEnded` domain event itself, then advances the
@@ -290,6 +290,7 @@ pub(crate) struct AgentActor {
     // Only the model-facing declarations are frozen. Execution always goes
     // through the live policy engine, including approvals and cancellation.
     tools: Vec<ai::Tool>,
+    tools_sha256: String,
 
     log: EventLog,
 
@@ -323,10 +324,10 @@ impl Actor for AgentActor {
             AgentActorMessage::ContextPrepared {
                 turn_id,
                 context,
-                hints,
+                append,
             } => {
                 if let Err(e) = self
-                    .handle_context_prepared(turn_id, context, hints, ctx)
+                    .handle_context_prepared(turn_id, context, append, ctx)
                     .await
                 {
                     let _ = self.handle_session_error(e).await;
@@ -432,9 +433,12 @@ impl AgentActor {
     }
 
     fn with_log(id: SessionId, config: AgentConfig, log: EventLog) -> Self {
+        let tools = config.policy_engine.schemas();
+        let encoded = serde_json::to_vec(&tools).expect("tool schemas are JSON");
         Self {
             id,
-            tools: config.policy_engine.schemas(),
+            tools,
+            tools_sha256: format!("{:x}", Sha256::digest(encoded)),
             config,
             log,
             generation: Generation::new(),
@@ -745,17 +749,15 @@ impl AgentActor {
         tokio::spawn(async move {
             let context_view = ContextView { snapshot: &context };
 
-            let patch = hooks.context(&hook_ctx, &context_view).await;
-            let result = match patch {
-                Ok(patch) => apply_patch(context, &patch),
-                Err(_) => (context, vec![]),
-            };
-
+            let patch = hooks
+                .context(&hook_ctx, &context_view)
+                .await
+                .unwrap_or_default();
             let _ = mailbox
                 .send(AgentActorMessage::ContextPrepared {
                     turn_id,
-                    context: result.0,
-                    hints: result.1,
+                    context,
+                    append: patch.append,
                 })
                 .await;
         });
@@ -772,7 +774,7 @@ impl AgentActor {
         &mut self,
         turn_id: TurnId,
         mut context: ai::Context,
-        hints: Vec<UserContent>,
+        append: Vec<String>,
         ctx: &mut ActorContext<AgentActorMessage>,
     ) -> Result<(), AgentSessionError> {
         let cancelled = match &self.turn {
@@ -804,12 +806,27 @@ impl AgentActor {
 
         let (step_id, generation) = self.next_step_id();
 
-        if let Some(content) = build_message_from_hints(hints) {
-            context.messages.push(Message::User(UserMessage {
-                role: UserRole::User,
-                content,
-                timestamp: Utc::now().timestamp_millis(),
-            }));
+        let stamp = self
+            .log
+            .conversation()
+            .step_context(&self.tools_sha256, append);
+        let appended = stamp.reminder.is_some();
+        // Commit first. The very same event produces the reminder (including its
+        // timestamp) here and during replay. Never re-run hooks on past steps.
+        self.log
+            .commit(AgentEvent::ModelStepStarted {
+                step_id,
+                context: Some(stamp),
+            })
+            .await?;
+        if appended {
+            context.messages.push(
+                self.log
+                    .messages()
+                    .last()
+                    .expect("committed reminder")
+                    .clone(),
+            );
         }
 
         let mut options = self.config.options.clone();
@@ -818,10 +835,6 @@ impl AgentActor {
                 .provider_extras
                 .insert("rebuilt_history".into(), true.into());
         }
-        // A failed append must never leave a running, unrecorded request.
-        self.log
-            .commit(AgentEvent::ModelStepStarted { step_id })
-            .await?;
         let step = AgentStepRunner::new(
             step_id,
             generation,
@@ -1783,35 +1796,6 @@ impl AgentSession {
     }
 }
 
-fn apply_patch(mut context: ai::Context, patch: &ContextPatch) -> (ai::Context, Vec<UserContent>) {
-    for edit in &patch.edits {
-        let Some(message) = context.messages.get_mut(edit.message_id) else {
-            debug!(
-                message_id = edit.message_id,
-                "skipping context edit: index out of range"
-            );
-            continue;
-        };
-
-        match (&edit.edit, message) {
-            (ContextEditData::ToolResultEdit(content), Message::ToolResult(msg)) => {
-                msg.content = content.clone();
-            }
-            (ContextEditData::UserMessageEdit(content), Message::User(msg)) => {
-                msg.content = content.clone();
-            }
-            _ => {
-                debug!(
-                    message_id = edit.message_id,
-                    "skipping context edit: message kind does not match edit"
-                );
-            }
-        }
-    }
-
-    (context, patch.hints.clone())
-}
-
 #[cfg(test)]
 mod tests {
     mod execution;
@@ -1840,8 +1824,8 @@ mod tests {
     }
     use crate::hooks::{
         AfterToolUseData, AfterToolUseHook, AfterToolUseResult, BeforeToolUseData,
-        BeforeToolUseHook, BeforeToolUseResult, ContextEdit, ContextEditData, ContextPatch, Hook,
-        HookContext, HookError, ToolCallDecision, ToolResultView,
+        BeforeToolUseHook, BeforeToolUseResult, ContextPatch, Hook, HookContext, HookError,
+        ToolCallDecision, ToolResultView,
     };
     use crate::test_support::faux_lock;
     use crate::tools::policy::{PolicyContext, PolicyEngineTrait};
@@ -1849,7 +1833,7 @@ mod tests {
     use ai::providers::faux::{
         clear_faux_responses, faux_assistant_message, faux_text, faux_tool_call, set_faux_responses,
     };
-    use ai::{Api, ModelCost, Provider, ToolCall};
+    use ai::{Api, Message, ModelCost, Provider, ToolCall};
     use async_trait::async_trait;
     use futures::StreamExt;
     use knuth_core::{SessionEvent, ToolOutcome, ids::HookId};
@@ -2152,26 +2136,6 @@ mod tests {
         }
     }
 
-    fn user_message(text: &str) -> Message {
-        Message::User(ai::UserMessage {
-            role: Default::default(),
-            content: UserContent::Text(text.to_string()),
-            timestamp: 0,
-        })
-    }
-
-    fn tool_result_message(text: &str) -> Message {
-        Message::ToolResult(ai::ToolResultMessage {
-            role: Default::default(),
-            tool_call_id: "call-1".into(),
-            tool_name: "bash".into(),
-            content: vec![UserContentBlock::text(text)],
-            details: None,
-            is_error: false,
-            timestamp: 0,
-        })
-    }
-
     fn user_text(message: &Message) -> &str {
         match message {
             Message::User(msg) => match &msg.content {
@@ -2180,90 +2144,6 @@ mod tests {
             },
             _ => panic!("expected user message"),
         }
-    }
-
-    fn tool_result_text(message: &Message) -> &str {
-        match message {
-            Message::ToolResult(msg) => match msg.content.as_slice() {
-                [UserContentBlock::Text(text)] => &text.text,
-                _ => panic!("expected a single text tool-result block"),
-            },
-            _ => panic!("expected tool result message"),
-        }
-    }
-
-    #[test]
-    fn apply_patch_rewrites_matching_messages_and_returns_hints() {
-        let context = ai::Context {
-            system_prompt: Some("sys".into()),
-            messages: vec![
-                user_message("hello"),
-                tool_result_message("old output"),
-                user_message("follow up"),
-            ],
-            tools: None,
-        };
-        let hint = UserContent::Text("remember this".into());
-        let patch = ContextPatch {
-            edits: vec![
-                ContextEdit {
-                    message_id: 0,
-                    edit: ContextEditData::UserMessageEdit(UserContent::Text("rewritten".into())),
-                },
-                ContextEdit {
-                    message_id: 1,
-                    edit: ContextEditData::ToolResultEdit(vec![UserContentBlock::text(
-                        "compacted",
-                    )]),
-                },
-                ContextEdit {
-                    message_id: 0,
-                    edit: ContextEditData::UserMessageEdit(UserContent::Text("final".into())),
-                },
-            ],
-            hints: vec![hint.clone()],
-        };
-
-        let (patched, hints) = apply_patch(context, &patch);
-
-        assert_eq!(patched.system_prompt.as_deref(), Some("sys"));
-        assert_eq!(user_text(&patched.messages[0]), "final");
-        assert_eq!(tool_result_text(&patched.messages[1]), "compacted");
-        assert_eq!(user_text(&patched.messages[2]), "follow up");
-        assert_eq!(hints.len(), 1);
-        assert!(matches!(&hints[0], UserContent::Text(text) if text == "remember this"));
-    }
-
-    #[test]
-    fn apply_patch_skips_out_of_range_and_kind_mismatch_edits() {
-        let context = ai::Context {
-            system_prompt: None,
-            messages: vec![user_message("keep me"), tool_result_message("keep tool")],
-            tools: None,
-        };
-        let patch = ContextPatch {
-            edits: vec![
-                ContextEdit {
-                    message_id: 9,
-                    edit: ContextEditData::UserMessageEdit(UserContent::Text("gone".into())),
-                },
-                ContextEdit {
-                    message_id: 0,
-                    edit: ContextEditData::ToolResultEdit(vec![UserContentBlock::text("nope")]),
-                },
-                ContextEdit {
-                    message_id: 1,
-                    edit: ContextEditData::UserMessageEdit(UserContent::Text("nope".into())),
-                },
-            ],
-            hints: vec![],
-        };
-
-        let (patched, hints) = apply_patch(context, &patch);
-
-        assert_eq!(user_text(&patched.messages[0]), "keep me");
-        assert_eq!(tool_result_text(&patched.messages[1]), "keep tool");
-        assert!(hints.is_empty());
     }
 
     async fn mk_session() -> AgentSession {

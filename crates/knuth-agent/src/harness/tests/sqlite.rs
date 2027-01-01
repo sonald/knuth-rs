@@ -371,9 +371,12 @@ async fn sqlite_unanswered_tool_call_blocks_resume_until_its_result_exists() {
     message.usage.cost.total = 0.00003510297500000001;
     let step_id = StepId::new();
     let invocation_id = ToolInvocationId::new();
-    db.append(AgentEvent::ModelStepStarted { step_id })
-        .await
-        .unwrap();
+    db.append(AgentEvent::ModelStepStarted {
+        step_id,
+        context: None,
+    })
+    .await
+    .unwrap();
     db.append(AgentEvent::ModelStepEnded {
         step_id,
         reason: ModelStepEndReason::ToolUse,

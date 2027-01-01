@@ -43,7 +43,10 @@ fn result(invocation_id: ToolInvocationId, outcome: ToolOutcome) -> AgentEvent {
 
 async fn requested(db: &SqliteEventStore, step_id: StepId, invocation_id: ToolInvocationId) {
     for e in [
-        ModelStepStarted { step_id },
+        ModelStepStarted {
+            step_id,
+            context: None,
+        },
         step_end(step_id, 1),
         ToolCallProposed {
             step_id,
@@ -197,7 +200,10 @@ async fn cancelled_step_can_mention_a_call_without_owing_a_result() {
     for event in [
         SessionStarted { session_id },
         start(turn_id),
-        ModelStepStarted { step_id },
+        ModelStepStarted {
+            step_id,
+            context: None,
+        },
         ModelStepEnded {
             step_id,
             reason: ModelStepEndReason::Cancelled,
@@ -226,11 +232,19 @@ async fn unbound_positions_pending_and_diagnostics_keep_stream_order() {
     db.append(SessionStarted { session_id }).await.unwrap();
     db.append(start(TurnId::new())).await.unwrap();
     let (first, next) = (StepId::new(), StepId::new());
-    db.append(ModelStepStarted { step_id: first })
-        .await
-        .unwrap();
+    db.append(ModelStepStarted {
+        step_id: first,
+        context: None,
+    })
+    .await
+    .unwrap();
     db.append(step_end(first, 2)).await.unwrap();
-    db.append(ModelStepStarted { step_id: next }).await.unwrap();
+    db.append(ModelStepStarted {
+        step_id: next,
+        context: None,
+    })
+    .await
+    .unwrap();
     let pending = [MessageId::new(), MessageId::new()];
     for message_id in pending {
         db.append(MessageAccepted {

@@ -112,7 +112,7 @@ pub async fn inspect_recovery(
         .replay_with(|stored, _| {
             last_seq = Some(stored.stream_seq);
             match &stored.event {
-                AgentEvent::ModelStepStarted { step_id }
+                AgentEvent::ModelStepStarted { step_id, .. }
                 | AgentEvent::ModelStepEnded { step_id, .. }
                     if seen.insert(*step_id) =>
                 {

@@ -87,8 +87,7 @@ impl HookRegistry {
                 }
             };
 
-            merged.edits.extend(patch.edits);
-            merged.hints.extend(patch.hints);
+            merged.append.extend(patch.append);
         }
         Ok(merged)
     }

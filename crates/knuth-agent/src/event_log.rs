@@ -1,3 +1,4 @@
+mod context;
 mod diff;
 pub use diff::diff_excerpt;
 pub(crate) mod execution;
@@ -12,13 +13,17 @@ pub use transcript::{
 };
 
 use ai::{Message, ToolResultMessage, ToolResultRole, UserContentBlock, UserMessage, UserRole};
+use context::{Replacement, SentPrefix};
 use knuth_core::{
-    AgentEvent, AgentSubscription, EventChain, EventStore, EventStoreError, LiveEvent,
-    ModelStepEndReason, SessionEvent, StoredEvent, UserMessageIntent,
+    AgentEvent, AgentSubscription, ContextRebuild, EventChain, EventStore, EventStoreError,
+    LiveEvent, ModelStepEndReason, RebuildReason, SessionEvent, StoredEvent, UserMessageIntent,
     ids::{MessageId, TurnId},
 };
 use serde::Deserialize;
-use std::collections::{HashSet, VecDeque};
+use std::{
+    collections::{BTreeMap, HashSet, VecDeque},
+    sync::Arc,
+};
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 use tracing::debug;
@@ -122,15 +127,26 @@ impl EventLog {
                 chain.verify_next(&stored)?;
                 // The turn start consumes its original inputs during apply_event.
                 observe(&stored, &state.pending.queue);
-                state.apply_event(&stored);
+                let history = state
+                    .conversation
+                    .prepare_history(&stored.event)
+                    .await
+                    .map_err(|e| EventStoreError::OpenFailed(e.to_string()))?;
+                state.apply_event(&stored, history);
             }
         }
         Ok(state)
     }
 
     pub async fn commit(&mut self, event: AgentEvent) -> Result<StoredEvent, EventStoreError> {
+        let history = self
+            .state
+            .conversation
+            .prepare_history(&event)
+            .await
+            .map_err(|e| EventStoreError::AppendFailed(e.to_string()))?;
         let stored = self.store.append(event).await?;
-        self.state.apply_event(&stored);
+        self.state.apply_event(&stored, history);
         #[cfg(test)]
         if let Some(checked) = &self.checked_prefixes {
             checked
@@ -301,7 +317,11 @@ pub(crate) struct AgentState {
 }
 
 impl AgentState {
-    fn apply_event(&mut self, stored: &StoredEvent) {
+    fn apply_event(&mut self, stored: &StoredEvent, history: Option<(usize, Replacement)>) {
+        if let Some((index, replacement)) = history {
+            self.conversation
+                .replace(index, RebuildReason::InvalidHistory, replacement);
+        }
         self.usage.observe(&stored.event);
         self.conversation.apply_event(stored);
         self.pending.apply_event(stored);
@@ -390,9 +410,14 @@ impl PendingInputs {
 #[derive(Debug, Default)]
 pub(crate) struct ConversationState {
     messages: Vec<Message>,
-    system_prompt: Option<String>,
+    system_prompt: Option<Arc<str>>,
     active_prompt: Option<(TurnId, usize)>,
-    model_notes: Vec<(usize, &'static str)>,
+    model_notes: BTreeMap<usize, Replacement>,
+    last_input: Option<usize>,
+    last_reminder: Option<usize>,
+    turn_reminders: Vec<usize>,
+    sent: Option<SentPrefix>,
+    rebuild: Option<ContextRebuild>,
     rebuilt_history: bool,
 }
 
@@ -406,24 +431,6 @@ impl ConversationState {
 
     pub(crate) fn rebuilt_history(&self) -> bool {
         self.rebuilt_history || !self.model_notes.is_empty()
-    }
-
-    pub(crate) fn model_messages(&self) -> Vec<Message> {
-        let mut messages = self.messages.clone();
-        for &(index, note) in &self.model_notes {
-            match &mut messages[index] {
-                Message::User(user) => user.content = ai::UserContent::Text(note.into()),
-                Message::Assistant(reply) => reply.content = vec![ai::ContentBlock::text(note)],
-                Message::ToolResult(_) => unreachable!("tool evidence is never replaced"),
-            }
-        }
-        messages
-    }
-
-    fn stop_prompt(&mut self, note: &'static str) {
-        if let Some((_, index)) = self.active_prompt.take() {
-            self.model_notes.push((index, note));
-        }
     }
 
     fn has_reply_or_call(message: &ai::AssistantMessage) -> bool {
@@ -450,24 +457,32 @@ impl ConversationState {
                 // An unconfirmed turn after process loss is not a cancellation.
                 self.active_prompt = None;
             }
+            AgentEvent::ModelStepStarted { context, .. } => {
+                self.start_step(context.as_ref(), event.timestamp.timestamp_millis());
+            }
             AgentEvent::ModelStepEnded {
                 reason,
                 assistant_message,
                 ..
             } => {
                 match reason {
-                    ModelStepEndReason::Cancelled => return self.stop_prompt(Self::CANCELLED),
+                    ModelStepEndReason::Cancelled => {
+                        return self.stop_prompt(RebuildReason::Cancelled, Self::CANCELLED);
+                    }
                     ModelStepEndReason::Error(_) => {
                         let used_tools = self.active_prompt.is_some_and(|(_, start)| {
                             self.messages[start..]
                                 .iter()
                                 .any(|message| matches!(message, Message::ToolResult(_)))
                         });
-                        return self.stop_prompt(if used_tools {
-                            Self::FAILED_AFTER_TOOLS
-                        } else {
-                            Self::FAILED
-                        });
+                        return self.stop_prompt(
+                            RebuildReason::Failed,
+                            if used_tools {
+                                Self::FAILED_AFTER_TOOLS
+                            } else {
+                                Self::FAILED
+                            },
+                        );
                     }
                     ModelStepEndReason::Length
                         if !assistant_message
@@ -476,10 +491,16 @@ impl ConversationState {
                     {
                         // With no visible reply, even a partial reasoning item can
                         // carry the abandoned plan forward. Keep both slots stable.
-                        self.stop_prompt("[Previous request truncated. Do not retry it.]");
+                        self.stop_prompt(
+                            RebuildReason::Truncated,
+                            "[Previous request truncated. Do not retry it.]",
+                        );
                         if assistant_message.is_some() {
-                            self.model_notes
-                                .push((self.messages.len(), "[No answer was produced.]"));
+                            self.replace(
+                                self.messages.len(),
+                                RebuildReason::Truncated,
+                                Replacement::Note("[No answer was produced.]"),
+                            );
                         }
                     }
                     ModelStepEndReason::Success | ModelStepEndReason::Length => {
@@ -499,14 +520,16 @@ impl ConversationState {
                     .active_prompt
                     .is_some_and(|(active, _)| active == *turn_id)
                 {
-                    self.stop_prompt(Self::CANCELLED);
+                    self.stop_prompt(RebuildReason::Cancelled, Self::CANCELLED);
                 }
             }
             AgentEvent::AgentTurnStarted { content, .. }
             | AgentEvent::UserMessageCommitted { content, .. } => {
                 if let AgentEvent::AgentTurnStarted { turn_id, .. } = &event.event {
+                    self.turn_reminders.clear();
                     self.active_prompt = Some((*turn_id, self.messages.len()));
                 }
+                self.last_input = Some(self.messages.len());
                 self.add_message(Message::User(UserMessage {
                     role: UserRole::User,
                     content: content.clone(),
@@ -543,8 +566,8 @@ impl ConversationState {
             }
             AgentEvent::SystemPromptSet { prompt } => {
                 self.rebuilt_history |=
-                    !self.messages.is_empty() && self.system_prompt.as_ref() != Some(prompt);
-                self.system_prompt = Some(prompt.clone());
+                    !self.messages.is_empty() && self.system_prompt.as_deref() != Some(prompt);
+                self.system_prompt = Some(Arc::from(prompt.as_str()));
             }
             _ => {}
         }
@@ -599,9 +622,12 @@ mod tests {
                 };
                 msg
             });
-            log.commit(AgentEvent::ModelStepStarted { step_id })
-                .await
-                .unwrap();
+            log.commit(AgentEvent::ModelStepStarted {
+                step_id,
+                context: None,
+            })
+            .await
+            .unwrap();
             log.commit(AgentEvent::ModelStepEnded {
                 step_id,
                 reason: if assistant_message.is_some() {
@@ -663,6 +689,21 @@ mod tests {
         assert_eq!(
             live.conversation.rebuilt_history(),
             replay.conversation.rebuilt_history()
+        );
+        assert_eq!(live.conversation.sent, replay.conversation.sent);
+        assert_eq!(live.conversation.rebuild, replay.conversation.rebuild);
+        assert_eq!(live.conversation.last_input, replay.conversation.last_input);
+        assert_eq!(
+            live.conversation.last_reminder,
+            replay.conversation.last_reminder
+        );
+        assert_eq!(
+            live.conversation.turn_reminders,
+            replay.conversation.turn_reminders
+        );
+        assert_eq!(
+            to_value(live.conversation.model_messages()).unwrap(),
+            to_value(replay.conversation.model_messages()).unwrap()
         );
         assert_eq!(live.usage, replay.usage);
         assert_eq!(live.pending.seen, replay.pending.seen);
@@ -748,9 +789,12 @@ mod tests {
             })
             .await
             .unwrap();
-            log.commit(AgentEvent::ModelStepStarted { step_id })
-                .await
-                .unwrap();
+            log.commit(AgentEvent::ModelStepStarted {
+                step_id,
+                context: None,
+            })
+            .await
+            .unwrap();
             let mut reply = faux_assistant_message(blocks);
             reply.stop_reason = ai::StopReason::Length;
             log.commit(AgentEvent::ModelStepEnded {
@@ -899,7 +943,10 @@ mod tests {
                 intent: UserMessageIntent::Normal,
             },
             AgentEvent::PendingInputWithdrawn { message_id: id },
-            AgentEvent::ModelStepStarted { step_id },
+            AgentEvent::ModelStepStarted {
+                step_id,
+                context: None,
+            },
             AgentEvent::SystemPromptSet {
                 prompt: "latest".into(),
             },
@@ -999,9 +1046,12 @@ mod tests {
             }
         };
         burst(&mut log);
-        log.commit(AgentEvent::ModelStepStarted { step_id })
-            .await
-            .unwrap();
+        log.commit(AgentEvent::ModelStepStarted {
+            step_id,
+            context: None,
+        })
+        .await
+        .unwrap();
         burst(&mut log);
         log.commit(AgentEvent::ModelStepEnded {
             step_id,

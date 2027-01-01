@@ -309,7 +309,7 @@ async fn sqlite_crash_between_identical_calls() {
             let steps: Vec<_> = history
                 .iter()
                 .filter_map(|e| match e.event {
-                    ModelStepStarted { step_id } => Some(step_id),
+                    ModelStepStarted { step_id, .. } => Some(step_id),
                     _ => None,
                 })
                 .collect();
