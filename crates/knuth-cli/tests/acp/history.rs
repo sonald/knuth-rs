@@ -3,6 +3,54 @@ use crate::fixture;
 use serde_json::json;
 
 #[tokio::test]
+async fn tool_use_without_a_call_reports_failure_and_keeps_metering() {
+    let (home, listener) = fixture().await;
+    let dir = home.path();
+    std::fs::write(dir.join("note"), "evidence").unwrap();
+    let mut editor = Editor::start(dir, &listener, "read-only").await;
+    let sid = editor.create(2, dir).await;
+    editor.prompt(3, &sid, "PRIVATE-READ", "read").await;
+    let accepted = editor.result(3).await;
+    Model::next(&listener)
+        .await
+        .tools(&[("read_file", json!({"path":"note"}))])
+        .await;
+    let model = Model::next(&listener).await;
+    assert!(model.body["messages"].to_string().contains("evidence"));
+    // Sonnet sent message_delta(tool_use) and message_stop without a block.
+    model.tools(&[]).await;
+    assert_eq!(editor.state(&sid, "idle").await["stopReason"], "error");
+    editor.close(4, &sid).await;
+    editor.eof().await;
+
+    let mut editor = Editor::start(dir, &listener, "read-only").await;
+    editor
+        .request(
+            2,
+            "session/resume",
+            json!({"sessionId":sid, "cwd":dir, "replayFrom":{"type":"start"}}),
+        )
+        .await;
+    editor.result(2).await;
+    editor.prompt(3, &sid, "PRIVATE-READ", "read").await;
+    assert_eq!(editor.result(3).await, accepted);
+    editor.prompt(4, &sid, "/usage", "usage").await;
+    editor.result(4).await;
+    editor.state(&sid, "idle").await;
+    assert!(json!(editor.seen).to_string().contains("Session tokens 30"));
+    editor.prompt(5, &sid, "review", "review").await;
+    editor.result(5).await;
+    let mut model = Model::next(&listener).await;
+    let body = model.body["messages"].to_string();
+    assert!(!body.contains("PRIVATE-READ") && !body.contains("cancelled"));
+    assert!(body.contains("failed after tool use") && body.contains("evidence"));
+    model.text("reviewed").await;
+    model.finish().await;
+    assert_eq!(editor.state(&sid, "idle").await["stopReason"], "end_turn");
+    editor.eof().await;
+}
+
+#[tokio::test]
 async fn failed_reply_after_a_write_preserves_evidence_of_a_possible_requirement_change() {
     let (home, listener) = fixture().await;
     let dir = home.path();

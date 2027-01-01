@@ -903,14 +903,6 @@ impl AgentActor {
             (reason, assistant_message)
         };
 
-        self.log
-            .commit(AgentEvent::ModelStepEnded {
-                step_id,
-                reason: reason.clone(),
-                assistant_message: assistant_message.clone(),
-            })
-            .await?;
-
         let tool_calls: Vec<ToolCall> = assistant_message
             .as_ref()
             .map(|msg| {
@@ -923,6 +915,23 @@ impl AgentActor {
                     .collect()
             })
             .unwrap_or_default();
+
+        // Sonnet can finish with tool_use but no content blocks. Keep the
+        // provider's message and usage, but never report success or leave an
+        // active prompt that replay would mistake for a cancelled turn.
+        let reason = match reason {
+            ModelStepEndReason::ToolUse if tool_calls.is_empty() => {
+                ModelStepEndReason::Error("Model reported tool use without a tool call".into())
+            }
+            reason => reason,
+        };
+        self.log
+            .commit(AgentEvent::ModelStepEnded {
+                step_id,
+                reason: reason.clone(),
+                assistant_message,
+            })
+            .await?;
 
         match reason {
             ModelStepEndReason::Error(error) => {
