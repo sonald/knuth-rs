@@ -3,6 +3,57 @@ use crate::fixture;
 use serde_json::json;
 
 #[tokio::test]
+async fn failed_reply_after_a_write_preserves_evidence_of_a_possible_requirement_change() {
+    let (home, listener) = fixture().await;
+    let dir = home.path();
+    let mut editor = Editor::start(dir, &listener, "ask").await;
+    let sid = editor.create(2, dir).await;
+    editor.prompt(3, &sid, "PRIVATE-REVISION", "edit").await;
+    let accepted = editor.result(3).await;
+    Model::next(&listener)
+        .await
+        .tools(&[("write_file", json!({"path":"options","content":"updated"}))])
+        .await;
+    let request = editor.permission().await;
+    editor.allow(&request).await;
+    drop(Model::next(&listener).await);
+    assert_eq!(editor.state(&sid, "idle").await["stopReason"], "error");
+    assert_eq!(std::fs::read(dir.join("options")).unwrap(), b"updated");
+
+    // A separate failure before tool use must not inherit the earlier write.
+    editor.prompt(4, &sid, "UNANSWERED", "other").await;
+    editor.result(4).await;
+    let model = Model::next(&listener).await;
+    let live = model.body["messages"].to_string();
+    assert!(!live.contains("PRIVATE-REVISION"));
+    assert!(live.contains("requirements may have changed"), "{live}");
+    drop(model);
+    assert_eq!(editor.state(&sid, "idle").await["stopReason"], "error");
+    editor.close(5, &sid).await;
+    editor.eof().await;
+
+    let mut editor = Editor::start(dir, &listener, "ask").await;
+    let replay = json!({"sessionId":sid, "cwd":dir, "replayFrom":{"type":"start"}});
+    editor.request(2, "session/resume", replay).await;
+    editor.result(2).await;
+    assert!(json!(editor.seen).to_string().contains("PRIVATE-REVISION"));
+    editor.prompt(3, &sid, "PRIVATE-REVISION", "edit").await;
+    assert_eq!(editor.result(3).await, accepted);
+    editor.prompt(4, &sid, "review", "review").await;
+    editor.result(4).await;
+    let mut model = Model::next(&listener).await;
+    let body = model.body["messages"].to_string();
+    assert!(!body.contains("PRIVATE-REVISION") && !body.contains("UNANSWERED"));
+    assert_eq!(body.matches("requirements may have changed").count(), 1);
+    assert!(body.contains("Do not retry") && body.contains("undo"));
+    assert!(body.contains("write_file") && body.contains("tool_result"));
+    model.text("reviewed").await;
+    model.finish().await;
+    assert_eq!(editor.state(&sid, "idle").await["stopReason"], "end_turn");
+    editor.eof().await;
+}
+
+#[tokio::test]
 async fn resumed_pipe_keeps_failed_exit_status_but_finishes_later_lines() {
     use std::process::Stdio;
     use tokio::io::AsyncWriteExt;

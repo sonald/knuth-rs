@@ -399,6 +399,10 @@ pub(crate) struct ConversationState {
 impl ConversationState {
     const CANCELLED: &str = "[Previous request cancelled. Do not continue it.]";
     const FAILED: &str = "[Previous request failed. Do not retry it.]";
+    const FAILED_AFTER_TOOLS: &str = "[The model response failed after tool use. \
+        This turn's user instruction was omitted, so requirements may have changed. \
+        Do not retry it or undo completed work just because the instruction is missing. \
+        If a decision depends on it, confirm the current requirement with the user.]";
 
     pub(crate) fn rebuilt_history(&self) -> bool {
         self.rebuilt_history || !self.model_notes.is_empty()
@@ -453,7 +457,18 @@ impl ConversationState {
             } => {
                 match reason {
                     ModelStepEndReason::Cancelled => return self.stop_prompt(Self::CANCELLED),
-                    ModelStepEndReason::Error(_) => return self.stop_prompt(Self::FAILED),
+                    ModelStepEndReason::Error(_) => {
+                        let used_tools = self.active_prompt.is_some_and(|(_, start)| {
+                            self.messages[start..]
+                                .iter()
+                                .any(|message| matches!(message, Message::ToolResult(_)))
+                        });
+                        return self.stop_prompt(if used_tools {
+                            Self::FAILED_AFTER_TOOLS
+                        } else {
+                            Self::FAILED
+                        });
+                    }
                     ModelStepEndReason::Length
                         if !assistant_message
                             .as_ref()
